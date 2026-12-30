@@ -429,11 +429,24 @@ fn by_a_test(_mark: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Threading::AttachThreadInput;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetFocus, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        SetFocus,
+    };
+    use windows::Win32::UI::Input::{
+        RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_DEVNOTIFY, RIDEV_REMOVE,
+        RegisterRawInputDevices,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, KBDLLHOOKSTRUCT_FLAGS, PostMessageW, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_SYSKEYUP,
+        FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        KBDLLHOOKSTRUCT_FLAGS, PM_REMOVE, PeekMessageW, PostMessageW, SetForegroundWindow,
+        WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYUP, WS_EX_TOPMOST, WS_VISIBLE,
     };
 
     const A: u32 = 0x41;
@@ -645,9 +658,16 @@ mod tests {
         matches!(event, HookEvent::Input { input: Input::Key { vk: F24, down }, .. } if down == went_down)
     }
 
+    /// What one test asks of Windows holds for the whole process: those with the real one take turns.
+    fn real_windows() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// With the real Windows. F24 is on no keyboard and types nothing.
     #[test]
     fn f24_is_heard_also_after_waking_and_the_hook_stops_at_once() {
+        let _turn = real_windows();
         let (heard, hears) = channel();
         let hook = start(move |e| {
             let _ = heard.send(e);
@@ -676,5 +696,235 @@ mod tests {
         let since = Instant::now();
         drop(hook);
         assert!(since.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A window in front with the keyboard, and a hidden one that raw input is sent to, as winit
+    /// has them.
+    struct Front {
+        window: HWND,
+        hidden: HWND,
+    }
+
+    impl Front {
+        fn new() -> Front {
+            const CLASS: PCWSTR = w!("Tyts test");
+            // SAFETY: `on_test_window` is a window procedure and lives as long as the program; the
+            // strings are constants.
+            unsafe {
+                let module = GetModuleHandleW(None).unwrap().into();
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(on_test_window),
+                    hInstance: module,
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                });
+                // Under the pointer: a side button that no hook takes must reach no other program.
+                let mut at = POINT::default();
+                GetCursorPos(&mut at).unwrap();
+                let make = |ex, style| {
+                    let (x, y) = (at.x - 100, at.y - 100);
+                    let (none, module) = (PCWSTR::null(), Some(module));
+                    CreateWindowExW(
+                        ex, CLASS, none, style, x, y, 200, 200, None, None, module, None,
+                    )
+                    .unwrap()
+                };
+                let front = Front {
+                    window: make(WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE),
+                    hidden: make(WINDOW_EX_STYLE(0), WS_POPUP),
+                };
+                front.come_forward();
+                front
+            }
+        }
+
+        /// Windows lets only the program in front give its place away: for a moment this thread
+        /// is one with that program's.
+        fn come_forward(&self) {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !self.is_in_front() {
+                assert!(
+                    Instant::now() < end,
+                    "the test's window did not come to the front: nothing is learned"
+                );
+                // SAFETY: passes numbers and our own window.
+                unsafe {
+                    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                    let this = GetCurrentThreadId();
+                    let one = other != 0
+                        && other != this
+                        && AttachThreadInput(this, other, true).as_bool();
+                    let _ = SetForegroundWindow(self.window);
+                    let _ = SetFocus(Some(self.window));
+                    if one {
+                        let _ = AttachThreadInput(this, other, false);
+                    }
+                }
+                pump(Duration::from_millis(50), || false);
+            }
+        }
+
+        fn is_in_front(&self) -> bool {
+            // SAFETY: only asks the system.
+            unsafe { GetForegroundWindow() == self.window && GetFocus() == self.window }
+        }
+
+        /// Raw input as winit 0.30.13 asks for it: `register_all_mice_and_keyboards_for_raw_input`
+        /// with `WhenFocused`, and with `Never` to end it.
+        fn raw_input(&self, on: bool) {
+            let (flags, target) = if on {
+                (RIDEV_DEVNOTIFY, self.hidden)
+            } else {
+                (RIDEV_REMOVE, HWND::default())
+            };
+            raw_input(flags, target).unwrap();
+        }
+    }
+
+    impl Drop for Front {
+        fn drop(&mut self) {
+            let _ = raw_input(RIDEV_REMOVE, HWND::default());
+            // SAFETY: the windows of `new`, on the thread that made them.
+            unsafe {
+                let _ = DestroyWindow(self.window);
+                let _ = DestroyWindow(self.hidden);
+            }
+        }
+    }
+
+    fn raw_input(flags: RAWINPUTDEVICE_FLAGS, target: HWND) -> windows::core::Result<()> {
+        const GENERIC: u16 = 1;
+        const MOUSE: u16 = 2;
+        const KEYBOARD: u16 = 6;
+        let devices = [MOUSE, KEYBOARD].map(|usage| RAWINPUTDEVICE {
+            usUsagePage: GENERIC,
+            usUsage: usage,
+            dwFlags: flags,
+            hwndTarget: target,
+        });
+        // SAFETY: a slice of devices with the size of one.
+        unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }
+    }
+
+    unsafe extern "system" fn on_test_window(
+        window: HWND,
+        message: u32,
+        what: WPARAM,
+        more: LPARAM,
+    ) -> LRESULT {
+        // Windows would make "back" of it.
+        if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+            return LRESULT(1);
+        }
+        // SAFETY: what Windows gave us, passed on.
+        unsafe { DefWindowProcW(window, message, what, more) }
+    }
+
+    /// Lets the windows of this thread live until `done`, or for `time`.
+    fn pump(time: Duration, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + time;
+        while !done() && Instant::now() < end {
+            let mut msg = MSG::default();
+            // SAFETY: `msg` is ours and alive for the calls.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn side_button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    mouseData: 1,
+                    dwFlags: flags,
+                    dwExtraInfo: TEST,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    /// Whether a hook heard F24 and the side button, each let go too.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Told {
+        key: bool,
+        button: bool,
+    }
+
+    /// Presses both once and tells what each hook heard of them.
+    fn press_both<const N: usize>(front: &Front, hooks: [&Receiver<HookEvent>; N]) -> [Told; N] {
+        assert!(front.is_in_front(), "the test's window lost its place");
+        assert!(send(&[
+            input(F24, 0, KEYBD_EVENT_FLAGS(0), TEST),
+            input(F24, 0, KEYEVENTF_KEYUP, TEST),
+            side_button(MOUSEEVENTF_XDOWN),
+            side_button(MOUSEEVENTF_XUP),
+        ]));
+        let mut told = [Told::default(); N];
+        pump(Duration::from_secs(1), || {
+            for (told, hears) in told.iter_mut().zip(hooks) {
+                for event in hears.try_iter() {
+                    told.key |= is_f24(event, false);
+                    told.button |= matches!(
+                        event,
+                        HookEvent::Input {
+                            input: Input::Mouse { down: false, .. },
+                            ..
+                        }
+                    );
+                }
+            }
+            told.iter().all(|t| t.key && t.button)
+        });
+        assert!(front.is_in_front(), "the test's window lost its place");
+        told
+    }
+
+    /// While a window of ours is in front and the process has raw input, as winit asks for it by
+    /// default, Windows does not call our own hook: no key could be set in Tyts's window.
+    #[test]
+    fn raw_input_silences_the_hook_in_our_own_window() {
+        let _turn = real_windows();
+        let front = Front::new();
+        let listen = |answer: fn(HookEvent) -> Verdict| {
+            let (heard, hears) = channel();
+            let hook = start(move |e| {
+                let _ = heard.send(e);
+                answer(e)
+            });
+            (hook.unwrap(), hears)
+        };
+        // The first hook is called last, so it is the one to keep the button.
+        let (_early, early) = listen(|e| match e {
+            HookEvent::Input {
+                input: Input::Mouse { .. },
+                ..
+            } => Verdict::Take,
+            _ => Verdict::Pass,
+        });
+        let [before] = press_both(&front, [&early]);
+        front.raw_input(true);
+        // As in Tyts: the window is there before the hook.
+        let (_late, late) = listen(|_| Verdict::Pass);
+        let during = press_both(&front, [&early, &late]);
+        front.raw_input(false);
+        let after = press_both(&front, [&early, &late]);
+
+        // Not `eprintln!`: of a test that passed it shows nothing, and CI is the only one to see.
+        let _ = writeln!(
+            std::io::stderr(),
+            "RAW INPUT, the hook set before it and the one set during it:\n\
+             \x20 before: {before:?}\n  during: {during:?}\n  after:  {after:?}"
+        );
+        let keys = |told: [Told; 2]| told.map(|t| t.key);
+        assert_eq!(
+            (before.key, keys(during), keys(after)),
+            (true, [false; 2], [true; 2])
+        );
     }
 }
