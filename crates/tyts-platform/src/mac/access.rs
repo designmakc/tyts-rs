@@ -1,5 +1,8 @@
+use std::cell::Cell;
 use std::process::Command;
 
+use block2::RcBlock;
+use objc2::runtime::Bool;
 use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
@@ -44,8 +47,24 @@ fn microphone() -> Access {
     }
 }
 
+pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
+    // SAFETY: a constant of the framework's.
+    let Some(audio) = (unsafe { AVMediaTypeAudio }) else {
+        return answered(false);
+    };
+    let answered = Cell::new(Some(answered));
+    let handler = RcBlock::new(move |yes: Bool| {
+        if let Some(answered) = answered.take() {
+            answered(yes.as_bool());
+        }
+    });
+    // SAFETY: `audio` is one of the two media types the method takes. The system keeps its own
+    // reference to the block and calls it once, on a thread of its own; `answered` is `Send`.
+    unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler) };
+}
+
 /// Asking first puts Tyts on the page's list: without that there is nothing to turn on.
-/// The microphone is asked for by the first recording.
+/// The microphone is asked for by `ask_for_microphone`.
 pub fn open_access_settings(p: Permission) {
     let page = match p {
         Permission::Accessibility if !trusted() => {

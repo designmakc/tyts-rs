@@ -4,6 +4,7 @@
 //! and Control is Super.
 
 mod held;
+mod microphone;
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]
 mod sys;
@@ -11,6 +12,7 @@ mod sys;
 #[path = "win/mod.rs"]
 mod sys;
 
+pub use microphone::{MicEnd, MicError, Microphone};
 pub use tyts_core::{Input, Verdict};
 
 /// Every key and click of the person, heard before the program in front gets it.
@@ -82,4 +84,11 @@ pub fn access(p: Permission) -> Access {
 /// a Mac may show its own question as well, which puts Tyts on that page's list.
 pub fn open_access_settings(p: Permission) {
     sys::open_access_settings(p);
+}
+
+/// Asks the person for the microphone, with the system's own question, and tells the answer.
+/// Asked once, a Mac gives the same answer from then on without a question; Windows has none
+/// at all. `answered` may run on any thread.
+pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
+    sys::ask_for_microphone(answered);
 }

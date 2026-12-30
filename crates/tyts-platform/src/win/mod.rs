@@ -1,5 +1,5 @@
 mod access;
 mod hook;
 
-pub use access::{access, open_access_settings};
+pub use access::{access, ask_for_microphone, open_access_settings};
 pub use hook::{Running, start};
