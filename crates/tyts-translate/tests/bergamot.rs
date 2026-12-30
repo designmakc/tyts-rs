@@ -86,6 +86,27 @@ fn answers_are_those_of_the_old_tyts() {
 }
 
 #[test]
+#[ignore = "needs the engine, but no models"]
+fn a_pair_without_its_files_stays_unknown_and_nothing_breaks() {
+    let mut engine = engine();
+    let nowhere = ModelFiles {
+        model: "/nowhere".into(),
+        lex: "/nowhere".into(),
+        vocabs: vec![],
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            engine.translate("en", "ru", &lines(EN)),
+            Err(TranslateError::NoPair)
+        );
+        assert_eq!(
+            engine.load("en", "ru", &nowhere),
+            Err(TranslateError::Model(io::ErrorKind::NotFound))
+        );
+    }
+}
+
+#[test]
 #[ignore = "needs the engine and the models"]
 fn a_loaded_pair_is_not_loaded_again() {
     let mut engine = engine();
@@ -96,15 +117,6 @@ fn a_loaded_pair_is_not_loaded_again() {
         vocabs: vec![],
     };
     engine.load("ru", "en", &nowhere).unwrap();
-    // Without its files the other direction stays unknown, and nothing breaks.
-    assert_eq!(
-        engine.load("en", "ru", &nowhere),
-        Err(TranslateError::Model(io::ErrorKind::NotFound))
-    );
-    assert_eq!(
-        engine.translate("en", "ru", &lines(EN)),
-        Err(TranslateError::NoPair)
-    );
     assert_eq!(engine.translate("ru", "en", &[]).unwrap(), [""; 0]);
     assert_eq!(engine.translate("ru", "en", &lines(RU)).unwrap().len(), 20);
 }

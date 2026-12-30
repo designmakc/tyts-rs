@@ -3,11 +3,21 @@
 
 mod embind;
 mod engine;
+mod languages;
+mod models;
+mod picture;
+mod sentences;
+mod text;
 
 use std::path::PathBuf;
 use std::{fmt, io};
 
 pub use engine::Engine;
+pub use languages::{LANGUAGES, Language, LanguageWords, language_of, target_for};
+pub use models::{ModelState, Models};
+pub use picture::{Seen, paragraphs, pick};
+pub use sentences::{split_sentences, unwrap_lines};
+pub use text::{Line, cut_long, plain_text, translate_text};
 
 /// The files of one direction, such as Russian to English.
 #[derive(Clone, Debug)]

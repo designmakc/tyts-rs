@@ -27,6 +27,48 @@ fn locate_old(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<P
     Some(beside_others(windows, &var)?.join("Tyts"))
 }
 
+/// Where the downloaded models are: what is big does not travel with the profile from one Windows to another.
+pub fn models_dir() -> Option<PathBuf> {
+    locate_models(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn locate_models(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let own = match full(&var, "TYTS_RS_HOME") {
+        Some(dir) => dir,
+        None if windows => full(&var, "LOCALAPPDATA")?.join(FOLDER),
+        None => locate(windows, var)?,
+    };
+    Some(own.join("models"))
+}
+
+/// The folder of the translator's compiled code alone: it may be deleted whole at any time.
+pub fn translator_cache_dir() -> Option<PathBuf> {
+    locate_cache(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn locate_cache(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let caches = match full(&var, "TYTS_RS_HOME") {
+        Some(dir) => dir.join("cache"),
+        None if windows => full(&var, "LOCALAPPDATA")?.join(FOLDER).join("cache"),
+        None => full(&var, "HOME")?.join("Library/Caches").join(FOLDER),
+    };
+    Some(caches.join("translator"))
+}
+
+/// Old Tyts's translation models, never written to; the folder may not exist.
+pub fn old_models_dir() -> Option<PathBuf> {
+    locate_old_models(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn locate_old_models(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let local = if windows {
+        full(&var, "LOCALAPPDATA")?
+    } else {
+        full(&var, "HOME")?.join("Library/Local")
+    };
+    Some(local.join("Tyts").join("models"))
+}
+
 /// Where the system has every program keep its folder.
 fn beside_others(windows: bool, var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if windows {
@@ -103,5 +145,71 @@ mod tests {
             Some(PathBuf::from("C:/a").join("Tyts"))
         );
         assert_eq!(locate_old(true, vars(&[])), None);
+    }
+
+    #[test]
+    fn what_is_big_does_not_travel_with_the_windows_profile() {
+        let win = &[
+            ("APPDATA", "roaming"),
+            ("LOCALAPPDATA", "local"),
+            ("HOME", "/Users/a"),
+        ];
+        let own = PathBuf::from("local").join("Tyts RS");
+        assert_eq!(locate_models(true, vars(win)), Some(own.join("models")));
+        assert_eq!(
+            locate_cache(true, vars(win)),
+            Some(own.join("cache").join("translator"))
+        );
+        assert_eq!(
+            locate_old_models(true, vars(win)),
+            Some(PathBuf::from("local").join("Tyts").join("models"))
+        );
+
+        let mac = |path: &str| Some(PathBuf::from("/Users/a/Library").join(path));
+        assert_eq!(
+            locate_models(false, vars(win)),
+            mac("Application Support/Tyts RS/models")
+        );
+        assert_eq!(
+            locate_cache(false, vars(win)),
+            mac("Caches/Tyts RS/translator")
+        );
+        assert_eq!(
+            locate_old_models(false, vars(win)),
+            mac("Local/Tyts/models")
+        );
+
+        for windows in [false, true] {
+            assert_eq!(
+                locate_models(windows, vars(&[("APPDATA", "roaming")])),
+                None
+            );
+            assert_eq!(locate_cache(windows, vars(&[("APPDATA", "roaming")])), None);
+            assert_eq!(locate_old_models(windows, vars(&[])), None);
+        }
+    }
+
+    #[test]
+    fn a_folder_named_for_a_check_holds_what_is_big_too() {
+        for windows in [false, true] {
+            let set = &[
+                ("TYTS_RS_HOME", "/tmp/check"),
+                ("LOCALAPPDATA", "local"),
+                ("HOME", "/Users/a"),
+            ];
+            let check = PathBuf::from("/tmp/check");
+            assert_eq!(
+                locate_models(windows, vars(set)),
+                Some(check.join("models"))
+            );
+            assert_eq!(
+                locate_cache(windows, vars(set)),
+                Some(check.join("cache").join("translator"))
+            );
+            assert_ne!(
+                locate_old_models(windows, vars(set)),
+                Some(check.join("models"))
+            );
+        }
     }
 }

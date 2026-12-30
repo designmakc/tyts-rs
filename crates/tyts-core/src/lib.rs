@@ -1,6 +1,7 @@
 //! What every part of Tyts shares, with no operating system in it.
 
 mod corrections;
+mod download;
 mod files;
 mod hotkey;
 mod matcher;
@@ -13,11 +14,12 @@ mod worddiff;
 mod words;
 
 pub use corrections::{Correction, Found, add_correction, apply_corrections, find_correction};
+pub use download::{DownloadError, Pinned, copy_pinned, fetch};
 pub use files::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
 pub use oldtyts::{OldLayout, OldWords, old_layout, old_words, take_over, take_over_layout};
-pub use paths::{data_dir, old_tyts_dir};
+pub use paths::{data_dir, models_dir, old_models_dir, old_tyts_dir, translator_cache_dir};
 pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
 pub use settings::{Settings, Theme, add_kept};
