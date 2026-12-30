@@ -1,0 +1,90 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import { Button, Card, Row, Keycap, Notice, PageTitle } from "widgets.slint";
+
+export struct KeyLine {
+    // Empty: not set.
+    key: string,
+    recording: bool,
+    // While recording: what is pressed so far. Empty: nothing.
+    so-far: string,
+    // What is wrong with the key just pressed.
+    note: string,
+}
+
+component KeyRow inherits Row {
+    in property <KeyLine> line;
+    // Without the permission there is nothing to record with.
+    in property <bool> can-record;
+    callback record();
+    callback cancel();
+    callback clear();
+    note: root.line.note;
+
+    VerticalLayout {
+        alignment: center;
+        if root.line.recording: Keycap {
+            text: root.line.so-far != "" ? root.line.so-far : T.t("keys.pressKeys", T.lang);
+            lit: true;
+        }
+        if !root.line.recording && root.line.key != "": Keycap { text: root.line.key; }
+        if !root.line.recording && root.line.key == "": Text {
+            text: T.t("keys.notSet", T.lang);
+            color: Theme.muted;
+            font-size: Theme.small;
+        }
+    }
+    // One button for both, so that the focus stays where it is.
+    Button {
+        text: root.line.recording ? T.t("common.cancel", T.lang) : T.t("keys.record", T.lang);
+        label: self.text + ": " + root.text;
+        enabled: root.can-record;
+        clicked => { if (root.line.recording) { root.cancel(); } else { root.record(); } }
+    }
+    if root.line.key != "" && !root.line.recording: Button {
+        text: T.t("keys.clear", T.lang);
+        label: self.text + ": " + root.text;
+        clicked => { root.clear(); }
+    }
+}
+
+export component KeysPage inherits VerticalLayout {
+    in property <KeyLine> window-key;
+    in property <KeyLine> pause-key;
+    in property <bool> can-record;
+    in property <bool> old-tyts;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+
+    alignment: start;
+    spacing: 16px;
+    if root.old-tyts: Notice { text: T.t("keys.oldTyts", T.lang); }
+    PageTitle { text: T.t("nav.keys", T.lang); }
+    Card {
+        KeyRow {
+            first: true;
+            text: T.t("keys.window", T.lang);
+            line: root.window-key;
+            can-record: root.can-record;
+            record => { root.record(0); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(0); }
+        }
+        KeyRow {
+            text: T.t("keys.pause", T.lang);
+            line: root.pause-key;
+            can-record: root.can-record;
+            record => { root.record(1); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(1); }
+        }
+    }
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Theme.muted;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+}

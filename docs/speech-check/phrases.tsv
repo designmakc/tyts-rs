@@ -1,0 +1,40 @@
+ru-01	ru	ru	Да
+ru-02	ru	ru	Вчера вечером мы долго гуляли по набережной, а потом зашли в маленькое кафе и пили горячий чай с лимоном
+ru-03	ru	ru	Если завтра не будет дождя, поедем за город, возьмём с собой палатку и останемся там до самого воскресенья
+ru-04	ru	ru	Поезд отправляется в семнадцать часов сорок пять минут с третьей платформы
+ru-05	ru	ru	Марина и Алексей приедут в Одессу вместе с Дмитрием Соколовым
+ru-06	ru	ru	Купи, пожалуйста, хлеб, молоко и десяток яиц
+ru-07	ru	ru	Перенеси встречу на четверг и предупреди всех участников
+ru-08	ru	ru	Я ещё не решил, какой цвет лучше подойдёт для этой стены
+ru-09	ru	ru	Напомни мне позвонить в банк после обеда
+ru-10	ru	ru	Почему окно открывается так медленно
+ru-11	ru	ru	Спасибо за помощь, теперь всё работает как надо
+ru-12	ru	ru	Отправь отчёт сегодня, а замечания соберём на следующей неделе
+uk-01	uk	uk	Ні
+uk-02	uk	uk	Минулого літа ми цілий тиждень жили в горах, збирали чорниці й щовечора розпалювали багаття біля старої хати
+uk-03	uk	uk	Якщо встигнемо закінчити роботу до п'ятниці, то на вихідних підемо в театр, а потім десь повечеряємо
+uk-04	uk	uk	Квиток коштує двісті сімдесят п'ять гривень, а дорога триває шість годин
+uk-05	uk	uk	Оксана та Андрій чекають на Соломію Коваленко біля вокзалу у Львові
+uk-06	uk	uk	Зачини, будь ласка, вікно, бо надворі холодно
+uk-07	uk	uk	Перевір, чи всі файли збереглися після оновлення
+uk-08	uk	uk	Я надішлю тобі фотографії, щойно повернуся додому
+uk-09	uk	uk	Чому ця сторінка так довго завантажується
+uk-10	uk	uk	Дякую, що нагадав, я зовсім про це забув
+en-01	en	en	Good
+en-02	en	en	Last weekend we drove to the lake, rented a small boat, and spent the whole afternoon fishing and talking about old friends
+en-03	en	en	If the weather stays warm until Friday, we can move the meeting outside and have lunch together in the garden behind the office
+en-04	en	en	The new version is twenty percent faster and takes only fifteen minutes to install
+en-05	en	en	Emma and Michael are flying to London with Doctor Harris
+en-06	en	en	Please check the last paragraph before you send the letter
+mixed-01	mixed	ru	Хорошо, commit
+mixed-02	mixed	ru	Сначала закинь pull request в репозиторий, потом дождись, пока пройдут все тесты, и только после этого нажимай merge
+mixed-03	mixed	ru	Открой Figma, проверь auto layout у карточки товара и посмотри, не сломались ли отступы в мобильной версии после обновления
+mixed-04	mixed	ru	Подними версию Node до двадцать второй и поставь timeout тридцать секунд
+mixed-05	mixed	ru	Попроси Катю и Максима посмотреть code review до обеда
+mixed-06	mixed	ru	Добавь новый endpoint в backend и опиши его в документации
+mixed-07	mixed	ru	Сделай rebase на main и убери лишние файлы
+mixed-08	mixed	ru	Этот dropdown перекрывает sidebar на маленьких экранах
+mixed-09	mixed	ru	Проверь, почему deploy упал на последнем шаге
+mixed-10	mixed	ru	Скинь ссылку на dashboard в Slack
+mixed-11	mixed	ru	Надо обновить design system и заменить старые токены
+mixed-12	mixed	ru	Включи dark mode и сделай screenshot главной страницы

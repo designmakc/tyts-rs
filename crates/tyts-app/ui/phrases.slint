@@ -1,0 +1,5 @@
+// The phrases of tyts-core. `T.t("key", T.lang)`: naming T.lang redraws the text when the language changes.
+export global T {
+    in property <int> lang;
+    pure callback t(key: string, lang: int) -> string;
+}

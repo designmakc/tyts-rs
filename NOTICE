@@ -6,3 +6,6 @@ Speech recognition: tinyasr by dkaraush (https://github.com/dkaraush/tinyasr), c
   Its models were trained primarily on YODAS v3 (ESPnet), CC BY 3.0. Voice activity detection: Silero VAD, MIT License.
 
 Interface: Slint (https://slint.dev), used under the Slint Royalty-free License 2.0.
+
+Fonts: Inter 4.1 (https://github.com/rsms/inter) and JetBrains Mono 2.304 (https://github.com/JetBrains/JetBrainsMono),
+  SIL Open Font License 1.1; the licenses are beside the fonts in crates/tyts-app/assets/fonts.

@@ -65,7 +65,7 @@ pub fn data_dir() -> Option<PathBuf>;
 pub enum Mod { Control, Alt, Shift, Super }       // в этом порядке
 pub enum Side { Back, Forward }
 pub enum Hotkey { Tap(u16), Double(u16), Chord(Vec<Mod>), Key { mods: Vec<Mod>, vk: u16 }, Mouse { mods: Vec<Mod>, button: Side }, CopyTwice }
-impl Hotkey { pub fn parse(s: &str) -> Option<Hotkey>; pub fn label(&self, mac: bool) -> String; }
+impl Hotkey { pub fn parse(s: &str) -> Option<Hotkey>; pub fn label(&self, mac: bool, lang: Lang) -> String; } // + Display, обратный к parse: так клавиша хранится в настройках
 pub enum Input { Key { vk: u16, down: bool }, Mouse { button: Side, down: bool }, OtherMouse }
 pub enum Verdict { Pass, Take, Mask }              // Mask: пропустить и послать пустую клавишу, чтобы Alt или Win не открыли меню
 pub enum Edge { Pressed, Released, Cancelled }     // Cancelled: удержанный модификатор оказался частью сочетания
@@ -73,22 +73,22 @@ pub struct Binding<A> { pub action: A, pub hotkey: Hotkey, pub hold: bool } // h
 pub struct Matcher<A> { /* */ }
 impl<A: Copy + PartialEq> Matcher<A> {
     pub fn new(keys: Vec<Binding<A>>) -> Matcher<A>;
-    pub fn feed(&mut self, input: Input, at_ms: u64) -> (Verdict, Option<(A, Edge)>);
-    pub fn reset(&mut self);                       // после сна или пропавшего перехвата
+    pub fn feed(&mut self, input: Input, at_ms: u64) -> (Verdict, Vec<(A, Edge)>); // одно событие может отменить удержание и нажать другую клавишу
+    pub fn reset(&mut self);                       // после сна или пропавшего перехвата; Released уже не придёт, удержанное действие завершает вызывающий
 }
-pub struct Recorder { /* запись новой клавиши в настройках */ }
-impl Recorder { pub fn feed(&mut self, input: Input, at_ms: u64) -> Option<Hotkey>; }
+#[derive(Default)] pub struct Recorder { /* запись новой клавиши в настройках */ }
+impl Recorder { pub fn feed(&mut self, input: Input, at_ms: u64) -> Option<Hotkey>; pub fn holding(&self) -> bool; pub fn copied_at(&self) -> Option<u64>; } // holding: Esc без удержанных клавиш отменяет запись; copied_at: когда нажато первое C из Control+C*2, пока ждём второе
 ```
 
 - [ ] **Шаг 1.** Перенести все случаи `parseHotkey`, `hotkeyLabel` и `HotkeyRecorder` из `src/hotkey.test.ts` старого Tyts, кроме `isAccelerator` и `pageCode`. `Double` — второй тап не позже 400 мс.
 - [ ] **Шаг 2.** Тесты `Matcher`:
-  - `Control+Alt+T`: нажатие T → `Take`, `Pressed`; автоповтор T → `Take`, `None`; отпускание T → `Take`, `Released`; отпускание модификаторов → `Pass`.
+  - `Control+Alt+T`: нажатие T → `Take`, `Pressed`; автоповтор T → `Take`, без действия; отпускание T → `Take`, `Released`; отпускание модификаторов → `Pass`.
   - Тап `LeftControl`, `hold: false`: вниз → ничего, вверх → `Pressed`; вниз, C, вверх → ничего. Всегда `Pass`.
   - Тап `RightAlt`, `hold: true` (диктовка удержанием): вниз → `Pressed` сразу; вверх → `Released` и `Mask`; вниз, C → `Cancelled`, вверх → ничего. Случаи взять из `onModifierDown` в `reference/src/typist.ts` и его тестов.
   - Тап `LeftAlt` и `LeftSuper`, `hold: false`: на отпускании `Mask`.
   - `LeftControl*2`: через 300 мс срабатывает, через 500 мс нет.
   - `Control+C*2`: два нажатия C при удержанном Control за 400 мс → `Pressed`, всегда `Pass`: копирование работает.
-  - Control нажат, `reset()`, затем T при `Control+T` → `Pass`, `None`.
+  - Control нажат, `reset()`, затем T при `Control+T` → `Pass`, без действия.
 - [ ] **Шаг 3.** Падают → написать → `cargo test -p tyts-core` проходит. Коммит `core: hotkeys`.
 
 ### Задача 1.3. Фразы на трёх языках
@@ -127,7 +127,12 @@ pub fn open_access_settings(p: Permission);
 
 **Interfaces:** те же, что в 1.4; `lib.rs` не меняется.
 
-- [ ] **Шаг 1.** Прочитать `src/kbd-worker.ts` и `src/winkbd.ts`. `Mask` посылает VK `0xE8` до отпускания модификатора. Написать `WH_KEYBOARD_LL` и `WH_MOUSE_LL` в потоке со своим `GetMessageW`; остановка — `PostThreadMessageW(WM_QUIT)` и `join`. Свои события узнаются по `dwExtraInfo` = `0x2a7a`, `0x2a7b`, `0x2a7c`. После пробуждения и разблокировки экрана — `Restarted`.
+- [ ] **Шаг 1.** Прочитать `src/kbd-worker.ts` и `src/winkbd.ts`. `Mask` посылает VK `0xE8` до отпускания модификатора. Написать `WH_KEYBOARD_LL` и `WH_MOUSE_LL` в потоке со своим `GetMessageW`; остановка — `PostThreadMessageW(WM_QUIT)` и `join`. Свои события узнаются по `dwExtraInfo` = `0x2a7a`, `0x2a7b`, `0x2a7c`. Выдуманный системой левый Ctrl у AltGr (скан `0x21d`) и события чужих программ в `Input` не попадают: `Matcher` их не отличит. После пробуждения и разблокировки экрана — `Restarted`. Принятое ограничение — потерянное отпускание забранной клавиши:
+  - Когда: её отпустили над окном администратора или на защищённом экране, либо отпускание забрал чужой перехватчик. Windows об этом не сообщает и забранную клавишу нажатой не показывает.
+  - Если после неё другую клавишу не нажимали, она считается отпущенной, когда молчит больше 2 с; проверяется это на следующем событии клавиатуры или мыши, таймера нет. Нажатие той же клавиши раньше этого срока считается автоповтором: оно и его повторы пропадают до отпускания.
+  - Если до обнаружения потери нажали другую клавишу, срок перестаёт действовать. Состояние может сохраняться бессрочно. Оно сбрасывается при получении отпускания этой клавиши, при её новом нажатии, если Windows не показывает её нажатой, или при `Restarted`. В случае нового нажатия сначала передаётся пропущенное отпускание. Так сохраняется настоящее долгое удержание. Каждая потерянная клавиша очищается отдельно, `Restarted` сбрасывает все сразу.
+  - Пока она считается удержанной, не приходит `Released` её действия и не начинаются одиночные и двойные нажатия модификаторов, сочетания из одних модификаторов и удержания на модификаторе.
+  - Этап 2: диктовка с удержанием не должна полагаться только на `Released`, у записи нужен свой предел.
 - [ ] **Шаг 2.** Тест на Windows в CI: `Hook::start`, `SendInput` клавиши F24, обработчик получил её вниз и вверх за 2 с, `drop` завершился за 1 с. Если в CI нет рабочего стола для ввода, тест `#[ignore]` с этой причиной, а проверка уходит в список владельца.
 - [ ] **Шаг 3.** Список ручной проверки на Windows — в отчёт. Коммит `platform: the key hook on Windows`.
 

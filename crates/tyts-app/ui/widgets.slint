@@ -1,0 +1,498 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+
+// Around the part that Tab has reached. A click does not show it.
+export component FocusRing inherits Rectangle {
+    in property <bool> on;
+    in property <length> radius: Theme.r-sm;
+    Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: 2px;
+        border-color: on ? Theme.focus : transparent;
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    // What a screen reader says: "Set" alone does not tell which key.
+    in property <string> label: text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    height: Theme.control;
+    horizontal-stretch: 0;
+    border-width: 1px;
+    border-radius: Theme.r-sm;
+    border-color: Theme.border;
+    background: touch.has-hover && root.enabled ? Theme.raised : Theme.surface;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.strong : Theme.muted;
+            font-size: Theme.body;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (!e.repeat && (e.text == Key.Return || e.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; }
+}
+
+// A few choices side by side; the arrows move between them.
+export component Segments inherits Rectangle {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> current;
+    callback chosen(int);
+
+    accessible-role: radio-group;
+    accessible-label: root.label;
+
+    height: Theme.control;
+    horizontal-stretch: 0;
+    border-width: 1px;
+    border-radius: Theme.r-sm;
+    border-color: Theme.border;
+    background: Theme.bg;
+
+    HorizontalLayout {
+        padding: 3px;
+        for choice[i] in root.choices: Rectangle {
+            property <bool> on: i == root.current;
+            accessible-role: radio-button;
+            accessible-label: choice;
+            accessible-checkable: true;
+            accessible-checked: self.on;
+            accessible-item-index: i;
+            accessible-item-count: root.choices.length;
+            accessible-action-default => { root.chosen(i); }
+            border-radius: Theme.r-xs;
+            border-width: self.on ? 1px : 0px;
+            border-color: Theme.border;
+            background: self.on ? Theme.surface : transparent;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: choice;
+                    color: on ? Theme.strong : area.has-hover ? Theme.text : Theme.muted;
+                    font-size: Theme.small;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            area := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { if (i != root.current) { root.chosen(i); } }
+            }
+        }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.UpArrow) {
+                if (root.current > 0) { root.chosen(root.current - 1); }
+                return accept;
+            }
+            if (e.text == Key.RightArrow || e.text == Key.DownArrow) {
+                if (root.current < root.choices.length - 1) { root.chosen(root.current + 1); }
+                return accept;
+            }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; }
+}
+
+// One of many: the choice, and the list under it.
+export component Select inherits Rectangle {
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> current;
+    callback chosen(int);
+    property <int> marked;
+    property <length> scrolled;
+    property <length> line: 32px;
+    property <length> list-height: min(root.choices.length, 8) * root.line + 8px;
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.current >= 0 ? root.choices[root.current] : "";
+    accessible-action-default => { root.open(); }
+
+    height: Theme.control;
+    width: 220px;
+    border-width: 1px;
+    border-radius: Theme.r-sm;
+    border-color: Theme.border;
+    background: touch.has-hover ? Theme.raised : Theme.surface;
+
+    function reveal() {
+        if (root.marked * root.line + root.scrolled < 0) {
+            root.scrolled = -root.marked * root.line;
+        } else if ((root.marked + 1) * root.line + root.scrolled > root.list-height - 8px) {
+            root.scrolled = root.list-height - 8px - (root.marked + 1) * root.line;
+        }
+    }
+    function open() {
+        root.marked = max(0, root.current);
+        root.reveal();
+        popup.show();
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.current >= 0 ? root.choices[root.current] : "";
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 10px;
+                height: 6px;
+                stroke: Theme.muted;
+                stroke-width: 1.5px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                commands: "M 1 1 L 5 5 L 9 1";
+            }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == Key.Space || e.text == Key.DownArrow || e.text == Key.UpArrow) {
+                root.open();
+                return accept;
+            }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; }
+
+    // Nothing after `popup.close()` that comes from inside the list is sure to run: the list is gone.
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        height: root.list-height;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.r-sm;
+            clip: true;
+            FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape || e.text == Key.Tab) {
+                        popup.close();
+                        focus.focus();
+                    } else if (e.text == Key.Return || e.text == Key.Space) {
+                        root.chosen(root.marked);
+                        popup.close();
+                        focus.focus();
+                    } else if (e.text == Key.UpArrow) {
+                        root.marked = max(0, root.marked - 1);
+                        root.reveal();
+                    } else if (e.text == Key.DownArrow) {
+                        root.marked = min(root.choices.length - 1, root.marked + 1);
+                        root.reveal();
+                    } else if (e.text == Key.Home) {
+                        root.marked = 0;
+                        root.reveal();
+                    } else if (e.text == Key.End) {
+                        root.marked = root.choices.length - 1;
+                        root.reveal();
+                    }
+                    accept
+                }
+                Flickable {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    content-y <=> root.scrolled;
+                    content-height: root.choices.length * root.line;
+                    for choice[i] in root.choices: Rectangle {
+                        y: i * root.line;
+                        height: root.line;
+                        border-radius: Theme.r-xs;
+                        background: i == root.marked ? Theme.selected : transparent;
+                        accessible-role: list-item;
+                        accessible-label: choice;
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { root.chosen(i); popup.close(); }
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: choice;
+                            color: i == root.current ? Theme.accent-text : Theme.text;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            moved => { root.marked = i; }
+                            changed has-hover => { if (self.has-hover) { root.marked = i; } }
+                            clicked => { root.chosen(i); popup.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A key as every place in Tyts draws one.
+export component Keycap inherits Rectangle {
+    in property <string> text;
+    in property <bool> lit;
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: Theme.r-sm;
+    background: root.lit ? Theme.accent : Theme.border;
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 3px;
+        border-radius: Theme.r-sm - 1px;
+        background: root.lit ? Theme.accent.mix(Theme.raised, 16%) : Theme.raised;
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-bottom: 1px;
+        Text {
+            text: root.text;
+            color: root.lit ? Theme.accent-text : Theme.strong;
+            font-family: Theme.mono;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Lines that make one card.
+export component Card inherits Rectangle {
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.r-md;
+    background: Theme.surface;
+    vertical-stretch: 0;
+    VerticalLayout { @children }
+}
+
+// A line: what it is with a note under it, its control on the right.
+export component Row inherits Rectangle {
+    in property <string> text;
+    in property <string> note;
+    in property <bool> first;
+    min-height: 62px;
+    if !root.first: Rectangle {
+        x: 16px;
+        y: 0px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.border-soft;
+    }
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.text;
+                color: Theme.strong;
+                font-size: Theme.body;
+                font-weight: 500;
+                wrap: word-wrap;
+            }
+            if root.note != "": Text {
+                text: root.note;
+                color: Theme.red;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 8px;
+                @children
+            }
+        }
+    }
+}
+
+export component PageTitle inherits Text {
+    color: Theme.strong;
+    font-size: Theme.title;
+    font-weight: 600;
+    accessible-role: text;
+}
+
+// Something the person should know now, over the page.
+export component Notice inherits Rectangle {
+    in property <string> text;
+    in property <string> button;
+    callback clicked();
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.r-md;
+    background: Theme.overlay;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.amber;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: Theme.text;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+        if root.button != "": VerticalLayout {
+            alignment: center;
+            Button {
+                text: root.button;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.on;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    height: 34px;
+    border-radius: Theme.r-md;
+    background: root.on ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.text;
+        color: root.on ? Theme.strong : Theme.text;
+        font-size: Theme.body;
+        font-weight: root.on ? 600 : 400;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; radius: Theme.r-md; }
+}
+
+// The logo is text: the name in lower case, then the tap.
+export component Logo inherits HorizontalLayout {
+    accessible-role: image;
+    accessible-label: T.t("app.name", T.lang);
+    alignment: start;
+    spacing: 1.5px;
+    Text {
+        text: T.t("app.name", T.lang).to-lowercase();
+        color: Theme.strong;
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: -0.5px;
+        accessible-role: none;
+    }
+    VerticalLayout {
+        alignment: end;
+        padding-bottom: 5px;
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            border-radius: 2.5px;
+            background: Theme.duck;
+        }
+    }
+}

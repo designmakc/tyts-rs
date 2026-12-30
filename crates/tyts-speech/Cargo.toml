@@ -8,8 +8,6 @@ publish.workspace = true
 
 [dependencies]
 tinyasr.workspace = true
-
-[dev-dependencies]
 tyts-core.workspace = true
 
 [lints]

@@ -1,0 +1,85 @@
+//! What Tyts asks of the system, the same on Windows and a Mac.
+//!
+//! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
+//! and Control is Super.
+
+mod held;
+#[cfg(target_os = "macos")]
+#[path = "mac/mod.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "win/mod.rs"]
+mod sys;
+
+pub use tyts_core::{Input, Verdict};
+
+/// Every key and click of the person, heard before the program in front gets it.
+///
+/// Dropping it stops the hook. While it cannot work, input goes past Tyts.
+///
+/// The hook does not say when the person takes the permission back: it then removes itself
+/// for good. So look at `access(Permission::Accessibility)` from time to time; once it is not
+/// `Allowed`, drop the `Hook`, and start a new one when it is `Allowed` again.
+///
+/// A known limit on Windows: it may take away, without a word, the hook of a program that answers
+/// late. Typing goes on, but Tyts hears nothing until the computer wakes or is unlocked, or a new
+/// `Hook` is started.
+pub struct Hook {
+    _running: sys::Running,
+}
+
+impl Hook {
+    /// `handler` runs on the hook's own thread, and all typing waits for it: it only decides
+    /// and hands the work on. If it panics, the input goes on to the program.
+    ///
+    /// Not told: keys Tyts itself or another program sends.
+    pub fn start(
+        handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
+    ) -> Result<Hook, HookError> {
+        sys::start(handler).map(|running| Hook { _running: running })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    /// `at_ms` counts from an arbitrary moment and never goes back.
+    Input { input: Input, at_ms: u64 },
+    /// Input may have been missed: forget what is held (`Matcher::reset`). The answer is ignored.
+    Restarted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookError {
+    /// The person has not allowed it yet: see `Permission::Accessibility`.
+    NotAllowed,
+    /// The system's error code; 0 when it gave none.
+    System(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    /// To hear and keep keys. On a Mac it covers Input Monitoring too.
+    Accessibility,
+    Microphone,
+    ScreenRecording,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Allowed,
+    /// Also when it was never asked for, where the system does not tell the two apart:
+    /// a Mac does only for the microphone.
+    Denied,
+    NotAsked,
+}
+
+/// What the system lets Tyts do now. Asks the person nothing.
+pub fn access(p: Permission) -> Access {
+    sys::access(p)
+}
+
+/// Opens the page of the system's settings where the person can allow it. Only on their press:
+/// a Mac may show its own question as well, which puts Tyts on that page's list.
+pub fn open_access_settings(p: Permission) {
+    sys::open_access_settings(p);
+}

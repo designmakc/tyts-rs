@@ -1,0 +1,18 @@
+[package]
+name = "asr-bench"
+description = "Compares speech models on a set of recordings. Not a part of the program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+hound = "3.5.1"
+rubato = "5.2.0"
+tyts-core.workspace = true
+tyts-speech = { path = "../tyts-speech" }
+
+[lints]
+workspace = true
