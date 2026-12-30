@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::{Input, Lang};
+use crate::{Input, Lang, phrase};
 
 /// The second tap, or the second Ctrl+C, comes within this of the first.
 pub(crate) const DOUBLE_MS: u64 = 400;
@@ -193,10 +193,10 @@ impl Hotkey {
             let mods = mods.iter().map(|m| m.label(mac));
             mods.chain(last).collect::<Vec<_>>().join("+")
         };
-        let twice = |key: String| match lang {
-            Lang::En => format!("{key} twice"),
-            Lang::Ru => format!("{key} дважды"),
-            Lang::Uk => format!("{key} двічі"),
+        let twice = |key: String| {
+            phrase("keys.twice", lang)
+                .unwrap_or("{key}")
+                .replace("{key}", &key)
         };
         match self {
             Hotkey::Tap(vk) => tapped(*vk),

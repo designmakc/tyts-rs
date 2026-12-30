@@ -3,11 +3,13 @@
 mod hotkey;
 mod matcher;
 mod paths;
+pub mod phrases;
 mod settings;
 
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
 pub use paths::data_dir;
+pub use phrases::phrase;
 pub use settings::{LoadProblem, Settings, Theme};
 
 use serde::{Deserialize, Serialize};
