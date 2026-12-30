@@ -76,7 +76,7 @@ pub struct Rules { pub auto_fix: bool, pub two_caps: bool, pub caps_lock: bool, 
 pub enum Press { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
 pub enum Do {
     Switch { window: u64, to: u16 },
-    Press(Vec<Press>),
+    Press { keys: Vec<Press>, before: Option<u64> },   // before — после этого срока печать не начинать: Typist уже отпустил клавиши; пусто в keys — одна метка
     AskField(u32),                             // номер вопроса; ответ — field()
     Later,                                     // позвать due(), когда перехват ответил
     ConvertSelection { cycle: Vec<u16>, now: Option<u16> },   // что во что — convert_selection(); ответ — converted()
@@ -92,10 +92,10 @@ pub enum Pointer { LeftDown, LeftUp, Other }
 impl Typist {
     pub fn configure(&mut self, keyboards: Vec<Keyboard>, rules: Rules, known: Known) -> Vec<Do>;   // раскладки сменились — сначала как forget()
     pub fn set_lexicons(&mut self, lexicons: Vec<(String, Lexicon)>) -> Vec<Do>;
-    pub fn holding(&self) -> bool;             // исправление в пути: клавиши идут в очередь, раньше Matcher
+    pub fn holding(&self, replayed: bool) -> bool;   // исправление в пути: клавиши идут в очередь, раньше Matcher
     pub fn key(&mut self, vk: u16, down: bool, replayed: bool, at_ms: u64, desk: &impl Desk) -> (Verdict, Vec<Do>);
-    pub fn foreign_key(&mut self, vk: u16, down: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
-    pub fn pointer(&mut self, p: Pointer, x: i32, y: i32, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn foreign_key(&mut self, vk: u16, down: bool, at_ms: u64) -> Vec<Do>;
+    pub fn pointer(&mut self, p: Pointer, x: i32, y: i32, at_ms: u64) -> Vec<Do>;
     pub fn switch(&mut self, to: Option<u16>, at_ms: u64, desk: &impl Desk) -> Vec<Do>;   // None — следующая
     pub fn unswitch(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                 // второе нажатие двойного Ctrl отменяет переключение
     pub fn fix(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
@@ -108,7 +108,7 @@ impl Typist {
 }
 ```
 
-`holding()` остаётся `true`, пока не пришёл `pressed()`: иначе нажатие человека обгонит стирание. Нет `pressed()` или `due()` — клавиши отпускаются, в сумме не позже 500 мс. `at_ms` — часы перехвата. У `Do`, `Press`, `Told`, `Learned`, `Known` нет `Debug`: там слова человека. В программе из `left_out` нет исправления само, переключения и обучения; клавиша исправления работает.
+`holding()` остаётся `true`, пока не пришёл `pressed()`: иначе нажатие человека обгонит стирание. Нет `pressed()` или `due()` — клавиши отпускаются, в сумме не позже 500 мс. `at_ms` — часы перехвата. У `Do`, `Press`, `Told`, `Learned`, `Known` нет `Debug`: там слова человека. О поле пароля спрашиваем, пока слово набирается; нет ответа «обычное» — не запоминается ничего, даже отпечаток. В программе из `left_out` нет исправления само, переключения и обучения; клавиша исправления работает.
 
 Клавиши самого Tyts распознаёт `Matcher` из `tyts-core`: `Typist` получает только то, что он пропустил, и действия `switch`, `fix`.
 
@@ -150,7 +150,7 @@ pub fn press(keys: &[Stroke]) -> Result<(), TypeError>;     // NotAllowed, Syste
 impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError>; }  // true: новый текст снова выделен
 ```
 
-- Каждый `press` заканчивается событием-пустышкой со своей меткой: перехват съедает его и сообщает `Typed`. Так всё, что стояло в потоке раньше, уже увидено.
+- Каждый `press`, и пустой тоже, заканчивается событием-пустышкой со своей меткой: перехват съедает его и сообщает `Typed`. Так всё, что стояло в потоке раньше, уже увидено.
 - Свои нажатия несут метку Tyts, повторённые — метку повтора: первые перехват не слышит, вторые приходят как `Replayed`.
 - `selection` копирует через `ClipboardGuard` (`claim`): буфер возвращается; ничего не выделено — `None`.
 
@@ -176,7 +176,8 @@ impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<Load
 
 **Файлы:** создать `crates/tyts-app/src/layout.rs`, `ui/layout.slint`; изменить `keys.rs`, `state.rs`, `main.rs`, `window.rs`, `ui/app.slint`, `Cargo.toml`; списки слов в пакетах — `packaging/` (platform, вместе с 3.7).
 
-- В потоке перехвата: `holding()` → очередь; иначе `Matcher`; пропущенное → `Typist`. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
+- В потоке перехвата: `holding(replayed)` → сразу `key()`; иначе `Matcher`; он не ответил `Take` → сначала `key()`, потом действия `Matcher`. На отпускание `key()` может ответить `Take` и вернуть его через `Press`: выполнить.
+- Исполнитель сверяет `before` с часами перехвата прямо перед печатью и опоздавшее исправление не печатает. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
 - Пауза, запись клавиши в окне, `Restarted` → `forget()`: клавиши человека возвращаются.
 - Shift+клавиша исправления сразу после выделения с Shift работает, как в старом Tyts: `Matcher` сверяет модификаторы точно, поэтому привязать и этот вариант. Второе нажатие двойного Ctrl зовёт `unswitch`.
 - Паника в `Typist` не отключает клавиатуру: ввод идёт мимо, исправление выключается до перезапуска, об этом видно в настройках.
