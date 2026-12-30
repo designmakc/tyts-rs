@@ -1,16 +1,26 @@
 //! What every part of Tyts shares, with no operating system in it.
 
+mod corrections;
+mod files;
 mod hotkey;
 mod matcher;
+mod oldtyts;
 mod paths;
+mod phraselog;
 pub mod phrases;
 mod settings;
+mod worddiff;
+mod words;
 
+pub use corrections::{Correction, Found, add_correction, apply_corrections, find_correction};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
+pub use oldtyts::{OldWords, old_words, take_over};
 pub use paths::data_dir;
+pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
 pub use settings::{LoadProblem, Settings, Theme};
+pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};
 

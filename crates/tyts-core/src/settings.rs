@@ -1,14 +1,17 @@
 //! The person's settings: settings.json in Tyts's folder.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::Lang;
+use crate::corrections::correction_list;
+use crate::files::{beside, plain, write_whole};
+use crate::words::vocabulary_lines;
+use crate::{Correction, Lang};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +35,16 @@ pub struct Settings {
     pub window_key: String,
     /// The key that pauses Tyts and resumes it; empty for none.
     pub pause_key: String,
+    /// The key that types what is said; empty for none.
+    pub dictate_key: String,
+    /// The key that types the last phrase once more; empty for none.
+    pub again_key: String,
+    /// Whether the recording badge is shown; an error is shown either way.
+    pub dictation_badge: bool,
+    /// Words to spell, a line each, as in old Tyts: "Tyts (тиц, тыц)".
+    pub vocabulary: Vec<String>,
+    /// What dictation learned from the person's own fixes, the newest last.
+    pub corrections: Vec<Correction>,
     /// What a newer Tyts wrote: kept, so that going back a version loses nothing.
     #[serde(flatten)]
     unknown: Map<String, Value>,
@@ -55,6 +68,11 @@ impl Default for Settings {
             theme: Theme::System,
             window_key: String::new(),
             pause_key: String::new(),
+            dictate_key: String::new(),
+            again_key: String::new(),
+            dictation_badge: true,
+            vocabulary: Vec::new(),
+            corrections: Vec::new(),
             unknown: Map::new(),
         }
     }
@@ -67,9 +85,7 @@ impl Settings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
             Err(e) => return (Settings::default(), Some(LoadProblem::Unreadable(e))),
         };
-        // Notepad may put a byte order mark at the start.
-        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        if let Ok(fields) = serde_json::from_slice(json) {
+        if let Ok(fields) = serde_json::from_slice(plain(&bytes)) {
             return (Settings::from_fields(fields), None);
         }
         let kept = beside(file, ".broken");
@@ -81,15 +97,7 @@ impl Settings {
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let new = beside(file, ".new");
-        let mut out = File::create(&new)?;
-        out.write_all(&serde_json::to_vec_pretty(self)?)?;
-        out.sync_all()?;
-        drop(out);
-        fs::rename(new, file)
+        write_whole(file, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Field by field: a wrong value costs only its own field.
@@ -107,16 +115,18 @@ impl Settings {
             theme: take(&mut fields, "theme").unwrap_or(usual.theme),
             window_key: key(take(&mut fields, "windowKey")),
             pause_key: key(take(&mut fields, "pauseKey")),
+            dictate_key: key(take(&mut fields, "dictateKey")),
+            again_key: key(take(&mut fields, "againKey")),
+            dictation_badge: take(&mut fields, "dictationBadge").unwrap_or(usual.dictation_badge),
+            vocabulary: take(&mut fields, "vocabulary")
+                .map(vocabulary_lines)
+                .unwrap_or_default(),
+            corrections: take(&mut fields, "corrections")
+                .map(correction_list)
+                .unwrap_or_default(),
             unknown: fields,
         }
     }
-}
-
-/// `settings.json` → `settings.json.new`, in the same folder.
-fn beside(file: &Path, suffix: &str) -> PathBuf {
-    let mut name = file.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
 }
 
 /// The field taken out of `fields`; None when it is missing or of another kind.
@@ -289,6 +299,11 @@ mod tests {
             with("pauseKey", true.into()),
             Settings {
                 pause_key: String::new(),
+                dictate_key: String::new(),
+                again_key: String::new(),
+                dictation_badge: true,
+                vocabulary: Vec::new(),
+                corrections: Vec::new(),
                 ..all.clone()
             }
         );
@@ -350,5 +365,44 @@ mod tests {
         fs::create_dir(dir.path().join("settings.json.new")).unwrap();
         assert!(Settings::default().save(&file).is_err());
         assert_eq!(fs::read(&file).unwrap(), br#"{"theme":"dark"}"#);
+    }
+
+    #[test]
+    fn dictation_is_off_until_it_has_a_key() {
+        let s = Settings::default();
+        assert_eq!((s.dictate_key.as_str(), s.again_key.as_str()), ("", ""));
+        assert!(s.dictation_badge);
+        assert!(s.vocabulary.is_empty() && s.corrections.is_empty());
+    }
+
+    #[test]
+    fn dictation_survives_a_save() {
+        let s = loaded(
+            r#"{"dictateKey": "RightAlt", "againKey": " F9 ", "dictationBadge": false,
+                "vocabulary": ["Tyts (тиц, тыц)"], "corrections": [{"heard": "тицц", "right": "Tyts"}]}"#,
+        );
+        assert_eq!(
+            (s.dictate_key.as_str(), s.again_key.as_str()),
+            ("RightAlt", "F9")
+        );
+        assert!(!s.dictation_badge);
+        assert_eq!(s.vocabulary, ["Tyts (тиц, тыц)"]);
+        assert_eq!(s.corrections[0].right, "Tyts");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).0, s);
+    }
+
+    #[test]
+    fn a_wrong_list_costs_only_itself() {
+        let s = loaded(
+            r#"{"vocabulary": 5, "corrections": [{"heard": "тицц", "right": "Tyts"}, {"heard": 1}],
+                "dictationBadge": "no", "dictateKey": "F8"}"#,
+        );
+        assert!(s.vocabulary.is_empty());
+        assert_eq!(s.corrections.len(), 1);
+        assert!(s.dictation_badge);
+        assert_eq!(s.dictate_key, "F8");
     }
 }

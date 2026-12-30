@@ -12,16 +12,32 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 fn locate(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let var = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(dir) = var("TYTS_RS_HOME") {
-        return Some(dir);
+    match full(&var, "TYTS_RS_HOME") {
+        Some(dir) => Some(dir),
+        None => Some(beside_others(windows, &var)?.join(FOLDER)),
     }
-    let parent = if windows {
-        var("APPDATA")?
+}
+
+/// Old Tyts's folder, never written to; it may not exist.
+pub(crate) fn old_tyts_dir() -> Option<PathBuf> {
+    locate_old(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn locate_old(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(beside_others(windows, &var)?.join("Tyts"))
+}
+
+/// Where the system has every program keep its folder.
+fn beside_others(windows: bool, var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if windows {
+        full(var, "APPDATA")
     } else {
-        var("HOME")?.join("Library/Application Support")
-    };
-    Some(parent.join(FOLDER))
+        Some(full(var, "HOME")?.join("Library/Application Support"))
+    }
+}
+
+fn full(var: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
+    var(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -68,5 +84,24 @@ mod tests {
         );
         assert_eq!(locate(true, vars(&[("APPDATA", "")])), None);
         assert_eq!(locate(false, vars(&[])), None);
+    }
+
+    #[test]
+    fn old_tyts_stays_where_it_was() {
+        let set = &[
+            ("HOME", "/Users/a"),
+            ("APPDATA", "C:/a"),
+            ("TYTS_RS_HOME", "/tmp/b"),
+        ];
+        let mac = locate_old(false, vars(set)).unwrap();
+        assert_eq!(
+            mac,
+            PathBuf::from("/Users/a/Library/Application Support/Tyts")
+        );
+        assert_eq!(
+            locate_old(true, vars(set)),
+            Some(PathBuf::from("C:/a").join("Tyts"))
+        );
+        assert_eq!(locate_old(true, vars(&[])), None);
     }
 }
