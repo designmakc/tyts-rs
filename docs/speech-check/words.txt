@@ -1,0 +1,20 @@
+commit
+pull request
+merge
+Figma
+auto layout
+Node
+timeout
+code review
+endpoint
+backend
+rebase
+main
+dropdown
+sidebar
+deploy
+dashboard
+Slack
+design system
+dark mode
+screenshot
