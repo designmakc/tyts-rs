@@ -114,7 +114,10 @@ pub fn render(call: &Call, lines: &[Line], notes: &str, format: Format, lang: La
 ```rust
 pub struct MicUser { pub pid: u32, pub name: String, pub titles: Vec<String> }              // без Debug
 pub struct Watch; impl Watch { pub fn step(&mut self, seen: &Seen) -> Act; pub fn answer(&mut self, record: bool, now: Instant) -> Act; }
-pub enum Act { Nothing, Start { app, title }, Ask { app, title }, Stop, Unask, Missed { app, why } }
+pub struct Seen<'a> { pub users: Option<&'a [MicUser]>, pub now: Instant, pub mode: CallAuto, pub skip: &'a [String], pub blocked: Option<&'static str>, pub recording: Option<Began> }   // без Debug; users: None — система не ответила: ничего не начинать и не останавливать
+pub enum Began { Itself, Person }                                                            // останавливается сама только Itself
+pub enum Act { Nothing, Start { app: &'static str, title: Option<String> }, Ask { app, title }, Stop, Unask, Missed { app, why: String } }   // title: None — взять call_title
+pub const KEEP: Duration;  /* 60 с */  pub const CALL_PROGRAMS: [&str; 9];  pub fn only_app(..) -> Option<&'static str>;   // название записи, начатой человеком
 pub enum Quiet { Fine, Asks { left: u32 }, Stop }  pub fn quiet(last_heard: Instant, now: Instant) -> Quiet;
 pub fn app_of(process: &str) -> Option<&'static str>;  pub fn call_title(app: Option<&str>, at: &Zoned, lang: Lang) -> String;
 // settings.rs: callKey (пусто), callAuto: off | ask | record (off), callAutoSkip, callConsentSeen
@@ -155,7 +158,7 @@ pub fn transcribe(calls: &Calls, id: &str, speech: &Speech, among: &[Lang], word
 
 ### Задача 5.6. Страница «Созвоны» и кто держит микрофон (ui, platform)
 
-**5.6а, platform.** `pub fn microphone_users() -> Option<Vec<(u32, String, Vec<String>)>>`: Mac 14.4+ — CoreAudio, как в `mic-mac.swift`, программа вместо её помощника, названия окон только с разрешением на экран, `None` на прежних; Windows — реестр напрямую, без `reg.exe`. Спрашивать раз в 5 с и только при включённом `callAuto`. Коммит `platform: who holds the microphone`.
+**5.6а, platform.** `pub fn microphone_users() -> Option<Vec<(u32, String, Vec<String>)>>`: Mac 14.4+ — CoreAudio, как в `mic-mac.swift`, программа вместо её помощника, названия окон только с разрешением на экран, `None` на прежних; Windows — реестр напрямую, без `reg.exe`, и названия окон программы по её пути: иначе созвон в браузере там не узнать. Спрашивать раз в 5 с и только при включённом `callAuto` или пока идёт запись `Began::Itself`, в том числе на паузе Tyts: иначе её некому остановить. Коммит `platform: who holds the microphone`.
 
 **5.6б, ui.** Файлы: создать `crates/tyts-app/src/calls.rs`, `ui/calls.slint`. Список с поиском; запись: название, имена сторон и текст правятся, заметки, щелчок по реплике играет звук с этого места, «Копировать», экспорт в шесть форматов, «Расшифровать заново», «Показать в папке», «Удалить» с вопросом и «удалить только звук». Раздел настроек: клавиша, `callAuto`, программы. Час созвона (до 1500 реплик) листается без задержек: рисуются только видимые строки. Коммит `app: the calls page`.
 
