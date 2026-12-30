@@ -9,3 +9,8 @@ Interface: Slint (https://slint.dev), used under the Slint Royalty-free License 
 
 Fonts: Inter 4.1 (https://github.com/rsms/inter) and JetBrains Mono 2.304 (https://github.com/JetBrains/JetBrainsMono),
   SIL Open Font License 1.1; the licenses are beside the fonts in crates/tyts-app/assets/fonts.
+
+Common words (assets/layout/*.txt: the most frequent words of ten languages, which tell the keyboard layout a word was meant for)
+  From FrequencyWords by Hermit Dave (https://github.com/hermitdave/FrequencyWords), counted over the OpenSubtitles 2018
+  corpus (https://opus.nlpl.eu/OpenSubtitles.php), Creative Commons Attribution-ShareAlike 4.0
+  (https://creativecommons.org/licenses/by-sa/4.0/). The lists are a derived work and are shared under the same license.

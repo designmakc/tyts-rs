@@ -1,0 +1,182 @@
+# Этап 3. Раскладка: план
+
+> **Агентам:** обязательный навык — superpowers:subagent-driven-development (или superpowers:executing-plans). Шаги отмечаются галочками.
+
+Статус: **принят ведущим 2026-12-30** по поручению владельца «доведи перенос до финиша, меня зови только по очень важным функциям». Отличия от старого Tyts перечислены ниже, владелец может их поменять.
+
+**Цель:** клавиша переключает раскладку, слово в чужой раскладке исправляется само или по клавише, Tyts учится на исправлениях. На Mac и Windows.
+
+**Устройство:** решения — чистый код в новом крейте `tyts-layout`, с тестами старого Tyts. `tyts-platform` даёт раскладки системы, окно впереди, вопрос о поле пароля и печать. `tyts-app` соединяет их в потоке перехвата.
+
+**Проект:** `docs/superpowers/specs/2026-12-30-tyts-rs-design.md`, «Потоки» и «Правила». **Откуда:** `reference/src/{layoutfix,typist,learning}.ts` с тестами, `kbd-worker.ts`, `winkbd.ts`, `kbdmac*.ts`, `build/kbd-mac.swift`, `field-worker.ts`, `uia.ts`; причины — `reference/docs/history.md`.
+
+## Общие условия
+
+- На событие клавиатуры — до 5 мс, без файлов, замков, ожидания и вопросов к другим программам. Долгое узнаётся в другом потоке заранее или после ответа перехвата.
+- Любой сбой пропускает ввод к программе. Клавиши, задержанные на время исправления, возвращаются всегда, по порядку, не позже чем через 500 мс.
+- В поле пароля слово не исправляется само и ничему не учит. Поле не ответило за 300 мс: исправляем, но не учимся.
+- Набранное живёт только в памяти, до 500 нажатий. В журналах и ошибках — количества. В `learning.json` — слова, которые Tyts выучил; слова на пути к этому — только солёный отпечаток.
+- Своих клавиш по умолчанию нет, исправление само по себе выключено: новый Tyts не спорит со старым.
+- Память: списки только тех языков, между которыми идёт переключение, до 3 МБ на язык; исправление выключено и клавиши нет — списки не загружены. Простой вместе с ними — до 50 МБ.
+- Списки слов — CC BY-SA 4.0: файлы без изменений, строка в `NOTICE`.
+
+## Что отличается от старого Tyts
+
+- **Нет значка раскладки у курсора и в трее, нет звуков** переключения и исправления. Понадобятся — добавим отдельной задачей.
+- **Правила для программ** — только список, где Tyts не исправляет и не переключает. Своей раскладки у программы нет.
+- Меню на одной клавише, полоска у выделения и переписывание в стиле не переносятся (их нет в проекте); их случаи в `typist.test.ts` пропускаются, каждый назван в отчёте.
+
+## На что смотреть
+
+- Быстрый набор обгоняет исправление: буквы не теряются и не меняются местами (3.2, 3.5).
+- Программа не приняла раскладку (Chromium): следующее слово исправляется, а не считается верным (3.2).
+- Человек нажал ⌘ или щёлкнул мышью, пока исправление ждёт: ничего не стирается в другом месте (3.2, 3.5).
+- Одновременно включён старый Tyts или другой переключатель: чужие нажатия не ломают слово и не зацикливаются (3.2, 3.3).
+- Система без одной из раскладок, раскладка без списка слов: клавиша всё равно переключает (3.1, 3.2).
+
+---
+
+### Задача 3.1. Слова и выбор раскладки (logic)
+
+**Файлы:** создать `crates/tyts-layout/{Cargo.toml,src/lib.rs,src/table.rs,src/lexicon.rs,src/fix.rs}`, `assets/layout/*.txt` (десять файлов из `reference/media/layout/`), строка в `NOTICE` — ведущий.
+
+**Interfaces — даёт:**
+
+```rust
+pub struct Stroke { pub vk: u16, pub shift: bool, pub caps: bool, pub layout: u16 }   // layout — номер в наборе Keyboard
+pub struct KeyTable { /* (vk, shift) ↔ char */ }
+impl KeyTable { pub fn new(keys: impl IntoIterator<Item = ((u16, bool), char)>) -> KeyTable; pub fn char_of(&self, vk: u16, shift: bool, caps: bool) -> Option<char>; pub fn key_of(&self, c: char) -> Option<(u16, bool)>; }
+pub struct Lexicon { /* одна строка со словами, отсортированный указатель, места, тройки букв; слова человека отдельно */ }
+impl Lexicon { pub fn new(words: String) -> Lexicon; pub fn rank(&self, word: &str) -> Option<u32>; pub fn set_own(&mut self, words: &[String]); }
+pub struct Reading { pub layout: u16, pub lang: String, pub text: String }
+pub fn choose_fix(..) / best_layout(..) / meant_there(..) / words_meant(..) / learnable(..) / case_slip(..) / source_layout(..) / convert_text(..)   // как в layoutfix.ts, доводы те же
+```
+
+- [ ] **Шаг 1.** Перенести все тесты `layoutfix.test.ts` и `layouts.fixture.ts`; имена на английском по смыслу старых.
+- [ ] **Шаг 2.** `Lexicon` без отдельной строки на слово. Тест: порядок, повторы, `own` поверх списка и возврат к прежнему. Проверка `--release` на настоящих файлах: память одного языка до 3 МБ, загрузка до 100 мс, `choose_fix` с тремя языками до 0,2 мс; числа в отчёт.
+- [ ] **Шаг 3.** Код. Регулярные выражения не нужны: проверки посимвольные. Коммит `layout: word lists and the choice of a layout`.
+
+### Задача 3.2. Набор и исправление: `Typist` (logic)
+
+**Файлы:** создать `crates/tyts-layout/src/typist.rs` (можно разделить: `run.rs`, `fixkey.rs`, `learn.rs`), `tests/`.
+
+**Interfaces — даёт:**
+
+```rust
+/// Что видно без ожидания; два исполнения: система и поле для тестов.
+pub trait Desk {
+    fn front(&self) -> Front;                 // { window: u64, program: String } — имя программы строчными
+    fn layout(&self) -> Option<u16>;          // раскладка окна впереди
+    fn caps(&self) -> bool;
+    fn full_screen(&self) -> bool;
+}
+pub struct Keyboard { pub id: String, pub lang: String, pub table: KeyTable }
+pub struct Rules { pub auto_fix: bool, pub two_caps: bool, pub caps_lock: bool, pub on_pause: bool, pub learn: bool, pub quiet_full_screen: bool, pub left_out: Vec<String>, pub keep: Vec<String>, pub cycle: Vec<String>, pub languages: Vec<String> }
+pub enum Press { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
+pub enum Do {
+    Switch { window: u64, to: u16 },
+    Press(Vec<Press>),
+    AskField,                                  // ответ — field()
+    Later,                                     // позвать due(), когда перехват ответил
+    ConvertSelection { from: u16, to: u16 },   // ответ — converted()
+    Tell(Told),
+}
+pub enum Told { Kept(String), FixedByHand(Learned), Tally { hash: String, count: u32, word: Option<Learned> }, Unlearn(String), NotLearned, SwitchIgnored }
+pub struct Learned { pub word: String, pub lang: String }
+pub enum Field { Password, Plain, Unknown }
+pub enum Pointer { LeftDown, LeftUp, Other }
+
+impl Typist {
+    pub fn configure(&mut self, keyboards: Vec<Keyboard>, lexicons: Vec<(String, Lexicon)>, rules: Rules, known: Known);
+    pub fn holding(&self) -> bool;             // исправление в пути: клавиши идут в очередь, раньше Matcher
+    pub fn key(&mut self, vk: u16, down: bool, at_ms: u64, desk: &impl Desk) -> (Verdict, Vec<Do>);
+    pub fn foreign_key(&mut self, vk: u16, down: bool);
+    pub fn pointer(&mut self, p: Pointer, x: i32, y: i32, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn switch(&mut self, to: Option<u16>, at_ms: u64, desk: &impl Desk) -> Vec<Do>;   // None — следующая
+    pub fn fix(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn field(&mut self, answer: Field, at_ms: u64) -> Vec<Do>;
+    pub fn converted(&mut self, selected: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn due(&mut self, desk: &impl Desk) -> Vec<Do>;
+    pub fn tick(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                      // раз в 100 мс
+    pub fn forget(&mut self) -> Vec<Do>;       // перехват начат заново, Tyts на паузе: задержанное вернуть
+}
+```
+
+Клавиши самого Tyts распознаёт `Matcher` из `tyts-core`: `Typist` получает только то, что он пропустил, и действия `switch`, `fix`.
+
+- [ ] **Шаг 1.** Перенести `Desk` из `typist.test.ts` и случаи разделов: fixing as one types; short words, apostrophes and three layouts; the fix key; learning; the switch key; the layout and Caps Lock; `kbdmac-typist.test.ts`. Не переносятся: стили, меню, полоска, значок, звуки, ожидание клавиши в поле (это `Listener`), клавиши главного процесса (это `Matcher`): список в отчёт.
+- [ ] **Шаг 2.** Свои случаи: ответ о поле не пришёл → задержанные клавиши вернулись по порядку; `forget` посреди исправления → то же; щелчок или другое окно впереди, пока исправление ждёт → не стирать, вернуть клавиши; случайный набор в 10 000 нажатий тремя раскладками с задержками: без исправления текст поля равен набранному, с ним не пропала ни одна клавиша.
+- [ ] **Шаг 3.** Код. `key` с тремя языками — до 1 мс в `--release` на каждом нажатии; число в отчёт. Коммит `layout: the typist`.
+
+### Задача 3.3. Раскладки, окно впереди, поле пароля (platform)
+
+**Файлы:** создать `crates/tyts-platform/src/{keyboards,field}.rs`, `mac/{keyboards,field}.rs`, `win/{keyboards,field}.rs`; изменить `lib.rs`, `mac/hook.rs`, `win/hook.rs`, `Cargo.toml`.
+
+**Interfaces — даёт:**
+
+```rust
+pub struct SystemKeyboard { pub id: String, pub name: String, pub lang: String, pub keys: Vec<((u16, bool), char)> }
+pub fn keyboards() -> Vec<SystemKeyboard>;                  // главный поток
+pub struct Desktop;                                         // дёшево, из потока перехвата: последнее известное состояние
+impl Desktop { pub fn start(changed: impl Fn() + Send + 'static) -> Desktop; pub fn front(&self) -> (u64, String); pub fn keyboard(&self) -> Option<String>; pub fn caps(&self) -> bool; pub fn full_screen(&self) -> bool; pub fn switch_to(&self, window: u64, id: &str); }
+pub enum FieldKind { Password, Plain, Unknown }
+pub fn ask_field(answered: impl FnOnce(FieldKind) + Send + 'static);   // свой поток
+// HookEvent: добавляются Replayed { input, at_ms } (своё повторённое нажатие человека), Foreign { vk, down }, Pointer { kind, x, y, at_ms }
+```
+
+- Mac: функции TIS зовутся только из главного потока, иначе система роняет программу; поток перехвата читает запомненное, оно обновляется по уведомлениям `kTISNotifySelectedKeyboardInputSourceChanged` и `…EnabledKeyboardInputSourcesChanged`. Поле пароля: `IsSecureEventInputEnabled` или `AXSecureTextField`.
+- Windows: `switch_to` просит и окно с фокусом, и рамку (`winkbd.ts switchLayout`); полный экран — по `quietFor`; пароль — UI Automation, поток с COM.
+
+- [ ] **Шаг 1.** Тесты: таблицы настоящих раскладок системы (US и, если есть, русская и украинская: буквы на своих местах, мёртвые клавиши пропущены); `quietFor` из `winkbd.quiet.test.ts`; язык из кода раскладки. Вживую на Mac: своё окно с обычным и парольным полем; раскладка после пробы прежняя.
+- [ ] **Шаг 2.** Код. Чтение `Desktop` — до 0,2 мс, число в отчёт. Коммит `platform: layouts, the window in front, password fields`.
+
+### Задача 3.4. Печать исправления и выделение (platform)
+
+**Файлы:** создать `crates/tyts-platform/src/typing.rs`, `mac/typing.rs`, `win/typing.rs`; изменить `paste.rs`, `mac/paste.rs`, `win/paste.rs`, `examples/`.
+
+**Interfaces — даёт:**
+
+```rust
+pub enum Stroke { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
+pub fn press(keys: &[Stroke]) -> Result<(), TypeError>;     // NotAllowed, System(i32)
+impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError>; }  // true: новый текст снова выделен
+```
+
+- Свои нажатия несут метку Tyts, повторённые — метку повтора: первые перехват не слышит, вторые приходят как `Replayed`.
+- `selection` копирует через `ClipboardGuard` (`claim`): буфер возвращается; ничего не выделено — `None`.
+
+- [ ] **Шаг 1.** Тесты: порядок и метки событий; текст с символами вне BMP. В своём окне: стереть 6, напечатать «привет», повторить две клавиши — поле верное; выделение заменено, буфер прежний. Windows — в CI.
+- [ ] **Шаг 2.** Код. Коммит `platform: typing a fix`.
+
+### Задача 3.5. Обучение и настройки (logic)
+
+**Файлы:** создать `crates/tyts-layout/src/learning.rs`; изменить `tyts-core/src/{settings,phrases,paths,oldtyts}.rs`.
+
+**Interfaces — даёт:**
+
+```rust
+pub struct Learning { /* learning.json: salt, fixedOnce, alwaysFix, myWords, tally — вид файла как в старом Tyts */ }
+impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<LoadProblem>); pub fn hear(&mut self, told: &Told) -> bool; /* true: слова для Typist изменились */ pub fn known(&self) -> Known; pub fn remove(..); pub fn forget_all(&mut self); pub fn save(&mut self) -> io::Result<()>; }
+// settings.rs: switchKey, fixKey, layoutKeys, layouts, autoFix (false), fixTwoCaps, fixCapsLock (true), fixOnPause (false), learn (true), keepWords, leftOut, quietFullScreen (true)
+```
+
+- [ ] **Шаг 1.** Перенести `learning.test.ts` (кроме резервной копии); испорченный файл → `.broken`, ничего не затёрто; запись через `write_whole`. Чтение `keepWords` и `learning.json` старого Tyts — только на чтение.
+- [ ] **Шаг 2.** Код и фразы страницы «Раскладка» на трёх языках (готовые переводы из `reference/src/i18n`). Коммит `layout: what it learns`.
+
+### Задача 3.6. Соединение и страница «Раскладка» (ui)
+
+**Файлы:** создать `crates/tyts-app/src/layout.rs`, `ui/layout.slint`; изменить `keys.rs`, `state.rs`, `main.rs`, `window.rs`, `ui/app.slint`, `Cargo.toml`; списки слов в пакетах — `packaging/` (platform, вместе с 3.7).
+
+- В потоке перехвата: `holding()` → очередь; иначе `Matcher`; пропущенное → `Typist`. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
+- Пауза, запись клавиши в окне, `Restarted` → `forget()`: клавиши человека возвращаются.
+- Паника в `Typist` не отключает клавиатуру: ввод идёт мимо, исправление выключается до перезапуска, об этом видно в настройках.
+
+- [ ] **Шаг 1.** Тесты `Listener` с настоящими `Matcher` и `Typist`: клавиша переключения не доходит до программы; слово исправлено, очередь вернулась; `Replayed` не попадает в очередь второй раз; пауза посреди исправления.
+- [ ] **Шаг 2.** Страница: исправление само; клавиши переключения, исправления и каждой раскладки; через какие раскладки идти; слова, которые не трогать; чему научился, с удалением и «Забыть всё»; программы-исключения. Снимки в двух темах на трёх языках. Старый Tyts исправляет сам (`autoFix` в его настройках) → напоминание.
+- [ ] **Шаг 3.** Вживую на Mac в своём окне, при простое: `ghbdtn ` → «привет », клавиша исправления туда и обратно, поле пароля, быстрый набор 20 знаков в секунду без потерь. Коммит `app: layouts`.
+
+### Задача 3.7. Замер и сборка (platform)
+
+- [ ] Память в простое со списками трёх языков (до 50 МБ); задержка перехвата: 95-й процентиль и худшая (до 5 мс); размер установщиков; CI на двух системах. Списки слов в пакетах Mac и Windows. Коммит `packaging: word lists`.
+
+**Ворота этапа:** перенесённые тесты проходят; старый Tyts с выключенным исправлением рядом не мешает. Дневная проверка владельца — вместе с пробой диктовки.

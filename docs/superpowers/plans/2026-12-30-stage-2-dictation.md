@@ -129,6 +129,9 @@ impl Paster {
     pub fn start() -> Result<Paster, PasteError>;
     /// Ждёт отпускания модификаторов (до 1,5 с), нажимает Ctrl+V или ⌘V, ждёт чтения. Не звать из главного потока и из перехвата.
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError>;
+    /// Обычная копия, как у человека: без меток Tyts, прежнее не возвращается. Добавляет 2.4 для обеих систем, берёт 2.7.
+    /// Пока идёт вставка и 150 мс после, другие потоки Tyts буфер на Mac не трогают: AppKit роняет программу.
+    pub fn copy(&self, text: &str) -> Result<(), PasteError>;
 }
 pub enum Landed { Read, NotRead }        // NotRead: за 2,5 с текст никто не забрал
 pub enum PasteError { Busy, NotAllowed, System(i32) } // Busy: буфер держит другая программа дольше 930 мс
