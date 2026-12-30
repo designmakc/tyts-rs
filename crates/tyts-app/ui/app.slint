@@ -22,6 +22,8 @@ export component AppWindow inherits Window {
     in property <KeyLine> pause-key;
     in property <bool> can-record;
     in property <bool> old-tyts;
+    // Which keys will do, while one is recorded.
+    in property <string> hint;
     callback language-chosen(int);
     callback theme-chosen(int);
     callback native-chosen(int);
@@ -89,6 +91,7 @@ export component AppWindow inherits Window {
                     pause-key: root.pause-key;
                     can-record: root.can-record;
                     old-tyts: root.old-tyts;
+                    hint: root.hint;
                     record(i) => { root.record(i); }
                     cancel => { root.cancel(); }
                     clear(i) => { root.clear(i); }

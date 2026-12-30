@@ -73,6 +73,16 @@ phrases! {
     "keys.pause" { en: "Pause", uk: "Пауза", ru: "Пауза" }
     "keys.notSet" { en: "not set", uk: "не задано", ru: "не задано" }
     "keys.pressKeys" { en: "Press keys…", uk: "Натисніть клавіші…", ru: "Нажмите клавиши…" }
+    "keys.hintWin" {
+        en: "A letter or a digit goes with Ctrl, Alt, Shift or Win. Alone: those keys, once or twice, F1–F24, the side buttons of the mouse. Esc cancels.",
+        uk: "Літера чи цифра — разом із Ctrl, Alt, Shift чи Win. Окремо: самі ці клавіші, раз або двічі, F1–F24, бокові кнопки миші. Esc — скасувати.",
+        ru: "Буква или цифра — вместе с Ctrl, Alt, Shift или Win. Отдельно: сами эти клавиши, раз или два, F1–F24, боковые кнопки мыши. Esc — отмена."
+    }
+    "keys.hintMac" {
+        en: "A letter or a digit goes with ⌘, ⌥, ⇧ or ⌃. Alone: those keys, once or twice, F1–F24, the side buttons of the mouse. Esc cancels.",
+        uk: "Літера чи цифра — разом із ⌘, ⌥, ⇧ чи ⌃. Окремо: самі ці клавіші, раз або двічі, F1–F24, бокові кнопки миші. Esc — скасувати.",
+        ru: "Буква или цифра — вместе с ⌘, ⌥, ⇧ или ⌃. Отдельно: сами эти клавиши, раз или два, F1–F24, боковые кнопки мыши. Esc — отмена."
+    }
     "keys.record" { en: "Set", uk: "Задати", ru: "Задать" }
     "keys.clear" { en: "Clear", uk: "Очистити", ru: "Очистить" }
     "keys.twice" { en: "{key} twice", uk: "{key} двічі", ru: "{key} дважды" }

@@ -12,6 +12,8 @@ use std::process::ExitCode;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
+use slint::winit_030::winit::event_loop::{ActiveEventLoop, DeviceEvents};
+use slint::winit_030::{CustomApplicationHandler, EventResult};
 use slint::{Timer, TimerMode};
 use tyts_platform::{Permission, open_access_settings};
 
@@ -91,8 +93,21 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// On Windows winit listens to the keyboard itself, for events nobody here uses, and while its
+/// window is in front Windows may then keep the keys from our hook. On a Mac this does nothing.
+struct KeysAreForTheHook;
+
+impl CustomApplicationHandler for KeysAreForTheHook {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) -> EventResult {
+        event_loop.listen_device_events(DeviceEvents::Never);
+        EventResult::Propagate
+    }
+}
+
 fn select_backend() -> Result<(), slint::PlatformError> {
-    let backend = slint::BackendSelector::new().backend_name("winit".into());
+    let backend = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_custom_application_handler(KeysAreForTheHook);
     #[cfg(target_os = "macos")]
     let backend = {
         use slint::winit_030::winit::platform::macos::{

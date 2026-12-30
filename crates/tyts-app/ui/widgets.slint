@@ -212,6 +212,7 @@ export component Select inherits Rectangle {
     }
     FocusRing { on: focus.has-focus; }
 
+    // Nothing after `popup.close()` that comes from inside the list is sure to run: the list is gone.
     popup := PopupWindow {
         x: 0px;
         y: root.height + 4px;
@@ -231,9 +232,9 @@ export component Select inherits Rectangle {
                         popup.close();
                         focus.focus();
                     } else if (e.text == Key.Return || e.text == Key.Space) {
+                        root.chosen(root.marked);
                         popup.close();
                         focus.focus();
-                        root.chosen(root.marked);
                     } else if (e.text == Key.UpArrow) {
                         root.marked = max(0, root.marked - 1);
                         root.reveal();
@@ -265,7 +266,7 @@ export component Select inherits Rectangle {
                         accessible-label: choice;
                         accessible-item-selected: i == root.current;
                         accessible-item-index: i;
-                        accessible-action-default => { popup.close(); root.chosen(i); }
+                        accessible-action-default => { root.chosen(i); popup.close(); }
                         Text {
                             x: 8px;
                             width: parent.width - 16px;
@@ -281,7 +282,7 @@ export component Select inherits Rectangle {
                             mouse-cursor: pointer;
                             moved => { root.marked = i; }
                             changed has-hover => { if (self.has-hover) { root.marked = i; } }
-                            clicked => { popup.close(); root.chosen(i); }
+                            clicked => { root.chosen(i); popup.close(); }
                         }
                     }
                 }

@@ -130,6 +130,12 @@ pub fn show(ui: &AppWindow, view: &View) {
     ui.set_pause_key(key_line(view.state, Action::Pause));
     ui.set_can_record(view.hearing == Hearing::Works);
     ui.set_old_tyts(view.old_tyts);
+    let hint = match view.state.recording {
+        None => String::new(),
+        Some(_) if cfg!(target_os = "macos") => say("keys.hintMac", lang),
+        Some(_) => say("keys.hintWin", lang),
+    };
+    ui.set_hint(hint.into());
     ui.set_notices(model(notices(view).into_iter()));
 }
 
@@ -218,8 +224,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
-    use slint::{LogicalSize, PhysicalSize, Rgba8Pixel, SharedPixelBuffer};
+    use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize, PhysicalSize, Rgba8Pixel, SharedPixelBuffer};
 
     use crate::Page;
 
@@ -291,9 +297,54 @@ mod tests {
             window.dispatch_event(WindowEvent::KeyReleased { text });
         }
 
+        fn click(&self, (x, y): (u32, u32)) {
+            let position = LogicalPosition::new(x as f32, y as f32);
+            let button = PointerEventButton::Left;
+            let window = self.ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        }
+
+        /// What clicks all over `page` ask for, each thing once, in the order of reading.
+        fn clicks_ask(&self, page: Page) -> Vec<Asked> {
+            let mut all = Vec::new();
+            for point in points() {
+                self.ui.set_page(page);
+                self.click(point);
+                for asked in self.asked() {
+                    if !all.contains(&asked) {
+                        all.push(asked);
+                    }
+                }
+                // The list, when that opened it.
+                self.press(Key::Escape);
+            }
+            all
+        }
+
+        /// Where the list of languages opens: only there the keys after the click choose.
+        fn list(&self) -> (u32, u32) {
+            let opens = |point: &(u32, u32)| {
+                self.ui.set_page(Page::General);
+                self.click(*point);
+                self.press(Key::DownArrow);
+                self.press(Key::Return);
+                self.asked().iter().any(|a| matches!(a, Asked::Native(_)))
+            };
+            points().find(opens).expect("the list")
+        }
+
         fn asked(&self) -> Vec<Asked> {
             self.asked.take()
         }
+    }
+
+    /// Close enough together to hit the smallest thing there is to click.
+    fn points() -> impl Iterator<Item = (u32, u32)> {
+        (5..560)
+            .step_by(12)
+            .flat_map(|y| (5..860).step_by(20).map(move |x| (x, y)))
     }
 
     fn save(picture: &SharedPixelBuffer<Rgba8Pixel>, file: &Path) {
@@ -371,6 +422,95 @@ mod tests {
         d.press(Key::Tab);
         d.press(Key::Return);
         assert_eq!(d.asked(), [Asked::Record(Action::Pause)]);
+    }
+
+    #[test]
+    fn a_click_chooses_from_the_list() {
+        let mut d = Desk::new(860, 560);
+        let codes: Vec<_> = native_codes().collect();
+        // The first is chosen, so the list opens on its top.
+        d.state.settings.native = codes[0].into();
+        d.show();
+        let (x, y) = d.list();
+        let mut chosen = Vec::new();
+        // From the list's box down past its end: a click there closes the list.
+        for below in (30..360).step_by(8) {
+            d.click((x, y + below));
+            assert_eq!(d.asked(), [], "the list is closed");
+            d.click((x, y));
+            d.click((x, y + below));
+            chosen.extend(d.asked());
+        }
+        chosen.dedup();
+        let shown = codes.iter().take(8).map(|code| Asked::Native(code));
+        assert_eq!(chosen, shown.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_click_works_everything_on_the_general_page() {
+        let d = Desk::new(860, 560);
+        d.click((60, 105));
+        assert_eq!(d.ui.get_page(), Page::Keys);
+        d.click((60, 70));
+        assert_eq!(d.ui.get_page(), Page::General);
+        d.asked();
+        let asked = d.clicks_ask(Page::General);
+        // The choice there is already is not asked for again.
+        let now = &d.state.settings;
+        for lang in Lang::ALL {
+            let changes = lang != now.ui_language;
+            assert_eq!(asked.contains(&Asked::Language(lang)), changes);
+        }
+        for (theme, _) in THEMES {
+            let changes = theme != now.theme;
+            assert_eq!(asked.contains(&Asked::Theme(theme)), changes);
+        }
+    }
+
+    #[test]
+    fn a_click_works_everything_on_the_keys_page() {
+        let mut d = Desk::new(860, 560);
+        d.state.settings.window_key = "F9".into();
+        d.state.settings.pause_key = "F10".into();
+        d.show();
+        let buttons = [
+            Asked::Record(Action::OpenWindow),
+            Asked::Clear(Action::OpenWindow),
+            Asked::Record(Action::Pause),
+            Asked::Clear(Action::Pause),
+        ];
+        let mut asked = d.clicks_ask(Page::Keys);
+        asked.retain(|a| *a != Asked::StopRecording);
+        assert_eq!(asked, buttons);
+
+        // The one being recorded has Cancel alone.
+        d.state.record(Action::OpenWindow);
+        d.show();
+        let asked = d.clicks_ask(Page::Keys);
+        assert!(asked.contains(&Asked::StopRecording));
+        assert_eq!(asked[asked.len() - 2..], buttons[2..]);
+        assert!(!asked.contains(&buttons[0]) && !asked.contains(&buttons[1]));
+
+        d.state.give_up_recording();
+        d.hearing = Hearing::NotAllowed;
+        d.show();
+        let asked = d.clicks_ask(Page::Keys);
+        assert!(asked.contains(&Asked::OpenAccess));
+        assert!(!asked.iter().any(|a| matches!(a, Asked::Record(_))));
+    }
+
+    #[test]
+    fn while_recording_the_page_tells_which_keys_will_do() {
+        let mut d = Desk::new(860, 560);
+        d.state.settings.window_key = "F9".into();
+        d.show();
+        assert_eq!(d.ui.get_hint(), "");
+        d.state.record(Action::Pause);
+        d.show();
+        assert!(d.ui.get_hint().contains("F1–F24"));
+        d.state.give_up_recording();
+        d.show();
+        assert_eq!(d.ui.get_hint(), "");
     }
 
     #[test]
@@ -497,6 +637,16 @@ mod tests {
                 let file = format!("narrow-{title}-{}.png", lang.code());
                 save(&d.picture(), &folder.join(file));
             }
+            d.state.record(Action::Pause);
+            d.show();
+            // The hint of each system, on any of them.
+            for (key, os) in [("keys.hintMac", "mac"), ("keys.hintWin", "win")] {
+                d.ui.set_hint(say(key, lang).into());
+                let picture = d.ui.window().take_snapshot().unwrap();
+                let file = format!("narrow-recording-{os}-{}.png", lang.code());
+                save(&picture, &folder.join(file));
+            }
+            d.state.give_up_recording();
         }
     }
 }

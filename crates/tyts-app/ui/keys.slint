@@ -48,6 +48,7 @@ export component KeysPage inherits VerticalLayout {
     in property <KeyLine> pause-key;
     in property <bool> can-record;
     in property <bool> old-tyts;
+    in property <string> hint;
     callback record(int);
     callback cancel();
     callback clear(int);
@@ -74,5 +75,11 @@ export component KeysPage inherits VerticalLayout {
             cancel => { root.cancel(); }
             clear => { root.clear(1); }
         }
+    }
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Theme.muted;
+        font-size: Theme.small;
+        wrap: word-wrap;
     }
 }
