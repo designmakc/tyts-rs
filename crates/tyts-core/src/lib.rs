@@ -1,8 +1,12 @@
 //! What every part of Tyts shares, with no operating system in it.
 
+mod hotkey;
+mod matcher;
 mod paths;
 mod settings;
 
+pub use hotkey::{Hotkey, Mod, Recorder, Side};
+pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
 pub use paths::data_dir;
 pub use settings::{LoadProblem, Settings, Theme};
 
