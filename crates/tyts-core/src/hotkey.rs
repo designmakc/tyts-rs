@@ -384,6 +384,11 @@ impl Recorder {
         !self.held.is_empty()
     }
 
+    /// When the first C of `Control+C*2` went down, while a second one may follow.
+    pub fn copied_at(&self) -> Option<u64> {
+        self.last_copy
+    }
+
     fn modifier_down(&mut self, vk: u16, at: u64) {
         if self.held.contains(&vk) {
             return;
@@ -605,6 +610,36 @@ mod tests {
             record(&[Down(CTRL), Down(SHIFT), Down(C)]),
             ["Control+Shift+C"]
         );
+    }
+
+    #[test]
+    fn the_first_copy_is_told_while_a_second_may_follow() {
+        let key = |vk, down| Input::Key { vk, down };
+        let mut r = Recorder::default();
+        r.feed(key(CTRL, true), 1000);
+        assert_eq!(r.copied_at(), None);
+        r.feed(key(C, true), 1100);
+        assert_eq!(r.copied_at(), Some(1100));
+        // Held down, it repeats.
+        r.feed(key(C, true), 1300);
+        r.feed(key(C, false), 1400);
+        r.feed(key(CTRL, false), 1410);
+        r.feed(key(CTRL, true), 1420);
+        assert_eq!(r.copied_at(), Some(1100));
+        // Too slow for the second: the first again.
+        assert_eq!(r.feed(key(C, true), 1600), None);
+        assert_eq!(r.copied_at(), Some(1600));
+        r.feed(key(C, false), 1650);
+        assert_eq!(r.feed(key(C, true), 1700), Some(Hotkey::CopyTwice));
+        assert_eq!(r.copied_at(), None);
+
+        for other in [key(0x56, true), key(0x1b, true), Input::OtherMouse] {
+            let mut r = Recorder::default();
+            r.feed(key(CTRL, true), 1000);
+            r.feed(key(C, true), 1100);
+            r.feed(other, 1200);
+            assert_eq!(r.copied_at(), None, "{other:?}");
+        }
     }
 
     #[test]

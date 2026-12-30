@@ -41,6 +41,8 @@ pub struct Recording {
     pub tap: Option<Hotkey>,
     /// A modifier is down: a second tap may have begun.
     pressing: bool,
+    /// When Ctrl+C came once: a second one makes it a key.
+    pub copied: Option<u64>,
     until: Instant,
 }
 
@@ -132,6 +134,7 @@ impl State {
             action,
             tap: None,
             pressing: false,
+            copied: None,
             until: Instant::now() + RECORDING,
         });
     }
@@ -144,6 +147,7 @@ impl State {
         if matches!(hotkey, Hotkey::Tap(_)) {
             recording.tap = Some(hotkey);
             recording.pressing = false;
+            recording.copied = None;
             return false;
         }
         let action = recording.action;
@@ -177,6 +181,22 @@ impl State {
             self.stop_recording();
         }
         over
+    }
+
+    /// Ctrl+C came once, or something else came after it.
+    pub fn copied(&mut self, at_ms: Option<u64>) {
+        if let Some(recording) = &mut self.recording {
+            recording.copied = at_ms;
+        }
+    }
+
+    /// The time for a second C is over. A later first one waits for its own.
+    pub fn copy_over(&mut self, at_ms: u64) {
+        if let Some(recording) = &mut self.recording
+            && recording.copied == Some(at_ms)
+        {
+            recording.copied = None;
+        }
     }
 
     /// The recording is over: a tap no second one followed is the key.
@@ -370,20 +390,24 @@ mod tests {
     }
 
     impl Desk {
-        /// Recording, with one tap of Ctrl that ended at 1000.
-        fn tapped() -> Desk {
+        fn recording() -> Desk {
             let (_dir, _, mut state) = fresh();
             let (orders, receiver) = channel();
             let (sender, heard) = channel();
             state.record(Action::Pause);
             orders.send(state.order()).unwrap();
-            let mut desk = Desk {
+            Desk {
                 state,
                 listener: Listener::new(receiver, sender.clone()),
                 heard,
                 sender,
                 _dir,
-            };
+            }
+        }
+
+        /// Recording, with one tap of Ctrl that ended at 1000.
+        fn tapped() -> Desk {
+            let mut desk = Desk::recording();
             desk.key(CTRL, true, 900);
             desk.key(CTRL, false, 1000);
             desk
@@ -411,6 +435,9 @@ mod tests {
                     Heard::Pressing => self.state.pressing(),
                     Heard::LetGo => _ = self.state.let_go(),
                     Heard::TapOver => _ = self.state.tap_over(),
+                    Heard::Copied(at) => self.state.copied(at),
+                    Heard::CopyOver(at) => self.state.copy_over(at),
+                    Heard::GaveUp => self.state.give_up_recording(),
                     other => panic!("{other:?}"),
                 }
             }
@@ -431,6 +458,118 @@ mod tests {
             assert_eq!(d.catch_up(), Some(key("LeftControl*2")));
             assert_eq!(d.state.recording, None);
         }
+    }
+
+    const C: u16 = 0x43;
+
+    impl Desk {
+        /// Recording, with Ctrl held and C pressed once at 1000.
+        fn copied() -> Desk {
+            let mut d = Desk::recording();
+            d.key(CTRL, true, 900);
+            d.press(C, 1000);
+            assert_eq!(d.waits(), Some(1000));
+            d
+        }
+
+        fn press(&mut self, vk: u16, at_ms: u64) {
+            self.key(vk, true, at_ms);
+            self.key(vk, false, at_ms + 50);
+        }
+
+        fn copy_time_is_over(&self, at_ms: u64) {
+            self.sender.send(Heard::CopyOver(at_ms)).unwrap();
+        }
+
+        /// The first C the window shows.
+        fn waits(&mut self) -> Option<u64> {
+            self.catch_up();
+            self.state.recording.as_ref().and_then(|r| r.copied)
+        }
+    }
+
+    #[test]
+    fn copying_twice_in_time_is_the_key() {
+        let mut d = Desk::copied();
+        d.press(C, 1300);
+        // Too late to matter.
+        d.copy_time_is_over(1000);
+        assert_eq!(d.catch_up(), Some(key("Control+C*2")));
+        assert_eq!(d.state.recording, None);
+    }
+
+    #[test]
+    fn a_copy_without_a_second_is_forgotten_and_the_recording_goes_on() {
+        let mut d = Desk::copied();
+        let until = d.state.recording.as_ref().unwrap().until;
+        d.copy_time_is_over(1000);
+        assert_eq!(d.waits(), None);
+        assert_eq!(d.state.recording.as_ref().unwrap().until, until);
+        assert_eq!(d.catch_up(), None);
+        d.press(K, 3000);
+        assert_eq!(d.catch_up(), Some(key("Control+K")));
+    }
+
+    #[test]
+    fn a_slow_second_copy_is_a_first_one_and_waits_its_own_time() {
+        let mut d = Desk::copied();
+        d.press(C, 1420);
+        d.copy_time_is_over(1000);
+        assert_eq!(d.waits(), Some(1420));
+        d.copy_time_is_over(1420);
+        assert_eq!(d.waits(), None);
+    }
+
+    #[test]
+    fn a_copy_held_down_waits_no_longer() {
+        let mut d = Desk::recording();
+        d.key(CTRL, true, 900);
+        for at_ms in [1000, 1200, 1400] {
+            d.key(C, true, at_ms);
+            assert_eq!(d.waits(), Some(1000));
+        }
+        d.copy_time_is_over(1000);
+        d.key(C, true, 1500);
+        assert_eq!(d.waits(), None);
+    }
+
+    #[test]
+    fn anything_else_ends_the_wait_for_a_second_copy() {
+        // A click and Ctrl+Esc make no key, so the recording goes on.
+        let mut d = Desk::copied();
+        d.click(1100);
+        assert_eq!(d.waits(), None);
+        assert!(d.state.recording.is_some());
+
+        let mut d = Desk::copied();
+        d.press(0x1b, 1100);
+        assert_eq!(d.waits(), None);
+
+        let mut d = Desk::copied();
+        d.press(K, 1100);
+        assert_eq!(d.waits(), None);
+        assert_eq!(d.catch_up(), Some(key("Control+K")));
+
+        // Esc alone gives up, and the next recording starts clean.
+        let mut d = Desk::copied();
+        d.key(CTRL, false, 1100);
+        assert_eq!(d.waits(), Some(1000), "Ctrl may be let go in between");
+        d.press(0x1b, 1200);
+        d.catch_up();
+        assert_eq!(d.state.recording, None);
+        d.state.record(Action::Pause);
+        d.copy_time_is_over(1000);
+        assert_eq!(d.waits(), None);
+    }
+
+    #[test]
+    fn a_tap_after_a_copy_is_shown_as_no_copy() {
+        let mut d = Desk::copied();
+        d.key(CTRL, false, 1100);
+        d.press(0xa0, 1200);
+        assert_eq!(d.waits(), None);
+        d.time_is_over();
+        assert_eq!(d.catch_up(), Some(key("LeftShift")));
     }
 
     #[test]

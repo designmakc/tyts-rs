@@ -6,6 +6,8 @@ export struct KeyLine {
     // Empty: not set.
     key: string,
     recording: bool,
+    // While recording: what is pressed so far. Empty: nothing.
+    so-far: string,
     // What is wrong with the key just pressed.
     note: string,
 }
@@ -21,7 +23,10 @@ component KeyRow inherits Row {
 
     VerticalLayout {
         alignment: center;
-        if root.line.recording: Keycap { text: T.t("keys.pressKeys", T.lang); lit: true; }
+        if root.line.recording: Keycap {
+            text: root.line.so-far != "" ? root.line.so-far : T.t("keys.pressKeys", T.lang);
+            lit: true;
+        }
         if !root.line.recording && root.line.key != "": Keycap { text: root.line.key; }
         if !root.line.recording && root.line.key == "": Text {
             text: T.t("keys.notSet", T.lang);

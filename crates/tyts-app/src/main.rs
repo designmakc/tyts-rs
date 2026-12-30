@@ -27,7 +27,7 @@ slint::include_modules!();
 
 /// How often the permission is looked at: it can be given and taken back at any time.
 const CHECK: Duration = Duration::from_secs(2);
-/// A little over tyts-core's time for a double tap.
+/// A little over tyts-core's time for a double tap, and for the second Ctrl+C.
 const SECOND_TAP: Duration = Duration::from_millis(450);
 
 struct App {
@@ -39,6 +39,7 @@ struct App {
     old_tyts: bool,
     recording: Timer,
     second_tap: Timer,
+    second_copy: Timer,
     _check: Timer,
 }
 
@@ -145,6 +146,7 @@ impl App {
             old_tyts: false,
             recording: Timer::default(),
             second_tap: Timer::default(),
+            second_copy: Timer::default(),
             _check: check,
         }
     }
@@ -217,16 +219,29 @@ impl App {
             Heard::Pressed(Action::Pause) => self.state.paused = !self.state.paused,
             Heard::Recorded(hotkey) => {
                 if !self.state.recorded(hotkey) {
-                    let over = self.keys.tap_over();
+                    let over = self.keys.tell(Heard::TapOver);
                     self.second_tap
                         .start(TimerMode::SingleShot, SECOND_TAP, over);
-                    return;
+                    return self.show();
                 }
             }
             Heard::Pressing => return self.state.pressing(),
             Heard::LetGo if !self.state.let_go() => return,
             Heard::TapOver if !self.state.tap_over() => return,
             Heard::LetGo | Heard::TapOver => {}
+            Heard::Copied(at_ms) => {
+                self.state.copied(at_ms);
+                if let Some(at_ms) = at_ms {
+                    let over = self.keys.tell(Heard::CopyOver(at_ms));
+                    self.second_copy
+                        .start(TimerMode::SingleShot, SECOND_TAP, over);
+                }
+                return self.show();
+            }
+            Heard::CopyOver(at_ms) => {
+                self.state.copy_over(at_ms);
+                return self.show();
+            }
             Heard::GaveUp => self.state.give_up_recording(),
         }
         self.update();

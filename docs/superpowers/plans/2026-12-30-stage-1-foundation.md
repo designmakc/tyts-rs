@@ -77,7 +77,7 @@ impl<A: Copy + PartialEq> Matcher<A> {
     pub fn reset(&mut self);                       // после сна или пропавшего перехвата; Released уже не придёт, удержанное действие завершает вызывающий
 }
 #[derive(Default)] pub struct Recorder { /* запись новой клавиши в настройках */ }
-impl Recorder { pub fn feed(&mut self, input: Input, at_ms: u64) -> Option<Hotkey>; pub fn holding(&self) -> bool; } // holding: Esc без удержанных клавиш отменяет запись
+impl Recorder { pub fn feed(&mut self, input: Input, at_ms: u64) -> Option<Hotkey>; pub fn holding(&self) -> bool; pub fn copied_at(&self) -> Option<u64>; } // holding: Esc без удержанных клавиш отменяет запись; copied_at: когда нажато первое C из Control+C*2, пока ждём второе
 ```
 
 - [ ] **Шаг 1.** Перенести все случаи `parseHotkey`, `hotkeyLabel` и `HotkeyRecorder` из `src/hotkey.test.ts` старого Tyts, кроме `isAccelerator` и `pageCode`. `Double` — второй тап не позже 400 мс.

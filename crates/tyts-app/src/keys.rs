@@ -40,6 +40,10 @@ pub enum Heard {
     /// Not from the hook: no second tap began in time. It goes the hook's way, so that a press
     /// the hook told of earlier is heard earlier, however busy the window's thread is.
     TapOver,
+    /// While recording: when Ctrl+C came once, a key only if it comes again. None: it did not.
+    Copied(Option<u64>),
+    /// Not from the hook, as `TapOver`: the time for the second C after the one of this moment.
+    CopyOver(u64),
     /// Esc: no key after all.
     GaveUp,
 }
@@ -147,6 +151,9 @@ impl Listener {
                 if recorder.holding() {
                     let _ = self.heard.send(Heard::LetGo);
                 }
+                if recorder.copied_at().is_some() {
+                    let _ = self.heard.send(Heard::Copied(None));
+                }
                 *recorder = Recorder::default();
             }
         }
@@ -216,11 +223,15 @@ impl Listener {
                     return Verdict::Take;
                 }
                 let held = recorder.holding();
+                let copied = recorder.copied_at();
                 let key = recorder.feed(input, at_ms);
                 let heard = match (key, held, recorder.holding()) {
                     (Some(key), ..) => Some(Heard::Recorded(key)),
                     (None, false, true) => Some(Heard::Pressing),
                     (None, true, false) => Some(Heard::LetGo),
+                    _ if copied != recorder.copied_at() => {
+                        Some(Heard::Copied(recorder.copied_at()))
+                    }
                     _ => None,
                 };
                 if let Some(heard) = heard {
@@ -315,11 +326,14 @@ impl Keys {
         };
     }
 
-    /// Tells that the time for a second tap is over, after all the hook has said by then.
-    pub fn tap_over(&self) -> impl Fn() + 'static {
+    /// For a timer: tells `what` after all the hook has said by then.
+    pub fn tell(&self, what: Heard) -> impl FnMut() + 'static {
         let heard = self.heard.clone();
+        let mut what = Some(what);
         move || {
-            let _ = heard.send(Heard::TapOver);
+            if let Some(what) = what.take() {
+                let _ = heard.send(what);
+            }
         }
     }
 
@@ -641,6 +655,21 @@ mod tests {
         d.down(CTRL);
         d.up(CTRL);
         assert_eq!(d.said(), [Heard::Pressing, recorded("LeftControl")]);
+    }
+
+    #[test]
+    fn a_copy_is_told_once_and_forgotten_after_sleep() {
+        const C: u16 = 0x43;
+        let mut d = Desk::new();
+        d.record();
+        d.down(CTRL);
+        d.said();
+        assert_eq!(d.down(C), Take);
+        assert_eq!(d.down(C), Take);
+        let said = d.said();
+        assert!(matches!(said[..], [Heard::Copied(Some(_))]), "{said:?}");
+        d.listener.hear_at(HookEvent::Restarted, d.started);
+        assert!(d.said().contains(&Heard::Copied(None)));
     }
 
     #[test]

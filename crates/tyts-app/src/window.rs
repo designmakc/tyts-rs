@@ -7,7 +7,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, VecModel,
 };
-use tyts_core::{Lang, Theme, phrase, phrases};
+use tyts_core::{Hotkey, Lang, Mod, Theme, phrase, phrases};
 
 use crate::keys::{Action, Hearing};
 use crate::state::{Problem, State};
@@ -167,11 +167,17 @@ pub fn say(key: &str, lang: Lang) -> String {
 
 fn key_line(state: &State, action: Action) -> KeyLine {
     let lang = state.settings.ui_language;
-    let label = |key: tyts_core::Hotkey| key.label(cfg!(target_os = "macos"), lang);
+    let label = |key: Hotkey| key.label(cfg!(target_os = "macos"), lang);
     let taken = state.taken.as_ref().filter(|t| t.action == action);
+    let recording = state.recording.as_ref().filter(|r| r.action == action);
     KeyLine {
         key: state.hotkey(action).map(label).unwrap_or_default().into(),
-        recording: state.recording.as_ref().is_some_and(|r| r.action == action),
+        recording: recording.is_some(),
+        so_far: recording
+            .and_then(|r| r.copied)
+            .map(|_| copied_once(cfg!(target_os = "macos"), lang))
+            .unwrap_or_default()
+            .into(),
         note: taken
             .map(|t| {
                 let by = match t.by {
@@ -185,6 +191,15 @@ fn key_line(state: &State, action: Action) -> KeyLine {
             .unwrap_or_default()
             .into(),
     }
+}
+
+/// Ctrl+C pressed once: more is to come.
+fn copied_once(mac: bool, lang: Lang) -> String {
+    let copy = Hotkey::Key {
+        mods: vec![Mod::Control],
+        vk: 0x43,
+    };
+    format!("{} …", copy.label(mac, lang))
 }
 
 fn notices(view: &View) -> Vec<NoticeLine> {
@@ -514,6 +529,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_copy_stands_where_the_keys_are_asked_for() {
+        assert_eq!(copied_once(true, Lang::Uk), "⌘+C …");
+        assert_eq!(copied_once(false, Lang::Uk), "Ctrl+C …");
+
+        let mut d = Desk::new(860, 560);
+        d.ui.set_page(Page::Keys);
+        d.state.record(Action::Pause);
+        let asks = d.picture();
+        d.state.copied(Some(1000));
+        let copied = d.picture();
+        assert_ne!(asks.as_bytes(), copied.as_bytes());
+        let here = copied_once(cfg!(target_os = "macos"), Lang::En);
+        assert_eq!(d.ui.get_pause_key().so_far, here);
+        assert_eq!(d.ui.get_window_key().so_far, "");
+        d.state.copy_over(1000);
+        assert_eq!(asks.as_bytes(), d.picture().as_bytes());
+    }
+
+    #[test]
     fn without_the_permission_nothing_is_recorded_and_the_way_to_it_is_shown() {
         let mut d = Desk::new(860, 560);
         d.hearing = Hearing::NotAllowed;
@@ -645,6 +679,13 @@ mod tests {
                 let picture = d.ui.window().take_snapshot().unwrap();
                 let file = format!("narrow-recording-{os}-{}.png", lang.code());
                 save(&picture, &folder.join(file));
+                let mut line = d.ui.get_pause_key();
+                line.so_far = copied_once(os == "mac", lang).into();
+                d.ui.set_pause_key(line);
+                let picture = d.ui.window().take_snapshot().unwrap();
+                let file = format!("narrow-copied-{os}-{}.png", lang.code());
+                save(&picture, &folder.join(file));
+                d.show();
             }
             d.state.give_up_recording();
         }
