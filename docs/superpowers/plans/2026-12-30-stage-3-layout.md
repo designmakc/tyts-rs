@@ -132,6 +132,9 @@ pub fn ask_field(answered: impl FnOnce(FieldKind) + Send + 'static);   // сво
 // HookEvent: добавляются Replayed { input, at_ms } (своё повторённое нажатие человека), Foreign { vk, down, at_ms }, Pointer { kind, x, y, at_ms }, Typed { at_ms } (метка в конце press: перехват её съедает)
 ```
 
+- `Desktop::start` зовётся из главного потока; `changed` — изменился список раскладок. На Mac `window` — номер процесса. `Replayed` можно задержать ответом `Take`; у `Foreign`, `Pointer`, `Typed` ответ не важен. `Pointer`: левая нажата, левая отпущена, другая; колесо не приходит.
+- Метки свои, не те, что у старого Tyts: 0x2b7a печать, 0x2b7b повтор, 0x2b7c вставка, 0x2b7d `Typed`. Исправление старого Tyts приходит как `Foreign`.
+- Опрос полного экрана и Caps Lock — в своём потоке и только при включённой раскладке.
 - Mac: функции TIS зовутся только из главного потока, иначе система роняет программу; поток перехвата читает запомненное, оно обновляется по уведомлениям `kTISNotifySelectedKeyboardInputSourceChanged` и `…EnabledKeyboardInputSourcesChanged`. Поле пароля: `IsSecureEventInputEnabled` или `AXSecureTextField`.
 - Windows: `switch_to` просит и окно с фокусом, и рамку (`winkbd.ts switchLayout`); полный экран — по `quietFor`; пароль — UI Automation, поток с COM.
 
