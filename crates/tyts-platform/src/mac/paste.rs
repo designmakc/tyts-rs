@@ -27,12 +27,11 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::access::access;
-use super::hook::PASTE;
 use crate::clipguard::{
     AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, written,
 };
 use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
-use crate::{Access, Landed, PasteError, Permission, Rect};
+use crate::{Access, Landed, PasteError, Permission, Rect, marks};
 
 /// The V key, by its place: ⌘V then works in a layout without Latin letters too.
 const V: u16 = 9;
@@ -341,7 +340,11 @@ fn command_v() -> Option<[CFRetained<CGEvent>; 2]> {
     let key = |down| {
         let key = CGEvent::new_keyboard_event(None, V, down)?;
         CGEvent::set_flags(Some(&key), CGEventFlags::MaskCommand);
-        CGEvent::set_integer_value_field(Some(&key), CGEventField::EventSourceUserData, PASTE);
+        CGEvent::set_integer_value_field(
+            Some(&key),
+            CGEventField::EventSourceUserData,
+            marks::PASTE.into(),
+        );
         Some(key)
     };
     Some([key(true)?, key(false)?])
@@ -613,12 +616,12 @@ impl Promise {
     }
 }
 
-struct Seen {
-    pid: i64,
-    layer: i64,
-    alpha: f64,
+pub struct Seen {
+    pub pid: i64,
+    pub layer: i64,
+    pub alpha: f64,
     /// In points, from the top left of the main screen.
-    bounds: CGRect,
+    pub bounds: CGRect,
 }
 
 pub fn front_window() -> Option<Rect> {
@@ -628,7 +631,7 @@ pub fn front_window() -> Option<Rect> {
 
 /// The windows on the screen, the front ones first. Their names are not asked for: that takes
 /// a permission.
-fn windows() -> Vec<Seen> {
+pub fn windows() -> Vec<Seen> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
@@ -673,7 +676,7 @@ fn in_front(windows: &[Seen], own: i64) -> Option<CGRect> {
 }
 
 /// The screens, the main one first: their places in points, and the pixels in a point.
-fn screens() -> Vec<(CGRect, f64)> {
+pub fn screens() -> Vec<(CGRect, f64)> {
     let mut ids = [0; 16];
     let mut found = 0;
     // SAFETY: room for as many screens as said, and for the count; both outlive the call.
@@ -1213,7 +1216,10 @@ mod tests {
             let field = |f| CGEvent::integer_value_field(Some(key), f);
             assert_eq!(CGEvent::r#type(Some(key)), kind);
             assert_eq!(field(CGEventField::KeyboardEventKeycode), 9);
-            assert_eq!(field(CGEventField::EventSourceUserData), PASTE);
+            assert_eq!(
+                field(CGEventField::EventSourceUserData),
+                i64::from(marks::PASTE)
+            );
             let held = CGEvent::flags(Some(key)) & MODIFIERS;
             assert_eq!(held, CGEventFlags::MaskCommand);
         }

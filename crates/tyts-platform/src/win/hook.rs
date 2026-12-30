@@ -6,11 +6,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tyts_core::Side;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -21,21 +22,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
     MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PostThreadMessageW, RegisterClassW, SetTimer,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_POPUP, WTS_SESSION_UNLOCK,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_POPUP, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::held::{Held, Key};
-use crate::{HookError, HookEvent, Input, Verdict};
+use crate::{HookError, HookEvent, Input, Pointer, Verdict, marks};
 
-/// The mark of the keys Tyts types itself. The hook skips every sent key, whoever sent it: this
-/// one tells old Tyts, which may run beside, that it is no key of the person's.
-pub const OWN: usize = 0x2a7a;
 /// A key a test sends in the person's place.
 #[cfg(test)]
-const TEST: usize = 0x7e57;
+const TEST: u32 = 0x7e57;
 /// Types nothing; AutoHotkey's choice too.
 const EMPTY_KEY: u16 = 0xe8;
 /// Ctrl and Shift that nobody pressed: Windows makes up a left Ctrl for AltGr, and lets Shift go
@@ -300,18 +298,18 @@ fn release_behind_an_empty_key(key: &KBDLLHOOKSTRUCT) -> [INPUT; 3] {
         KEYBD_EVENT_FLAGS(0)
     };
     [
-        input(EMPTY_KEY, 0, KEYBD_EVENT_FLAGS(0), OWN),
-        input(EMPTY_KEY, 0, KEYEVENTF_KEYUP, OWN),
+        input(EMPTY_KEY, 0, KEYBD_EVENT_FLAGS(0), marks::TYPED),
+        input(EMPTY_KEY, 0, KEYEVENTF_KEYUP, marks::TYPED),
         input(
             key.vkCode as u16,
             key.scanCode as u16,
             KEYEVENTF_KEYUP | extended,
-            OWN,
+            marks::TYPED,
         ),
     ]
 }
 
-pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
+pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -320,7 +318,7 @@ pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: mark,
+                dwExtraInfo: mark as usize,
             },
         },
     }
@@ -355,6 +353,12 @@ impl Clock {
     }
 }
 
+/// Windows' clock. A program may put any time on what it sends: theirs is not looked at.
+fn now() -> u32 {
+    // SAFETY: takes nothing, gives a number.
+    unsafe { GetTickCount() }
+}
+
 /// Reads Windows' events for the handler.
 struct Keys<F> {
     held: Held<F>,
@@ -376,18 +380,37 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
         info: &KBDLLHOOKSTRUCT,
         pressed: impl Fn(u16) -> bool,
     ) -> Verdict {
-        let sent = info.flags.contains(LLKHF_INJECTED);
-        if (sent && !by_a_test(info.dwExtraInfo)) || MADE_UP.contains(&info.scanCode) {
-            return Verdict::Pass;
-        }
         let Ok(vk) = u16::try_from(info.vkCode) else {
             return Verdict::Pass;
         };
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if info.flags.contains(LLKHF_INJECTED) && !by_a_test(info.dwExtraInfo) {
+            return self.sent(vk, down, info.dwExtraInfo);
+        }
+        if MADE_UP.contains(&info.scanCode) {
+            return Verdict::Pass;
+        }
         let at_ms = self.clock.at(info.time);
         let repeat = self.held.repeats(vk, at_ms) || pressed(vk);
         let is_down = |k: Key| k.still_kept(at_ms) || pressed(k.code);
         self.held.key(vk, vk, down, repeat, at_ms, is_down)
+    }
+
+    /// A key some program sent.
+    fn sent(&mut self, vk: u16, down: bool, mark: usize) -> Verdict {
+        let at_ms = self.clock.at(now());
+        match u32::try_from(mark) {
+            Ok(marks::TYPED | marks::PASTE) => {}
+            Ok(marks::AGAIN) => return self.held.replayed(vk, down, at_ms),
+            Ok(marks::END) => {
+                self.held.tell(HookEvent::Typed { at_ms });
+                return Verdict::Take;
+            }
+            _ => {
+                self.held.tell(HookEvent::Foreign { vk, down, at_ms });
+            }
+        }
+        Verdict::Pass
     }
 
     fn mouse(
@@ -396,9 +419,37 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
         info: &MSLLHOOKSTRUCT,
         pressed: impl Fn(u16) -> bool,
     ) -> Verdict {
-        if info.flags & LLMHF_INJECTED != 0 && !by_a_test(info.dwExtraInfo) {
-            return Verdict::Pass;
+        let kind = match message {
+            WM_LBUTTONDOWN => Some(Pointer::LeftDown),
+            WM_LBUTTONUP => Some(Pointer::LeftUp),
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => Some(Pointer::Other),
+            WM_XBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => None,
+            // A mere move among them: nothing more is done for it.
+            _ => return Verdict::Pass,
+        };
+        let sent = info.flags & LLMHF_INJECTED != 0 && !by_a_test(info.dwExtraInfo);
+        let at_ms = self.clock.at(if sent { now() } else { info.time });
+        let verdict = if sent {
+            Verdict::Pass
+        } else {
+            self.by_the_person(message, info, at_ms, pressed)
+        };
+        if let Some(kind) = kind
+            && verdict != Verdict::Take
+        {
+            let POINT { x, y } = info.pt;
+            self.held.tell(HookEvent::Pointer { kind, x, y, at_ms });
         }
+        verdict
+    }
+
+    fn by_the_person(
+        &mut self,
+        message: u32,
+        info: &MSLLHOOKSTRUCT,
+        at_ms: u64,
+        pressed: impl Fn(u16) -> bool,
+    ) -> Verdict {
         let input = match message {
             WM_XBUTTONDOWN | WM_XBUTTONUP => Input::Mouse {
                 // The high word names the button.
@@ -412,10 +463,8 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 Input::OtherMouse
             }
-            // A mere move among them: nothing more is done for it.
             _ => return Verdict::Pass,
         };
-        let at_ms = self.clock.at(info.time);
         let is_down = |k: Key| k.still_kept(at_ms) || pressed(k.code);
         let verdict = self.held.mouse(input, at_ms, is_down);
         if input == Input::OtherMouse {
@@ -428,7 +477,7 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
 
 #[cfg(test)]
 fn by_a_test(mark: usize) -> bool {
-    mark == TEST
+    mark == TEST as usize
 }
 
 #[cfg(not(test))]
@@ -446,8 +495,7 @@ mod tests {
         INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, KBDLLHOOKSTRUCT_FLAGS, PostMessageW, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_SYSKEYUP,
+        FindWindowW, PostMessageW, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYUP,
     };
 
     use super::super::testing::{Front, pump, real_windows};
@@ -464,10 +512,10 @@ mod tests {
         }
     }
 
-    fn sent(vk: u32, mark: usize) -> KBDLLHOOKSTRUCT {
+    fn sent(vk: u32, mark: u32) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {
             flags: LLKHF_INJECTED,
-            dwExtraInfo: mark,
+            dwExtraInfo: mark as usize,
             ..key(vk)
         }
     }
@@ -487,6 +535,23 @@ mod tests {
             answer
         };
         (Keys::new(handler), hears)
+    }
+
+    fn timeless(event: HookEvent) -> HookEvent {
+        let at_ms = 0;
+        match event {
+            HookEvent::Input { input, .. } => HookEvent::Input { input, at_ms },
+            HookEvent::Restarted => HookEvent::Restarted,
+            HookEvent::Replayed { input, .. } => HookEvent::Replayed { input, at_ms },
+            HookEvent::Foreign { vk, down, .. } => HookEvent::Foreign { vk, down, at_ms },
+            HookEvent::Pointer { kind, x, y, .. } => HookEvent::Pointer { kind, x, y, at_ms },
+            HookEvent::Typed { .. } => HookEvent::Typed { at_ms },
+        }
+    }
+
+    fn pointer(kind: Pointer) -> HookEvent {
+        let (x, y, at_ms) = (0, 0, 0);
+        HookEvent::Pointer { kind, x, y, at_ms }
     }
 
     fn told(input: Input) -> HookEvent {
@@ -519,9 +584,9 @@ mod tests {
     }
 
     #[test]
-    fn sent_and_made_up_keys_go_past() {
+    fn what_tyts_types_and_pastes_and_made_up_keys_go_past() {
         let (mut keys, hears) = keys(Verdict::Take);
-        for mark in [0, OWN, 0x2a7b, 0x2a7c] {
+        for mark in [marks::TYPED, marks::PASTE] {
             let sent = sent(A, mark);
             assert_eq!(keys.key(WM_KEYDOWN, &sent, |_| false), Verdict::Pass);
         }
@@ -532,11 +597,6 @@ mod tests {
             };
             assert_eq!(keys.key(WM_KEYDOWN, &made_up, |_| false), Verdict::Pass);
         }
-        let lower = KBDLLHOOKSTRUCT {
-            flags: KBDLLHOOKSTRUCT_FLAGS(0x12),
-            ..key(A)
-        };
-        assert_eq!(keys.key(WM_KEYDOWN, &lower, |_| false), Verdict::Pass);
         assert_eq!(hears.try_iter().count(), 0);
     }
 
@@ -558,7 +618,8 @@ mod tests {
             let sent = release_behind_an_empty_key(&alt).map(|i| {
                 // SAFETY: made as a keyboard's.
                 let k = unsafe { i.Anonymous.ki };
-                assert_eq!((i.r#type, k.dwExtraInfo), (INPUT_KEYBOARD, OWN));
+                assert_eq!(i.r#type, INPUT_KEYBOARD);
+                assert_eq!(k.dwExtraInfo, marks::TYPED as usize);
                 (k.wVk.0, k.wScan, k.dwFlags)
             });
             let empty = |flags| (EMPTY_KEY, 0, flags);
@@ -595,7 +656,8 @@ mod tests {
         keys.mouse(WM_LBUTTONDOWN, &button(0), |_| false);
         let heard: Vec<_> = hears.try_iter().collect();
         let down = vk(A, true);
-        assert_eq!(heard, [down, down, down, told(Input::OtherMouse)]);
+        let click = [told(Input::OtherMouse), pointer(Pointer::LeftDown)];
+        assert_eq!(heard, [&[down; 3][..], &click].concat());
     }
 
     #[test]
@@ -612,6 +674,7 @@ mod tests {
                 vk(LCTRL, true),
                 HookEvent::Restarted,
                 told(Input::OtherMouse),
+                pointer(Pointer::LeftDown),
             ]
         );
     }
@@ -634,9 +697,103 @@ mod tests {
             assert_eq!(mouse(message, 0), Verdict::Pass);
         }
         let side = |button, down| told(Input::Mouse { button, down });
-        let mut expected = vec![side(Side::Back, true), side(Side::Forward, false)];
-        expected.extend([told(Input::OtherMouse); 5]);
+        let other = told(Input::OtherMouse);
+        let expected = [
+            side(Side::Back, true),
+            side(Side::Forward, false),
+            other,
+            pointer(Pointer::LeftDown),
+            other,
+            pointer(Pointer::Other),
+            other,
+            pointer(Pointer::Other),
+            other,
+            other,
+            pointer(Pointer::LeftUp),
+        ];
         assert_eq!(hears.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_side_button_that_is_not_kept_is_a_click_too() {
+        let (mut keys, hears) = keys(Verdict::Pass);
+        keys.mouse(WM_XBUTTONDOWN, &button(1), |_| false);
+        keys.mouse(WM_XBUTTONUP, &button(1), |_| false);
+        let heard: Vec<_> = hears.try_iter().collect();
+        assert_eq!(heard[1], pointer(Pointer::Other));
+        assert_eq!(heard.len(), 3);
+    }
+
+    #[test]
+    fn a_click_a_program_made_is_told_with_its_place() {
+        let (mut keys, hears) = keys(Verdict::Take);
+        let click = MSLLHOOKSTRUCT {
+            pt: POINT { x: 12, y: -40 },
+            flags: LLMHF_INJECTED,
+            ..Default::default()
+        };
+        assert_eq!(keys.mouse(WM_LBUTTONDOWN, &click, |_| false), Verdict::Pass);
+        let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+        let (kind, x, y, at_ms) = (Pointer::LeftDown, 12, -40, 0);
+        assert_eq!(heard, [HookEvent::Pointer { kind, x, y, at_ms }]);
+    }
+
+    #[test]
+    fn a_key_pressed_again_is_told_as_such_and_can_be_kept_again() {
+        for answer in [Verdict::Take, Verdict::Pass] {
+            let (mut keys, hears) = keys(answer);
+            let again = |vk| sent(vk, marks::AGAIN);
+            assert_eq!(keys.key(WM_KEYDOWN, &again(A), |_| false), answer);
+            assert_eq!(keys.key(WM_KEYUP, &again(A), |_| false), answer);
+            // A modifier would stay held for the program.
+            let ctrl = keys.key(WM_KEYDOWN, &again(LCTRL), |_| false);
+            assert_eq!(ctrl, Verdict::Pass);
+            let told = |vk: u32, down| HookEvent::Replayed {
+                input: Input::Key {
+                    vk: vk as u16,
+                    down,
+                },
+                at_ms: 0,
+            };
+            let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+            assert_eq!(heard, [told(A, true), told(A, false), told(LCTRL, true)]);
+        }
+    }
+
+    #[test]
+    fn the_end_of_typing_is_kept_and_told() {
+        let (mut keys, hears) = keys(Verdict::Pass);
+        let end = sent(EMPTY_KEY.into(), marks::END);
+        assert_eq!(keys.key(WM_KEYUP, &end, |_| false), Verdict::Take);
+        let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+        assert_eq!(heard, [HookEvent::Typed { at_ms: 0 }]);
+    }
+
+    #[test]
+    fn keys_of_other_programs_are_told_and_never_kept() {
+        let (mut keys, hears) = keys(Verdict::Take);
+        // Old Tyts's marks among them.
+        for mark in [0, 0x2a7a, 0x2a7b, 0x2a7c] {
+            let foreign = KBDLLHOOKSTRUCT {
+                // Its own word, and not to be trusted.
+                time: 0x7000_0000,
+                ..sent(A, mark)
+            };
+            assert_eq!(keys.key(WM_KEYDOWN, &foreign, |_| false), Verdict::Pass);
+        }
+        let heard: Vec<_> = hears.try_iter().collect();
+        let (vk, down, at_ms) = (A as u16, true, 0);
+        let foreign = HookEvent::Foreign { vk, down, at_ms };
+        assert_eq!(
+            heard.iter().copied().map(timeless).collect::<Vec<_>>(),
+            [foreign; 4]
+        );
+        for event in heard {
+            let HookEvent::Foreign { at_ms, .. } = event else {
+                panic!("{event:?}");
+            };
+            assert!(at_ms < 1000, "{at_ms}");
+        }
     }
 
     #[test]
@@ -725,6 +882,39 @@ mod tests {
         assert!(since.elapsed() < Duration::from_secs(1));
     }
 
+    /// With the real Windows, F24 again.
+    #[test]
+    fn keys_that_were_sent_are_told_apart() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let _hook = start(move |e| {
+            let _ = heard.send(e);
+            Verdict::Pass
+        })
+        .unwrap();
+        let up = |vk, mark| input(vk, 0, KEYEVENTF_KEYUP, mark);
+        assert!(send(&[
+            up(F24, TEST),
+            up(F24, marks::TYPED),
+            up(F24, marks::PASTE),
+            up(F24, marks::AGAIN),
+            up(F24, 0),
+            up(EMPTY_KEY, marks::END),
+        ]));
+        let mut told = vec![];
+        while told.last() != Some(&"typed") {
+            let event = hears.recv_timeout(Duration::from_secs(2));
+            told.extend(match event.expect("not told") {
+                e if is_f24(e, false) => Some("input"),
+                HookEvent::Replayed { .. } => Some("again"),
+                HookEvent::Foreign { vk: F24, .. } => Some("foreign"),
+                HookEvent::Typed { .. } => Some("typed"),
+                _ => None,
+            });
+        }
+        assert_eq!(told, ["input", "again", "foreign", "typed"]);
+    }
+
     fn side_button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
@@ -732,7 +922,7 @@ mod tests {
                 mi: MOUSEINPUT {
                     mouseData: 1,
                     dwFlags: flags,
-                    dwExtraInfo: TEST,
+                    dwExtraInfo: TEST as usize,
                     ..Default::default()
                 },
             },

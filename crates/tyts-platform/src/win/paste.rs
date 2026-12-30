@@ -39,13 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::hook::{OWN, input, pressed, send};
+use super::hook::{input, pressed, send};
 use crate::clipguard::{
     AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, next_format,
     written,
 };
 use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
-use crate::{Landed, PasteError, Rect};
+use crate::{Landed, PasteError, Rect, marks};
 
 const V: u16 = 0x56;
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
@@ -377,10 +377,10 @@ fn press() -> Result<(), PasteError> {
 fn ctrl_v() -> [INPUT; 4] {
     let (down, up) = (KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP);
     [
-        input(VK_CONTROL.0, 0, down, OWN),
-        input(V, 0, down, OWN),
-        input(V, 0, up, OWN),
-        input(VK_CONTROL.0, 0, up, OWN),
+        input(VK_CONTROL.0, 0, down, marks::PASTE),
+        input(V, 0, down, marks::PASTE),
+        input(V, 0, up, marks::PASTE),
+        input(VK_CONTROL.0, 0, up, marks::PASTE),
     ]
 }
 
@@ -808,7 +808,7 @@ mod tests {
         let keys = ctrl_v().map(|key| {
             // SAFETY: made as keys by `input`.
             let key = unsafe { key.Anonymous.ki };
-            assert_eq!(key.dwExtraInfo, OWN);
+            assert_eq!(key.dwExtraInfo, marks::PASTE as usize);
             (key.wVk.0, key.dwFlags != KEYEVENTF_KEYUP)
         });
         assert_eq!(keys, [(0x11, true), (V, true), (V, false), (0x11, false)]);

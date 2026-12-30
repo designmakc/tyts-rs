@@ -36,6 +36,15 @@ fn is_modifier(vk: u16) -> bool {
     matches!(vk, 0xa0..=0xa5 | 0x5b | 0x5c)
 }
 
+/// Kept from the program, a modifier would stay held for it.
+fn never_a_modifier(vk: u16, verdict: Verdict) -> Verdict {
+    if is_modifier(vk) && verdict == Verdict::Take {
+        Verdict::Pass
+    } else {
+        verdict
+    }
+}
+
 pub struct Held<F> {
     handler: F,
     keys: Vec<Key>,
@@ -79,12 +88,15 @@ impl<F: FnMut(HookEvent) -> Verdict> Held<F> {
         } else {
             self.keys.retain(|k| k.code != code);
         }
-        // Kept from the program, a modifier would stay held for it.
-        if is_modifier(vk) && verdict == Verdict::Take {
-            Verdict::Pass
-        } else {
-            verdict
-        }
+        never_a_modifier(vk, verdict)
+    }
+
+    /// A key of the person's that Tyts presses again. It is not held: the person has let go of it
+    /// since, or holds the first press still.
+    pub fn replayed(&mut self, vk: u16, down: bool, at_ms: u64) -> Verdict {
+        let input = Input::Key { vk, down };
+        let verdict = self.tell(HookEvent::Replayed { input, at_ms });
+        never_a_modifier(vk, verdict)
     }
 
     fn went_down(&mut self, code: u16, vk: u16, taken: bool, at_ms: u64) {
@@ -137,7 +149,8 @@ impl<F: FnMut(HookEvent) -> Verdict> Held<F> {
         self.tell(HookEvent::Input { input, at_ms })
     }
 
-    fn tell(&mut self, event: HookEvent) -> Verdict {
+    /// Also what is told as it comes: a key of a program is not held by the person.
+    pub fn tell(&mut self, event: HookEvent) -> Verdict {
         catch_unwind(AssertUnwindSafe(|| (self.handler)(event))).unwrap_or(Verdict::Pass)
     }
 }
@@ -188,6 +201,7 @@ mod tests {
                     *r.borrow_mut() += 1;
                     Verdict::Pass
                 }
+                _ => Verdict::Pass,
             };
             Bench {
                 held: Held::new(Box::new(handler)),

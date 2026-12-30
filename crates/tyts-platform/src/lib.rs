@@ -6,7 +6,10 @@
 // Each system uses a part of it, and copying a selection (a later stage) takes the rest.
 #[allow(dead_code)]
 mod clipguard;
+mod field;
 mod held;
+mod keyboards;
+mod marks;
 mod microphone;
 mod paste;
 #[cfg(target_os = "macos")]
@@ -16,6 +19,8 @@ mod sys;
 #[path = "win/mod.rs"]
 mod sys;
 
+pub use field::{FieldKind, ask_field};
+pub use keyboards::{Desktop, SystemKeyboard, keyboards};
 pub use microphone::{MicEnd, MicError, Microphone};
 pub use paste::{Landed, PasteError, Paster, Rect, front_window};
 pub use tyts_core::{Input, Verdict};
@@ -39,7 +44,7 @@ impl Hook {
     /// `handler` runs on the hook's own thread, and all typing waits for it: it only decides
     /// and hands the work on. If it panics, the input goes on to the program.
     ///
-    /// Not told: keys Tyts itself or another program sends.
+    /// Not told: keys Tyts types itself.
     pub fn start(
         handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
     ) -> Result<Hook, HookError> {
@@ -59,6 +64,30 @@ pub enum HookEvent {
     Input { input: Input, at_ms: u64 },
     /// Input may have been missed: forget what is held (`Matcher::reset`). The answer is ignored.
     Restarted,
+    /// A key of the person's that Tyts kept and has pressed again. `Take` keeps it once more.
+    Replayed { input: Input, at_ms: u64 },
+    /// A key another program sent. The answer is ignored.
+    Foreign { vk: u16, down: bool, at_ms: u64 },
+    /// A mouse button, whoever sent it, after its `Input` if it has one: the next key goes
+    /// somewhere else. The wheel is not told here. The answer is ignored.
+    ///
+    /// `x`, `y`: from the top left of the main screen, in pixels on Windows, points on a Mac.
+    Pointer {
+        kind: Pointer,
+        x: i32,
+        y: i32,
+        at_ms: u64,
+    },
+    /// All that Tyts has just typed is past the hook. The answer is ignored.
+    Typed { at_ms: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    LeftDown,
+    LeftUp,
+    /// The right, the middle or a side button went down; not one that was kept.
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
