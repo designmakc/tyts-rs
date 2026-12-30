@@ -54,7 +54,7 @@ pub fn parse(manifest: &str) -> Result<Vec<Recording>, String> {
         if line.trim().is_empty() {
             continue;
         }
-        let bad = |what: &str| format!("manifest.tsv, line {}: {what}", i + 1);
+        let bad = |what: &str| format!("line {}: {what}", i + 1);
         let fields: Vec<&str> = line.split('\t').collect();
         let [id, group, lang, file, reference] = fields[..] else {
             return Err(bad(&format!("{} fields, not 5", fields.len())));

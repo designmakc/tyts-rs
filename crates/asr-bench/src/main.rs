@@ -2,6 +2,7 @@
 
 mod answers;
 mod manifest;
+mod record;
 mod report;
 mod run;
 mod score;
@@ -14,7 +15,8 @@ use report::{Run, Sample};
 
 const USAGE: &str = "\
 asr-bench run --name <name> [--beam 4] [--known-language] [--words <file>]
-asr-bench report [--texts] <name>...";
+asr-bench report [--texts] <name>...
+asr-bench record <phrases.tsv>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
     let done = match args.split_first() {
         Some((&"run", rest)) => run(rest),
         Some((&"report", rest)) => report(rest),
+        Some((&"record", [list])) => record(Path::new(list)),
         _ => Err(USAGE.into()),
     };
     match done {
@@ -43,6 +46,16 @@ fn root() -> PathBuf {
 
 fn read(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn the_set(samples: &Path) -> Result<Vec<manifest::Recording>, String> {
+    let file = samples.join("manifest.tsv");
+    manifest::parse(&read(&file)?).map_err(|e| format!("{}, {e}", file.display()))
+}
+
+fn record(list: &Path) -> Result<(), String> {
+    let phrases = record::phrases(&read(list)?).map_err(|e| format!("{}, {e}", list.display()))?;
+    record::record(&phrases, &root().join("samples"))
 }
 
 /// A name becomes a file in `samples/results/`.
@@ -83,7 +96,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     }
     check_name(options.name)?;
     let samples = root().join("samples");
-    let set = manifest::parse(&read(&samples.join("manifest.tsv"))?)?;
+    let set = the_set(&samples)?;
     run::run(&set, &samples, &root().join("models"), &options)
 }
 
@@ -94,7 +107,7 @@ fn report(args: &[&str]) -> Result<(), String> {
         return Err(USAGE.into());
     }
     let samples = root().join("samples");
-    let set = manifest::parse(&read(&samples.join("manifest.tsv"))?)?
+    let set = the_set(&samples)?
         .into_iter()
         .map(|recording| {
             let length = run::length(&samples.join(&recording.file))?;
