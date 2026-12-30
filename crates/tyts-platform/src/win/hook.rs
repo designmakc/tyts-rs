@@ -32,7 +32,7 @@ use crate::{HookError, HookEvent, Input, Verdict};
 
 /// The mark of the keys Tyts types itself. The hook skips every sent key, whoever sent it: this
 /// one tells old Tyts, which may run beside, that it is no key of the person's.
-const OWN: usize = 0x2a7a;
+pub const OWN: usize = 0x2a7a;
 /// A key a test sends in the person's place.
 #[cfg(test)]
 const TEST: usize = 0x7e57;
@@ -58,6 +58,12 @@ thread_local! {
 pub struct Running {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for Running {
@@ -280,7 +286,7 @@ fn with_keys<R>(f: impl FnOnce(&mut Keys<Handler>) -> R) -> Option<R> {
 
 /// Whether a key is down, as of the last event: Windows notes this one only after the hook.
 /// https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc
-fn pressed(vk: u16) -> bool {
+pub fn pressed(vk: u16) -> bool {
     // SAFETY: only asks the system.
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
@@ -305,7 +311,7 @@ fn release_behind_an_empty_key(key: &KBDLLHOOKSTRUCT) -> [INPUT; 3] {
     ]
 }
 
-fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
+pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -321,10 +327,13 @@ fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
 }
 
 /// Whether Windows took them all.
-fn send(inputs: &[INPUT]) -> bool {
+pub fn send(inputs: &[INPUT]) -> bool {
     // SAFETY: a slice of INPUTs with the size of one.
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
 }
+
+/// An event may come out of turn, this much older than the last one at most.
+const OUT_OF_TURN_MS: u32 = 60_000;
 
 /// Windows' own clock wraps around after 49 days; this one goes on.
 #[derive(Default)]
@@ -336,8 +345,9 @@ struct Clock {
 impl Clock {
     fn at(&mut self, time: u32) -> u64 {
         let passed = time.wrapping_sub(self.last.unwrap_or(time));
-        // More than half the circle: an event a little older than the last one.
-        if passed < u32::MAX / 2 {
+        // Almost the whole circle: an event a little older than the last one. Anything less is
+        // time without input, asleep for weeks for one.
+        if passed < u32::MAX - OUT_OF_TURN_MS {
             self.now += u64::from(passed);
             self.last = Some(time);
         }
@@ -431,23 +441,16 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::mpsc::{Receiver, channel};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::System::Threading::AttachThreadInput;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-        SetFocus,
-    };
-    use windows::Win32::UI::Input::{
-        RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_DEVNOTIFY, RIDEV_REMOVE,
-        RegisterRawInputDevices,
+        INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        KBDLLHOOKSTRUCT_FLAGS, PM_REMOVE, PeekMessageW, PostMessageW, SetForegroundWindow,
-        WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYUP, WS_EX_TOPMOST, WS_VISIBLE,
+        FindWindowW, KBDLLHOOKSTRUCT_FLAGS, PostMessageW, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_SYSKEYUP,
     };
+
+    use super::super::testing::{Front, pump, real_windows};
 
     const A: u32 = 0x41;
     const LCTRL: u32 = 0xa2;
@@ -645,6 +648,36 @@ mod tests {
         assert_eq!(clock.at(30), 40);
     }
 
+    #[test]
+    fn the_clock_goes_on_after_a_long_silence() {
+        const DAY: u32 = 24 * 60 * 60 * 1000;
+        for (start, days) in [(0, 24), (0, 25), (u32::MAX - DAY, 25), (7, 49)] {
+            let mut clock = Clock::default();
+            clock.at(start);
+            let woke = start.wrapping_add(days * DAY);
+            let at = u64::from(days * DAY);
+            assert_eq!(clock.at(woke), at, "{days} days");
+            // And it goes on from there, an event out of turn included.
+            assert_eq!(clock.at(woke.wrapping_add(500)), at + 500);
+            assert_eq!(clock.at(woke.wrapping_add(490)), at + 500);
+            assert_eq!(clock.at(woke.wrapping_add(900)), at + 900);
+        }
+    }
+
+    #[test]
+    fn a_thread_that_ended_by_itself_is_told() {
+        let _turn = real_windows();
+        let hook = start(|_| Verdict::Pass).unwrap();
+        assert!(!hook.is_finished());
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        let by = Instant::now() + Duration::from_secs(2);
+        while !hook.is_finished() && Instant::now() < by {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hook.is_finished());
+    }
+
     fn wait_for(hears: &Receiver<HookEvent>, what: impl Fn(HookEvent) -> bool) {
         let end = Instant::now() + Duration::from_secs(2);
         while !what(
@@ -656,12 +689,6 @@ mod tests {
 
     fn is_f24(event: HookEvent, went_down: bool) -> bool {
         matches!(event, HookEvent::Input { input: Input::Key { vk: F24, down }, .. } if down == went_down)
-    }
-
-    /// What one test asks of Windows holds for the whole process: those with the real one take turns.
-    fn real_windows() -> MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// With the real Windows. F24 is on no keyboard and types nothing.
@@ -696,143 +723,6 @@ mod tests {
         let since = Instant::now();
         drop(hook);
         assert!(since.elapsed() < Duration::from_secs(1));
-    }
-
-    /// A window in front with the keyboard, and a hidden one that raw input is sent to, as winit
-    /// has them.
-    struct Front {
-        window: HWND,
-        hidden: HWND,
-    }
-
-    impl Front {
-        fn new() -> Front {
-            const CLASS: PCWSTR = w!("Tyts test");
-            // SAFETY: `on_test_window` is a window procedure and lives as long as the program; the
-            // strings are constants.
-            unsafe {
-                let module = GetModuleHandleW(None).unwrap().into();
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(on_test_window),
-                    hInstance: module,
-                    lpszClassName: CLASS,
-                    ..Default::default()
-                });
-                // Under the pointer: a side button that no hook takes must reach no other program.
-                let mut at = POINT::default();
-                GetCursorPos(&mut at).unwrap();
-                let make = |ex, style| {
-                    let (x, y) = (at.x - 100, at.y - 100);
-                    let (none, module) = (PCWSTR::null(), Some(module));
-                    CreateWindowExW(
-                        ex, CLASS, none, style, x, y, 200, 200, None, None, module, None,
-                    )
-                    .unwrap()
-                };
-                let front = Front {
-                    window: make(WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE),
-                    hidden: make(WINDOW_EX_STYLE(0), WS_POPUP),
-                };
-                front.come_forward();
-                front
-            }
-        }
-
-        /// Windows lets only the program in front give its place away: for a moment this thread
-        /// is one with that program's.
-        fn come_forward(&self) {
-            let end = Instant::now() + Duration::from_secs(3);
-            while !self.is_in_front() {
-                assert!(
-                    Instant::now() < end,
-                    "the test's window did not come to the front: nothing is learned"
-                );
-                // SAFETY: passes numbers and our own window.
-                unsafe {
-                    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
-                    let this = GetCurrentThreadId();
-                    let one = other != 0
-                        && other != this
-                        && AttachThreadInput(this, other, true).as_bool();
-                    let _ = SetForegroundWindow(self.window);
-                    let _ = SetFocus(Some(self.window));
-                    if one {
-                        let _ = AttachThreadInput(this, other, false);
-                    }
-                }
-                pump(Duration::from_millis(50), || false);
-            }
-        }
-
-        fn is_in_front(&self) -> bool {
-            // SAFETY: only asks the system.
-            unsafe { GetForegroundWindow() == self.window && GetFocus() == self.window }
-        }
-
-        /// Raw input as winit 0.30.13 asks for it: `register_all_mice_and_keyboards_for_raw_input`
-        /// with `WhenFocused`, and with `Never` to end it.
-        fn raw_input(&self, on: bool) {
-            let (flags, target) = if on {
-                (RIDEV_DEVNOTIFY, self.hidden)
-            } else {
-                (RIDEV_REMOVE, HWND::default())
-            };
-            raw_input(flags, target).unwrap();
-        }
-    }
-
-    impl Drop for Front {
-        fn drop(&mut self) {
-            let _ = raw_input(RIDEV_REMOVE, HWND::default());
-            // SAFETY: the windows of `new`, on the thread that made them.
-            unsafe {
-                let _ = DestroyWindow(self.window);
-                let _ = DestroyWindow(self.hidden);
-            }
-        }
-    }
-
-    fn raw_input(flags: RAWINPUTDEVICE_FLAGS, target: HWND) -> windows::core::Result<()> {
-        const GENERIC: u16 = 1;
-        const MOUSE: u16 = 2;
-        const KEYBOARD: u16 = 6;
-        let devices = [MOUSE, KEYBOARD].map(|usage| RAWINPUTDEVICE {
-            usUsagePage: GENERIC,
-            usUsage: usage,
-            dwFlags: flags,
-            hwndTarget: target,
-        });
-        // SAFETY: a slice of devices with the size of one.
-        unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }
-    }
-
-    unsafe extern "system" fn on_test_window(
-        window: HWND,
-        message: u32,
-        what: WPARAM,
-        more: LPARAM,
-    ) -> LRESULT {
-        // Windows would make "back" of it.
-        if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
-            return LRESULT(1);
-        }
-        // SAFETY: what Windows gave us, passed on.
-        unsafe { DefWindowProcW(window, message, what, more) }
-    }
-
-    /// Lets the windows of this thread live until `done`, or for `time`.
-    fn pump(time: Duration, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + time;
-        while !done() && Instant::now() < end {
-            let mut msg = MSG::default();
-            // SAFETY: `msg` is ours and alive for the calls.
-            unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     fn side_button(flags: MOUSE_EVENT_FLAGS) -> INPUT {

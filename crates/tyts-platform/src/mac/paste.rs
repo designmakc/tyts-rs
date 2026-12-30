@@ -28,7 +28,8 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::access::access;
 use super::hook::PASTE;
-use crate::clipguard::{Clipboard, Guard, Trouble};
+use crate::clipguard::{AFTER_READ_MS, Clipboard, Guard, To, Trouble};
+use crate::paste::{ANSWERED_BY, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
 use crate::{Access, Landed, PasteError, Permission, Rect};
 
 /// The V key, by its place: ⌘V then works in a layout without Latin letters too.
@@ -39,21 +40,10 @@ const MODIFIERS: CGEventFlags = CGEventFlags(
         | CGEventFlags::MaskAlternate.0
         | CGEventFlags::MaskControl.0,
 );
-/// How long the modifier keys may stay held.
-const LET_GO: Duration = Duration::from_millis(1500);
 /// Tyts cannot see the read: the paste is given this long, ms.
 const BLIND_MS: u64 = 500;
 /// How long the main thread may take to answer before it is taken for a hung one.
 const MAIN_ANSWERS: Duration = Duration::from_millis(200);
-/// The person copied something right before ⌘V: the text is pasted anew so many times in all.
-const PASTES: u32 = 2;
-/// From the call to ⌘V at most, all tries and waits together: later the person is doing something else. The clipboard may
-/// take long when its program does not give what it promised.
-const PRESSED_BY: Duration = Duration::from_millis(3500);
-/// From the call to the answer at most: the above, the wait for the read and the putting back.
-const ANSWERED_BY: Duration = Duration::from_millis(8000);
-/// How long quitting waits for the clipboard to go back.
-const LAST_WAIT: Duration = Duration::from_secs(1);
 /// A type with more data than this is not kept, and is lost.
 const MOST_BYTES: usize = 128 * 1024 * 1024;
 /// nspasteboard.org: clipboard programs leave such a text out of their history.
@@ -67,6 +57,10 @@ enum Event {
         text: String,
         called: Instant,
         answer: Sender<Result<Landed, PasteError>>,
+    },
+    Copy {
+        text: String,
+        answer: Sender<Result<(), PasteError>>,
     },
     /// A program has read the promised text with this number.
     Read {
@@ -124,14 +118,28 @@ impl Pasting {
     }
 
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
+        let called = Instant::now();
+        let text = text.into();
+        self.ask(|answer| Event::Paste {
+            text,
+            called,
+            answer,
+        })
+    }
+
+    pub fn copy(&self, text: &str) -> Result<(), PasteError> {
+        let text = text.into();
+        self.ask(|answer| Event::Copy { text, answer })
+    }
+
+    fn ask<T>(
+        &self,
+        event: impl FnOnce(Sender<Result<T, PasteError>>) -> Event,
+    ) -> Result<T, PasteError> {
         let tell = self.tell.lock().unwrap_or_else(|e| e.into_inner());
         let (answer, answered) = channel();
-        let event = Event::Paste {
-            text: text.into(),
-            called: Instant::now(),
-            answer,
-        };
-        tell.send(event).map_err(|_| PasteError::System(0))?;
+        tell.send(event(answer))
+            .map_err(|_| PasteError::System(0))?;
         // No answer: the clipboard's thread waits for a program that has promised something.
         answered
             .recv_timeout(ANSWERED_BY)
@@ -187,6 +195,9 @@ impl Worker {
             }) => {
                 let _ = answer.send(self.paste(&text, called)); // no one waits any more
             }
+            Some(Event::Copy { text, answer }) => {
+                let _ = answer.send(self.copy(&text)); // no one waits any more
+            }
             Some(Event::Read { .. }) => {} // a second look at a text already pasted
             Some(Event::Stop) => {
                 self.guard.flush();
@@ -200,6 +211,14 @@ impl Worker {
     /// The guard tries again later when it cannot.
     fn put_back_in_time(&mut self) {
         let _ = self.guard.tick(self.now());
+    }
+
+    fn copy(&mut self, text: &str) -> Result<(), PasteError> {
+        // The program that has just read a pasted text finishes its paste first.
+        if let Some(due) = self.guard.due() {
+            thread::sleep(self.until(due).min(Duration::from_millis(AFTER_READ_MS)));
+        }
+        Ok(self.guard.copy(text)?)
     }
 
     fn paste(&mut self, text: &str, called: Instant) -> Result<Landed, PasteError> {
@@ -226,9 +245,9 @@ impl Worker {
             }
         };
         for _ in 0..PASTES {
-            self.guard.hold().map_err(trouble)?;
+            self.guard.hold()?;
             in_time()?;
-            self.guard.write(text, true).map_err(trouble)?;
+            self.guard.write(text, true)?;
             in_time()?;
             // Right before the press: a key that went down while the clipboard was being read
             // counts too. One held longer does not stop the paste, or the phrase would not be
@@ -290,15 +309,6 @@ impl Worker {
 /// A clipboard program read the text before ⌘V was pressed for it.
 fn early(read: Instant, pressed: Instant) -> bool {
     read < pressed
-}
-
-fn trouble(trouble: Trouble) -> PasteError {
-    match trouble {
-        Trouble::Held | Trouble::Emptied(_) | Trouble::Changed | Trouble::Unreadable => {
-            PasteError::Busy
-        }
-        Trouble::Refused => PasteError::NotAllowed,
-    }
 }
 
 /// The main thread runs its loop: only then may a text be promised.
@@ -427,8 +437,8 @@ impl Clipboard for Board {
         write(&self.board, saved, over)
     }
 
-    fn write_text(&mut self, text: &str, paste: bool, over: i64) -> Result<i64, Trouble> {
-        self.promised = paste && (self.main_answers)();
+    fn write_text(&mut self, text: &str, to: To, over: i64) -> Result<i64, Trouble> {
+        self.promised = to == To::Paste && (self.main_answers)();
         let text = NSString::from_str(text);
         // SAFETY: a constant of the framework's.
         let kind = unsafe { NSPasteboardTypeString };
@@ -441,16 +451,20 @@ impl Clipboard for Board {
         } else {
             item.setString_forType(&text, kind)
         };
-        let nothing = NSData::new();
-        for mark in MARKS {
-            item.setData_forType(&nothing, &NSString::from_str(mark));
+        // Not for the person's other devices: what they say stays on this Mac.
+        let mut options = NSPasteboardContentsOptions::CurrentHostOnly;
+        if to == To::Stay {
+            options = NSPasteboardContentsOptions::empty();
+        } else {
+            let nothing = NSData::new();
+            for mark in MARKS {
+                item.setData_forType(&nothing, &NSString::from_str(mark));
+            }
         }
         // Only now: the main thread may have taken its time.
         if self.sequence() != over {
             return Err(Trouble::Changed);
         }
-        // Not for the person's other devices: what they say stays on this Mac.
-        let options = NSPasteboardContentsOptions::CurrentHostOnly;
         let sequence = self.board.prepareForNewContentsWithOptions(options) as i64;
         let item = ProtocolObject::from_retained(item);
         if set
@@ -715,7 +729,7 @@ mod tests {
     use objc2_core_graphics::CGEventType;
 
     use super::*;
-    use crate::clipguard::{AFTER_READ_MS, READ_WAIT_MS};
+    use crate::clipguard::READ_WAIT_MS;
 
     /// A clipboard of the test's own: the person's is not touched.
     /// AppKit crashes when threads make and release clipboards, or use one, at the same time:
@@ -954,8 +968,8 @@ mod tests {
         own.put(&[&[(TEXT, b"mine")]]);
         let (saved, old) = own.board().snapshot().unwrap();
         copy(&own.0, "their new copy");
-        for paste in [false, true] {
-            let written = own.board().write_text("проба", paste, old);
+        for to in [To::Pass, To::Paste, To::Stay] {
+            let written = own.board().write_text("проба", to, old);
             assert_eq!(written, Err(Trouble::Changed));
         }
         assert_eq!(own.board().restore(&saved, old), Err(Trouble::Changed));
@@ -1136,7 +1150,7 @@ mod tests {
         let mut board = own.board();
         board.main_answers = || false;
         let over = board.sequence();
-        board.write_text("проба", true, over).unwrap();
+        board.write_text("проба", To::Paste, over).unwrap();
         assert!(!board.promised);
         // SAFETY: a constant of the framework's.
         let text = own.0.stringForType(unsafe { NSPasteboardTypeString });
@@ -1386,6 +1400,58 @@ mod tests {
         assert!(pressed.try_recv().is_err(), "nothing was pressed");
         settle();
         assert_eq!(read(&desk.own.0).as_deref(), Some("first"));
+    }
+
+    /// The phrase alone, with nothing of Tyts's.
+    fn copied(desk: &Desk) -> bool {
+        desk.own.has() == [[(TEXT.to_string(), "фраза".as_bytes().to_vec())]]
+    }
+
+    #[test]
+    fn a_copy_is_a_plain_one_and_stays() {
+        let desk = desk(
+            || true,
+            |board| {
+                read(board);
+                Ok(())
+            },
+        );
+        assert_eq!(desk.pasting.copy("фраза"), Ok(()));
+        assert!(copied(&desk));
+        // It is what goes back after the next paste.
+        assert_eq!(desk.pasting.paste("проба"), Ok(Landed::Read));
+        settle();
+        assert!(copied(&desk));
+    }
+
+    #[test]
+    fn a_copy_right_after_a_paste_waits_for_it_and_stays() {
+        let desk = desk(
+            || true,
+            |board| {
+                read(board);
+                Ok(())
+            },
+        );
+        assert_eq!(desk.pasting.paste("проба"), Ok(Landed::Read));
+        let began = Instant::now();
+        assert_eq!(desk.pasting.copy("фраза"), Ok(()));
+        // The program that has read the text finishes its paste first.
+        assert!(began.elapsed() > Duration::from_millis(AFTER_READ_MS / 2));
+        settle();
+        assert!(copied(&desk));
+    }
+
+    #[test]
+    fn a_copy_asked_for_during_a_paste_comes_after_it() {
+        let desk = desk(|| true, |_| Ok(()));
+        thread::scope(|scope| {
+            let paste = scope.spawn(|| desk.pasting.paste("проба"));
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(desk.pasting.copy("фраза"), Ok(()));
+            assert_eq!(paste.join().unwrap(), Ok(Landed::NotRead));
+        });
+        assert!(copied(&desk));
     }
 
     #[test]

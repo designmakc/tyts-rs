@@ -67,6 +67,12 @@ unsafe impl Send for RunLoop {}
 // SAFETY: as above; `stop` is the only method called through a shared reference.
 unsafe impl Sync for RunLoop {}
 
+impl Running {
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -282,6 +288,7 @@ mod tests {
     use objc2_core_foundation::{CFRetained, CGPoint};
     use objc2_core_graphics::{CGMouseButton, CGScrollEventUnit};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
     use tyts_core::{Binding, Hotkey, Matcher};
 
     const A: u16 = 0;
@@ -291,6 +298,23 @@ mod tests {
     const RCMD_DOWN: u64 = 0x10_0010;
     const NUMPAD_5: u16 = 87;
     const NO_SUCH_KEY: u16 = 200;
+
+    #[test]
+    fn a_thread_that_ended_by_itself_is_told() {
+        let (end, ends) = sync_channel::<()>(0);
+        let running = Running {
+            stop: Arc::default(),
+            run_loop: RunLoop(CFRunLoop::current().unwrap()),
+            thread: Some(thread::spawn(move || ends.recv().unwrap())),
+        };
+        assert!(!running.is_finished());
+        end.send(()).unwrap();
+        let by = Instant::now() + Duration::from_secs(2);
+        while !running.is_finished() && Instant::now() < by {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(running.is_finished());
+    }
 
     /// Real events, never posted: making them needs no permission.
     fn key(code: u16, down: bool, flags: u64) -> CFRetained<CGEvent> {

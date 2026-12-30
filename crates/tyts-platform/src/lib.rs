@@ -3,7 +3,7 @@
 //! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
 //! and Control is Super.
 
-// Windows (2.4) and copying a selection (a later stage) take the rest of it.
+// Each system uses a part of it, and copying a selection (a later stage) takes the rest.
 #[allow(dead_code)]
 mod clipguard;
 mod held;
@@ -25,14 +25,14 @@ pub use tyts_core::{Input, Verdict};
 /// Dropping it stops the hook. While it cannot work, input goes past Tyts.
 ///
 /// The hook does not say when the person takes the permission back: it then removes itself
-/// for good. So look at `access(Permission::Accessibility)` from time to time; once it is not
-/// `Allowed`, drop the `Hook`, and start a new one when it is `Allowed` again.
+/// for good. So look at `is_finished` and `access(Permission::Accessibility)` from time to time;
+/// once it is finished or not `Allowed`, drop the `Hook`, and start a new one when it is `Allowed`.
 ///
 /// A known limit on Windows: it may take away, without a word, the hook of a program that answers
 /// late. Typing goes on, but Tyts hears nothing until the computer wakes or is unlocked, or a new
 /// `Hook` is started.
 pub struct Hook {
-    _running: sys::Running,
+    running: sys::Running,
 }
 
 impl Hook {
@@ -43,7 +43,13 @@ impl Hook {
     pub fn start(
         handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
     ) -> Result<Hook, HookError> {
-        sys::start(handler).map(|running| Hook { _running: running })
+        sys::start(handler).map(|running| Hook { running })
+    }
+
+    /// Whether it has stopped by itself: on a Mac when the permission was taken away, even if it
+    /// is back by now. It will hear nothing more: drop it and start a new one.
+    pub fn is_finished(&self) -> bool {
+        self.running.is_finished()
     }
 }
 

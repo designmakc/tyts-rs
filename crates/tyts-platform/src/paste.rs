@@ -1,6 +1,22 @@
 //! Typing a phrase into the program in front, through the clipboard.
 
+use std::time::Duration;
+
+use crate::clipguard::Trouble;
 use crate::sys;
+
+/// How long the modifier keys may stay held.
+pub(crate) const LET_GO: Duration = Duration::from_millis(1500);
+/// The person copied something right before Ctrl+V or ⌘V: the text is pasted anew so many times in
+/// all.
+pub(crate) const PASTES: u32 = 2;
+/// From the call to the press at most, all tries and waits together: later the person is doing
+/// something else. The clipboard may take long when its program does not give what it promised.
+pub(crate) const PRESSED_BY: Duration = Duration::from_millis(3500);
+/// From the call to the answer at most: the above, the wait for the read and the putting back.
+pub(crate) const ANSWERED_BY: Duration = Duration::from_millis(8000);
+/// How long quitting waits for the clipboard to go back.
+pub(crate) const LAST_WAIT: Duration = Duration::from_secs(1);
 
 /// Pastes texts. It has a thread of its own, which owns the clipboard while that is borrowed.
 /// Dropping it puts back at once what the person had there.
@@ -27,6 +43,15 @@ impl Paster {
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
         self.0.paste(text)
     }
+
+    /// Copies a text as the person would: without Tyts's marks, and to stay. A paste that has
+    /// begun is finished first, and what was there before it does not go back over the copy.
+    ///
+    /// Not for the main thread: it waits for that paste, and on a Mac the paste may be waiting
+    /// for the main thread.
+    pub fn copy(&self, text: &str) -> Result<(), PasteError> {
+        self.0.copy(text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +76,17 @@ pub enum PasteError {
     NotAllowed,
     /// The system's error code; 0 when it gave none.
     System(i32),
+}
+
+impl From<Trouble> for PasteError {
+    fn from(trouble: Trouble) -> PasteError {
+        match trouble {
+            Trouble::Held | Trouble::Emptied(_) | Trouble::Changed | Trouble::Unreadable => {
+                PasteError::Busy
+            }
+            Trouble::Refused => PasteError::NotAllowed,
+        }
+    }
 }
 
 /// In pixels, from the top left of the main screen, as winit counts them.

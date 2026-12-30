@@ -38,9 +38,20 @@ pub trait Clipboard {
     /// In place of the change `over` alone. Gives the number of its own change, as `write_text`
     /// does: the person may copy something right after, and that is not Tyts's.
     fn restore(&mut self, saved: &Self::Saved, over: i64) -> Result<i64, Trouble>;
-    /// `paste`: only promised, and handed over when a program reads it.
-    fn write_text(&mut self, text: &str, paste: bool, over: i64) -> Result<i64, Trouble>;
+    fn write_text(&mut self, text: &str, to: To, over: i64) -> Result<i64, Trouble>;
     fn wait(&mut self, time: Duration);
+}
+
+/// What a text is put on the clipboard to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    /// To be pasted: only promised, and handed over when a program reads it. Marked for
+    /// clipboard programs to leave out.
+    Paste,
+    /// To be there for a moment, marked too.
+    Pass,
+    /// To stay, as the person's own copy.
+    Stay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,12 +143,13 @@ impl<C: Clipboard> Guard<C> {
     pub fn write(&mut self, text: &str, paste: bool) -> Result<(), Trouble> {
         // Known before writing: a program may ask for the text while it is being announced.
         self.paste = paste.then(Paste::default);
+        let to = if paste { To::Paste } else { To::Pass };
         let mut left = BORROWS;
         loop {
             left -= 1;
             let written = self.tried(&RETRY_MS, |guard| {
                 let over = guard.replaceable().ok_or(Trouble::Changed)?;
-                guard.clipboard.write_text(text, paste, over)
+                guard.clipboard.write_text(text, to, over)
             });
             match written {
                 Ok(sequence) => {
@@ -145,6 +157,28 @@ impl<C: Clipboard> Guard<C> {
                     return Ok(());
                 }
                 Err(Trouble::Changed) if left > 0 => self.hold()?,
+                Err(trouble) => return Err(trouble),
+            }
+        }
+    }
+
+    /// The person's own copy: in place of whatever is there, and what was kept never goes back
+    /// over it. After an error that is still kept.
+    pub fn copy(&mut self, text: &str) -> Result<(), Trouble> {
+        let mut left = BORROWS;
+        loop {
+            left -= 1;
+            let copied = self.tried(&RETRY_MS, |guard| {
+                let over = guard.clipboard.sequence();
+                guard.clipboard.write_text(text, To::Stay, over)
+            });
+            match copied {
+                Ok(_) => {
+                    self.paste = None;
+                    self.forget();
+                    return Ok(());
+                }
+                Err(Trouble::Changed) if left > 0 => {}
                 Err(trouble) => return Err(trouble),
             }
         }
@@ -162,6 +196,15 @@ impl<C: Clipboard> Guard<C> {
     /// watches the clipboard and ignores the marks asking it not to. It gets nothing then and
     /// later, unless it is the program in front.
     pub fn read(&mut self, reader: Option<u32>, front: Option<u32>, now: u64) -> bool {
+        let gets = self.lets_read(reader, front);
+        if gets {
+            self.was_read(now);
+        }
+        gets
+    }
+
+    /// The first half of `read`, for a system where the text is still to be handed over.
+    pub fn lets_read(&mut self, reader: Option<u32>, front: Option<u32>) -> bool {
         // A text promised outside a paste is given to anyone.
         let Some(paste) = &mut self.paste else {
             return true;
@@ -170,17 +213,25 @@ impl<C: Clipboard> Guard<C> {
             paste.watchers.extend(reader);
             return false;
         }
-        if reader != front && reader.is_some_and(|r| paste.watchers.contains(&r)) {
-            return false;
-        }
-        if !paste.read {
+        reader == front || !reader.is_some_and(|r| paste.watchers.contains(&r))
+    }
+
+    /// The second half: the text is handed over.
+    pub fn was_read(&mut self, now: u64) {
+        if let Some(paste) = &mut self.paste
+            && !paste.read
+        {
             paste.read = true;
             if self.awaits_read {
                 self.awaits_read = false;
                 self.due = Some(now + AFTER_READ_MS);
             }
         }
-        true
+    }
+
+    /// Whether the text written to paste has been handed over.
+    pub fn is_read(&self) -> bool {
+        self.paste.as_ref().is_some_and(|paste| paste.read)
     }
 
     /// The clipboard as it is now is Tyts's doing: a copy it pressed in another program.
@@ -345,6 +396,8 @@ mod tests {
         in_preparing: RefCell<Vec<String>>,
         in_pause: RefCell<Vec<String>>,
         unreadable: Cell<bool>,
+        /// What the latest text was written to do.
+        to: Cell<Option<To>>,
     }
 
     impl Fake {
@@ -409,7 +462,8 @@ mod tests {
             self.write(saved, over)
         }
 
-        fn write_text(&mut self, text: &str, _paste: bool, over: i64) -> Result<i64, Trouble> {
+        fn write_text(&mut self, text: &str, to: To, over: i64) -> Result<i64, Trouble> {
+            self.0.to.set(Some(to));
             self.write(text, over)
         }
 
@@ -673,6 +727,55 @@ mod tests {
         assert!(!guard.holding());
         assert_eq!(clip.0.waited.get(), 0);
         assert_eq!(clip.text(), "mine");
+    }
+
+    // The person's own copy through Tyts.
+
+    #[test]
+    fn a_copy_through_tyts_stays_and_is_what_goes_back_next_time() {
+        let (clip, mut guard) = start();
+        // What was there waits to go back.
+        guard.hold().unwrap();
+        guard.write("translation", true).unwrap();
+        assert_eq!(clip.0.to.get(), Some(To::Paste));
+        guard.pasted();
+        guard.release(None, 0);
+        assert!(guard.read(None, None, 0));
+        guard.copy("a phrase").unwrap();
+        assert_eq!(clip.0.to.get(), Some(To::Stay));
+        assert_eq!(guard.due(), None);
+        guard.put_back().unwrap();
+        assert_eq!(clip.text(), "a phrase");
+        assert!(!guard.is_ours());
+
+        guard.hold().unwrap();
+        guard.write("one more", true).unwrap();
+        guard.put_back().unwrap();
+        assert_eq!(clip.text(), "a phrase");
+    }
+
+    #[test]
+    fn a_copy_through_tyts_is_tried_again_and_a_failed_one_loses_nothing() {
+        let (clip, mut guard) = start();
+        clip.0.busy.set(2);
+        guard.copy("a phrase").unwrap();
+        assert_eq!(clip.text(), "a phrase");
+
+        guard.hold().unwrap();
+        guard.write("translation", true).unwrap();
+        clip.0.breaks.set(6);
+        assert!(guard.copy("one more").is_err());
+        assert!(guard.holding());
+        guard.put_back().unwrap();
+        assert_eq!(clip.text(), "a phrase");
+    }
+
+    #[test]
+    fn a_copy_through_tyts_comes_after_one_made_at_that_moment() {
+        let (clip, mut guard) = start();
+        *clip.0.in_preparing.borrow_mut() = copies(&["their new copy"]);
+        guard.copy("a phrase").unwrap();
+        assert_eq!(clip.text(), "a phrase");
     }
 
     // A copy of the person's is never written over once it can be seen.
