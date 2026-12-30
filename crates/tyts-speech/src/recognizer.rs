@@ -22,8 +22,9 @@ impl Recognizer {
 
     /// The words of a whole phrase: mono, 16 kHz. No speech, no words.
     ///
-    /// `words`: the person's own words, which the model then prefers. **tinyasr keeps only 32 of them and says
-    /// nothing about the rest**: a caller with more has to choose which 32 matter.
+    /// `words`: the person's own words, which the model then prefers. **tinyasr looks only at the first 64 of them and
+    /// says nothing about the rest**: a caller with more has to choose which 64 matter. It also skips a word that is
+    /// too short or too long for it: one token, or more than 12.
     ///
     /// `beam`: how many variants are kept at once; 1 is the fastest.
     pub fn recognize(
