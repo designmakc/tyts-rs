@@ -11,12 +11,13 @@ ManifestDPIAware true
 !include x64.nsh
 
 !define NAME "Tyts RS"
+; Always this folder: in one the person chose, a LICENSE of theirs would be written over and deleted.
+; Set when the program starts, after "/D=" and "_?=" of the command line.
+!define FOLDER "$LOCALAPPDATA\Programs\${NAME}"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tyts.rs"
 
 Name "${NAME}"
 OutFile "${OUTPUT}"
-InstallDir "$LOCALAPPDATA\Programs\${NAME}"
-InstallDirRegKey HKCU "${UNINSTALL}" "InstallLocation"
 BrandingText "${NAME} ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
@@ -28,7 +29,6 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define MUI_ICON "tyts.ico"
 !define MUI_UNICON "tyts.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\tyts.exe"
-!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -65,12 +65,17 @@ LangString Running ${LANG_RUSSIAN} "Тиць работает. Выйдите и
 !macroend
 
 Function .onInit
+  StrCpy $INSTDIR "${FOLDER}"
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
     MessageBox MB_OK|MB_ICONSTOP "$(TooOld)" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  StrCpy $INSTDIR "${FOLDER}"
 FunctionEnd
 
 Section
@@ -116,7 +121,7 @@ Section "Uninstall"
   Delete "$INSTDIR\models\tinylid.bin"
   RMDir "$INSTDIR\models"
   Delete "$INSTDIR\uninstall.exe"
-  ; Only when empty: the person may have chosen a folder with files of their own.
+  ; Only when empty: what Tyts did not put there stays.
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   DeleteRegKey HKCU "${UNINSTALL}"

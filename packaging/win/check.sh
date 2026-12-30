@@ -13,7 +13,12 @@ shortcut="$(cygpath "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Tyts RS.ln
 listed='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tyts.rs'
 [ ! -e "$folder" ] && [ ! -e "$data" ] || fail "Tyts RS is on this computer already"
 
-"$1" /S || fail "the installer failed"
+# Somebody else's folder, named to the installer: Tyts goes to its own all the same.
+other=$(mktemp -d)
+echo theirs > "$other/LICENSE"
+"$1" /S "/D=$(cygpath -w "$other")" || fail "the installer failed"
+[ "$(ls -A "$other")" = LICENSE ] && [ "$(cat "$other/LICENSE")" = theirs ] || fail "touched the folder named by /D="
+rm -r "$other"
 for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
   cmp -s "models/$model" "$folder/models/$model" || fail "$model differs or is missing"
 done
@@ -31,7 +36,8 @@ sleep 5
 kill -0 "$pid" 2>/dev/null || fail "Tyts did not stay running"
 [ -e "$data/tyts.lock" ] || fail "Tyts did not take its data folder"
 if "$1" /S; then fail "installed over a running Tyts"; fi
-taskkill /F /IM tyts.exe >/dev/null
+# By its number: the old Tyts has the same file name.
+taskkill /F /PID "$(cat "/proc/$pid/winpid")" >/dev/null || fail "could not stop Tyts"
 wait "$pid" || true
 sleep 1
 "$1" /S || fail "did not install over itself"
