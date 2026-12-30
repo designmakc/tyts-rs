@@ -887,9 +887,10 @@ mod tests {
         Some(String::from_utf16_lossy(&units))
     }
 
-    /// From a thread and a program without a window; also from the worker's own thread.
+    /// From another thread. This one answers its messages meanwhile, as it may be the worker's:
+    /// Windows tells the clipboard's owner that it is being emptied, and waits for the answer.
     fn copy_elsewhere(text: &'static str) {
-        thread::spawn(move || {
+        let copying = thread::spawn(move || {
             let window = Window::new().unwrap();
             let mut board = Board::new(window.0);
             patiently(|| {
@@ -897,9 +898,11 @@ mod tests {
                 let text = utf16(text);
                 board.replace(&[(TEXT, &text)], None, false, over).ok()
             });
-        })
-        .join()
-        .unwrap();
+        });
+        while !copying.is_finished() {
+            rest(Duration::from_millis(10));
+        }
+        copying.join().unwrap();
     }
 
     /// Until what the person had is back.
