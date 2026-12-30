@@ -76,7 +76,7 @@ pub struct Rules { pub auto_fix: bool, pub two_caps: bool, pub caps_lock: bool, 
 pub enum Press { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
 pub enum Do {
     Switch { window: u64, to: u16 },
-    Press { keys: Vec<Press>, before: Option<u64> },   // before — после этого срока печать не начинать: Typist уже отпустил клавиши; пусто в keys — одна метка
+    Press(Vec<Press>),                         // пусто — одна метка
     AskField(u32),                             // номер вопроса; ответ — field()
     Later,                                     // позвать due(), когда перехват ответил
     ConvertSelection { cycle: Vec<u16>, now: Option<u16> },   // что во что — convert_selection(); ответ — converted()
@@ -177,7 +177,7 @@ impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<Load
 **Файлы:** создать `crates/tyts-app/src/layout.rs`, `ui/layout.slint`; изменить `keys.rs`, `state.rs`, `main.rs`, `window.rs`, `ui/app.slint`, `Cargo.toml`; списки слов в пакетах — `packaging/` (platform, вместе с 3.7).
 
 - В потоке перехвата: `holding(replayed)` → сразу `key()`; иначе `Matcher`; он не ответил `Take` → сначала `key()`, потом действия `Matcher`. На отпускание `key()` может ответить `Take` и вернуть его через `Press`: выполнить.
-- Исполнитель сверяет `before` с часами перехвата прямо перед печатью и опоздавшее исправление не печатает. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
+- Исправление выдаёт только `due()`, который исполнитель зовёт прямо перед печатью; срок вышел — вместо исправления возвращаются клавиши. Что вернул `due()`, исполнитель делает сразу, раньше остального в очереди. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
 - Пауза, запись клавиши в окне, `Restarted` → `forget()`: клавиши человека возвращаются.
 - Shift+клавиша исправления сразу после выделения с Shift работает, как в старом Tyts: `Matcher` сверяет модификаторы точно, поэтому привязать и этот вариант. Второе нажатие двойного Ctrl зовёт `unswitch`.
 - Паника в `Typist` не отключает клавиатуру: ввод идёт мимо, исправление выключается до перезапуска, об этом видно в настройках.
