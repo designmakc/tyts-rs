@@ -47,9 +47,9 @@ pub struct Stroke { pub vk: u16, pub shift: bool, pub caps: bool, pub layout: u1
 pub struct KeyTable { /* (vk, shift) ↔ char */ }
 impl KeyTable { pub fn new(keys: impl IntoIterator<Item = ((u16, bool), char)>) -> KeyTable; pub fn char_of(&self, vk: u16, shift: bool, caps: bool) -> Option<char>; pub fn key_of(&self, c: char) -> Option<(u16, bool)>; }
 pub struct Lexicon { /* одна строка со словами, отсортированный указатель, места, тройки букв; слова человека отдельно */ }
-impl Lexicon { pub fn new(words: String) -> Lexicon; pub fn rank(&self, word: &str) -> Option<u32>; pub fn set_own(&mut self, words: &[String]); }
+impl Lexicon { pub fn new(words: String) -> Lexicon; pub fn rank(&self, word: &str) -> Option<u32>; /* и без апострофа */ pub fn plausibility(&self, word: &str) -> f64; pub fn set_own(&mut self, words: &[String]); pub fn add_own(&mut self, word: &str); pub fn is_own(&self, word: &str) -> bool; }
 pub struct Reading { pub layout: u16, pub lang: String, pub text: String }
-pub fn choose_fix(..) / best_layout(..) / meant_there(..) / words_meant(..) / learnable(..) / case_slip(..) / source_layout(..) / convert_text(..)   // как в layoutfix.ts, доводы те же
+pub fn choose_fix(..) / best_layout(..) / meant_there(..) / words_meant(..) / learnable(..) / case_slip(..) / source_layout(..) / convert_text(..) / type_in(..) / next_layout(..) / layouts_after(..)   // как в layoutfix.ts; списки — &HashMap<String, Lexicon>, mine не передаётся: есть is_own
 ```
 
 - [ ] **Шаг 1.** Перенести все тесты `layoutfix.test.ts` и `layouts.fixture.ts`; имена на английском по смыслу старых.
