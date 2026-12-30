@@ -8,6 +8,7 @@ mod run;
 mod score;
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,6 +18,9 @@ const USAGE: &str = "\
 asr-bench run --name <name> [--words <file>] [--known-language [--beam 4]]
 asr-bench report [--texts] <name>...
 asr-bench record <phrases.tsv>";
+
+/// tinyasr takes any number and sets aside memory for it: a huge one is a panic.
+const BEAMS: RangeInclusive<usize> = 1..=64;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -85,8 +89,14 @@ fn options<'a>(args: &[&'a str]) -> Result<run::Options<'a>, String> {
         match arg {
             "--name" => name = value()?,
             "--beam" => {
-                let number = value()?.parse().ok().filter(|b| *b > 0);
-                beam = Some(number.ok_or("--beam needs a number from 1")?);
+                let number = value()?.parse().ok().filter(|b| BEAMS.contains(b));
+                beam = Some(number.ok_or_else(|| {
+                    format!(
+                        "--beam needs a number from {} to {}",
+                        BEAMS.start(),
+                        BEAMS.end()
+                    )
+                })?);
             }
             "--known-language" => known_language = true,
             "--words" => words = Some(Path::new(value()?)),
@@ -153,5 +163,18 @@ mod tests {
         assert!(error.contains("--known-language"), "{error}");
         assert!(beam(&["--name", "a", "--known-language", "--beam", "0"]).is_err());
         assert!(beam(&["--known-language"]).is_err());
+    }
+
+    #[test]
+    fn a_beam_is_from_1_to_64() {
+        let beam = |number: &str| {
+            options(&["--name", "a", "--known-language", "--beam", number])
+                .map(|o| o.known_language)
+        };
+        assert_eq!(beam("64"), Ok(Some(64)));
+        for bad in ["0", "65", &usize::MAX.to_string(), "-1", "four"] {
+            let error = beam(bad).unwrap_err();
+            assert!(error.contains("from 1 to 64"), "{bad}: {error}");
+        }
     }
 }

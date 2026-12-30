@@ -62,6 +62,13 @@ pub fn parse(manifest: &str) -> Result<Vec<Recording>, String> {
         if id.is_empty() || set.iter().any(|r| r.id == id) {
             return Err(bad("the id is empty or already used"));
         }
+        // An id is also the name of a file, and on most disks these two are one file.
+        if let Some(same) = set.iter().find(|r| r.id.eq_ignore_ascii_case(id)) {
+            return Err(bad(&format!(
+                "the ids {} and {id} differ only in case",
+                same.id
+            )));
+        }
         let group = Group::ALL
             .into_iter()
             .find(|g| g.code() == group)
@@ -111,5 +118,15 @@ mod tests {
             assert!(error.contains("line 2"), "{error}");
             assert!(!error.contains("тайна"), "{error}");
         }
+    }
+
+    #[test]
+    fn ids_that_differ_only_in_case_are_both_named() {
+        let error = parse(&format!("{GOOD}\nRU-1\tru\tru\tx.wav\tтайна\n")).unwrap_err();
+        assert!(
+            error.contains("line 2") && error.contains("ru-1") && error.contains("RU-1"),
+            "{error}"
+        );
+        assert!(!error.contains("тайна"), "{error}");
     }
 }
