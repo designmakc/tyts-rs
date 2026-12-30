@@ -131,12 +131,15 @@ pub fn app_of(process: &str) -> Option<&'static str>;  pub fn call_title(app: Op
 **Файлы:** создать `crates/tyts-calls/src/transcribe.rs`; изменить `crates/tyts-calls/{Cargo.toml,src/lib.rs}`, `crates/tyts-speech/src/language.rs` (если нужно отдать паузы).
 
 ```rust
-pub fn transcribe(calls: &Calls, id: &str, speech: &Speech, among: &[Lang], words: &[&str], go_on: impl FnMut(f64) -> bool) -> Result<(), CallError>;   // доля 0..1; false — остановиться, продолжить можно потом
+pub fn transcribe(calls: &Calls, id: &str, speech: &Speech, among: &[Lang], words: &[&str], right: impl Fn(&str) -> String, go_on: impl FnMut(f64) -> bool) -> Result<End, CallError>;   // right — исправления человека, на готовую реплику; go_on: доля 0..1, после каждого участка до 30 с; false — остановиться, продолжить можно потом
+pub enum End { Done { skipped: u32 }, Stopped }
+pub enum CallError { NoSound, Speech, Disk(io::ErrorKind) }
 ```
 
 - Кусок до 5 минут кончается в паузе (`cut_at_silence`), слово не режется. Готовые куски сохраняются: после перезапуска работа идёт с последнего.
+- Диктовка во время расшифровки обслуживается прямо внутри `go_on`, и он возвращает `true`: остановка отбрасывает незаконченный кусок, и частые фразы не дали бы работе сдвинуться. `false` — выход из Tyts или отмена.
 - Исправления человека применяются, как в диктовке. Кусок с ошибкой модели пропускается и считается, остальное не теряется.
-- Эхо: сначала слова (`drop_echo`). Если на синтезированном созвоне без наушников остаётся больше 2 % чужих слов, перенести глушение из `audio.py` с `test_echo.py`.
+- Эхо: сначала слова (`drop_echo`). Если на синтезированном созвоне без наушников остаётся больше 2 % чужих слов, перенести `mute_echo` из `engine/asr.py` с `test_echo.py`.
 
 - [ ] **Шаг 1.** Тесты до кода: разрез в паузе и без паузы; продолжение после остановки даёт тот же текст; пустая дорожка; одной дорожки нет.
 - [ ] **Шаг 2.** С моделями, `#[ignore]`: созвон на 10 минут из синтезированной речи на трёх языках с эхом в микрофоне: все реплики на месте, стороны не перепутаны, время слов с точностью до 0,5 с.
