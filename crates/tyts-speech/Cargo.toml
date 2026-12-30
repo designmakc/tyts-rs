@@ -1,0 +1,16 @@
+[package]
+name = "tyts-speech"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tinyasr.workspace = true
+
+[dev-dependencies]
+tyts-core.workspace = true
+
+[lints]
+workspace = true

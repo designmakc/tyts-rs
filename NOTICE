@@ -1,0 +1,8 @@
+Tyts RS
+Code: MIT License (see LICENSE). Behaviour and parts of the logic come from Tyts (https://github.com/designmakc/tyts),
+based on Kryakl by ikstro (https://github.com/ikstro/kryakl), both MIT License.
+
+Speech recognition: tinyasr by dkaraush (https://github.com/dkaraush/tinyasr), code and models, Apache License 2.0.
+  Its models were trained primarily on YODAS v3 (ESPnet), CC BY 3.0. Voice activity detection: Silero VAD, MIT License.
+
+Interface: Slint (https://slint.dev), used under the Slint Royalty-free License 2.0.

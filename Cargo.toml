@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+# A new crate is picked up by its folder: nobody edits this list.
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+publish = false
+
+# Versions used by more than one crate, or whose choice is a decision (docs/superpowers/specs). Only the lead edits this table.
+[workspace.dependencies]
+tyts-core = { path = "crates/tyts-core" }
+# Pinned by commit: the crates.io release lags behind (dkaraush/tinyasr#106).
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+# No browser and no GPU context: the software renderer is the lightest.
+slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software"] }
+slint-build = "1.19.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Recognition without optimization is too slow to test with.
+[profile.dev.package.tinyasr]
+opt-level = 3

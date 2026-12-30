@@ -1,0 +1,13 @@
+/target/
+/release/
+# Downloaded by scripts/fetch-models.sh
+/models/
+# The owner's voice and calls: never in git
+/samples/
+.DS_Store
+*.log
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+# Old Tyts to port from: scripts/old-tyts.sh
+/reference/
