@@ -1,7 +1,264 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod keys;
+mod old;
+mod single;
+mod state;
+mod tray;
+mod window;
+
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use slint::{Timer, TimerMode};
+use tyts_platform::{Permission, open_access_settings};
+
+use keys::{Action, Heard, Hearing, Keys};
+use single::Start;
+use state::{RECORDING, State};
+use tray::{Pick, Tray};
+use window::{Asked, View, say};
+
 slint::include_modules!();
 
-fn main() -> Result<(), slint::PlatformError> {
-    AppWindow::new()?.run()
+/// How often the permission is looked at: it can be given and taken back at any time.
+const CHECK: Duration = Duration::from_secs(2);
+/// A little over tyts-core's time for a double tap.
+const SECOND_TAP: Duration = Duration::from_millis(450);
+
+struct App {
+    state: State,
+    keys: Keys,
+    /// None: the system gave no place for the icon.
+    tray: Option<Tray>,
+    window: Option<AppWindow>,
+    old_tyts: bool,
+    recording: Timer,
+    second_tap: Timer,
+    _check: Timer,
+}
+
+thread_local! {
+    /// The main thread's. Reached only through `later`, never from inside a call of its own.
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` on the main thread after what it does now.
+fn later(work: impl FnOnce(&mut App) + Send + 'static) {
+    // An error means the loop has ended, and Tyts with it.
+    let _ = slint::invoke_from_event_loop(move || {
+        APP.with_borrow_mut(|app| {
+            if let Some(app) = app {
+                work(app);
+            }
+        });
+    });
+}
+
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let dir = tyts_core::data_dir();
+    let file = dir.as_ref().map(|d| d.join("settings.json"));
+    let _first = match single::start(dir.as_deref(), || later(App::open_window)) {
+        Start::First(first) => first,
+        Start::Second { asked } => {
+            if let Err(e) = asked {
+                let lang = State::load(file.as_deref()).settings.ui_language;
+                eprintln!("{} ({e})", say("app.running", lang));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Start::Refused(e) => {
+            eprintln!(
+                "tyts: cannot tell whether Tyts is already running, so it does not start: {e}"
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    select_backend()?;
+    let state = State::load(file.as_deref());
+    slint::invoke_from_event_loop(move || {
+        let app = App::start(state);
+        APP.set(Some(app));
+        later(App::begin);
+    })?;
+    let ran = slint::run_event_loop_until_quit();
+    // The hook is taken off before the process ends.
+    drop(APP.take());
+    ran?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn select_backend() -> Result<(), slint::PlatformError> {
+    let backend = slint::BackendSelector::new().backend_name("winit".into());
+    #[cfg(target_os = "macos")]
+    let backend = {
+        use slint::winit_030::winit::platform::macos::{
+            ActivationPolicy, EventLoopBuilderExtMacOS,
+        };
+        let mut events = slint::winit_030::winit::event_loop::EventLoop::with_user_event();
+        // By the clock only: no icon in the Dock.
+        events.with_activation_policy(ActivationPolicy::Accessory);
+        // A start without a window must not take the keyboard from the program in front.
+        events.with_activate_ignoring_other_apps(false);
+        backend.with_winit_event_loop_builder(events)
+    };
+    backend.select()
+}
+
+impl App {
+    fn start(state: State) -> App {
+        let (heard, hears) = channel();
+        // Waking the main thread takes a lock, and the hook must take none.
+        std::thread::spawn(move || {
+            for heard in hears {
+                later(|app| app.heard(heard));
+            }
+        });
+        let tray = Tray::new(|pick| later(move |app| app.picked(pick)))
+            .inspect_err(|e| eprintln!("tyts: no tray icon: {e}"))
+            .ok();
+        let check = Timer::default();
+        check.start(TimerMode::Repeated, CHECK, || later(App::check));
+        App {
+            state,
+            keys: Keys::new(heard),
+            tray,
+            window: None,
+            old_tyts: false,
+            recording: Timer::default(),
+            second_tap: Timer::default(),
+            _check: check,
+        }
+    }
+
+    /// Tyts stays by the clock without a word, unless the person has something to see.
+    fn begin(&mut self) {
+        self.keys.check();
+        self.update();
+        if self.state.first_run
+            || self.state.problem.is_some()
+            || self.keys.hearing() != Hearing::Works
+            || self.tray.is_none()
+        {
+            self.open_window();
+        }
+    }
+
+    fn open_window(&mut self) {
+        if self.window.is_none() {
+            self.old_tyts = old::running();
+            let made = window::create(|asked| later(|app| app.asked(asked)));
+            self.window = made
+                .inspect_err(|e| eprintln!("tyts: the window did not open: {e}"))
+                .ok();
+            self.show();
+        }
+        if let Some(ui) = &self.window {
+            window::bring_forward(ui, self.state.settings.theme);
+        }
+    }
+
+    /// The keys, the tray and the window after any change.
+    fn update(&mut self) {
+        self.keys.order(self.state.order());
+        if let Some(tray) = &self.tray {
+            tray.show(self.state.paused, self.state.settings.ui_language);
+        }
+        self.show();
+    }
+
+    fn show(&self) {
+        if let Some(ui) = &self.window {
+            let view = View {
+                state: &self.state,
+                hearing: self.keys.hearing(),
+                old_tyts: self.old_tyts,
+            };
+            window::show(ui, &view);
+        }
+    }
+
+    fn check(&mut self) {
+        let mut changed = self.keys.check();
+        if changed && self.keys.hearing() != Hearing::Works {
+            self.state.give_up_recording();
+        }
+        if self.window.is_some() {
+            let old_tyts = old::running();
+            changed |= old_tyts != self.old_tyts;
+            self.old_tyts = old_tyts;
+        }
+        if changed {
+            self.update();
+        }
+    }
+
+    fn heard(&mut self, heard: Heard) {
+        match heard {
+            Heard::Pressed(Action::OpenWindow) => return self.open_window(),
+            Heard::Pressed(Action::Pause) => self.state.paused = !self.state.paused,
+            Heard::Recorded(hotkey) => {
+                if !self.state.recorded(hotkey) {
+                    let over = self.keys.tap_over();
+                    self.second_tap
+                        .start(TimerMode::SingleShot, SECOND_TAP, over);
+                    return;
+                }
+            }
+            Heard::Pressing => return self.state.pressing(),
+            Heard::LetGo if !self.state.let_go() => return,
+            Heard::TapOver if !self.state.tap_over() => return,
+            Heard::LetGo | Heard::TapOver => {}
+            Heard::GaveUp => self.state.give_up_recording(),
+        }
+        self.update();
+    }
+
+    fn picked(&mut self, pick: Pick) {
+        match pick {
+            Pick::Open => self.open_window(),
+            Pick::Pause => {
+                self.state.paused = !self.state.paused;
+                self.update();
+            }
+            Pick::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    }
+
+    fn asked(&mut self, asked: Asked) {
+        match asked {
+            Asked::Language(lang) => self.state.change(|s| s.ui_language = lang),
+            Asked::Theme(theme) => {
+                self.state.change(|s| s.theme = theme);
+                if let Some(ui) = &self.window {
+                    window::dress(ui, theme);
+                }
+            }
+            Asked::Native(code) => self.state.set_native(code),
+            Asked::Record(action) => {
+                self.state.record(action);
+                self.recording.start(TimerMode::SingleShot, RECORDING, || {
+                    later(|app| {
+                        app.state.stop_recording();
+                        app.update();
+                    });
+                });
+            }
+            Asked::StopRecording if self.state.recording.is_none() => return,
+            Asked::StopRecording => self.state.give_up_recording(),
+            Asked::Clear(action) => self.state.clear_key(action),
+            Asked::OpenAccess => return open_access_settings(Permission::Accessibility),
+            Asked::Closed => {
+                self.window = None;
+                window::give_front_back();
+                self.state.give_up_recording();
+            }
+        }
+        self.update();
+    }
 }

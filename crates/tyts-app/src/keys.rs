@@ -1,0 +1,656 @@
+//! Tyts's keys: what the hook does with every key and click, and the hook's life.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use tyts_core::{Binding, Edge, Hotkey, Input, Matcher, Recorder, Side, Verdict};
+use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, access};
+
+/// What a key of Tyts's does. A feature adds its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    OpenWindow,
+    Pause,
+}
+
+impl Action {
+    pub const ALL: [Action; 2] = [Action::OpenWindow, Action::Pause];
+}
+
+/// What the hook does from the next key on.
+pub enum Order {
+    Match(Vec<Binding<Action>>),
+    /// Every key goes to the settings and none to a program. Only while Tyts's window is in front.
+    /// It ends by itself at `until`: a window that hangs must not cost the person their keyboard.
+    Record {
+        until: Instant,
+    },
+}
+
+/// What the hook tells the window's thread.
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    Pressed(Action),
+    /// The key being recorded; a later one replaces it.
+    Recorded(Hotkey),
+    /// While recording: a modifier went down, and how it ends is not known yet.
+    Pressing,
+    /// While recording: everything is let go, and it made no key.
+    LetGo,
+    /// Not from the hook: no second tap began in time. It goes the hook's way, so that a press
+    /// the hook told of earlier is heard earlier, however busy the window's thread is.
+    TapOver,
+    /// Esc: no key after all.
+    GaveUp,
+}
+
+/// Lives on the hook's thread. All typing waits for it, so it takes no lock and does no work.
+pub struct Listener {
+    orders: Receiver<Order>,
+    heard: Sender<Heard>,
+    mode: Mode,
+    /// Keys held, and whether each was kept from the program.
+    held: Vec<(u16, bool)>,
+    buttons: Vec<Side>,
+    /// Held since before the last order: they end as they began, whatever the order says.
+    old: Vec<(u16, bool)>,
+    old_buttons: Vec<Side>,
+}
+
+enum Mode {
+    Match(Matcher<Action>),
+    Record { recorder: Recorder, until: Instant },
+}
+
+const ESC: u16 = 0x1b;
+/// Left and right Shift, Ctrl and Alt, then the two Win keys.
+const MODIFIERS: [u16; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
+
+fn is_modifier(vk: u16) -> bool {
+    MODIFIERS.contains(&vk)
+}
+
+/// Let go alone, Alt and Win open a menu on Windows.
+fn opens_menu(vk: u16) -> bool {
+    matches!(vk, 0xa4 | 0xa5 | 0x5b | 0x5c)
+}
+
+impl Listener {
+    pub fn new(orders: Receiver<Order>, heard: Sender<Heard>) -> Listener {
+        Listener {
+            orders,
+            heard,
+            mode: Mode::Match(Matcher::new(Vec::new())),
+            held: Vec::new(),
+            buttons: Vec::new(),
+            old: Vec::new(),
+            old_buttons: Vec::new(),
+        }
+    }
+
+    pub fn hear(&mut self, event: HookEvent) -> Verdict {
+        self.hear_at(event, Instant::now())
+    }
+
+    fn hear_at(&mut self, event: HookEvent, now: Instant) -> Verdict {
+        while let Ok(order) = self.orders.try_recv() {
+            self.obey(order);
+        }
+        if matches!(self.mode, Mode::Record { until, .. } if now >= until) {
+            self.obey(Order::Match(Vec::new()));
+        }
+        let HookEvent::Input { input, at_ms } = event else {
+            self.forget();
+            return Verdict::Pass;
+        };
+        match input {
+            Input::Key { vk, down } => self.key(vk, down, at_ms),
+            Input::Mouse { button, down } => self.button(button, down, at_ms),
+            Input::OtherMouse => self.decide(input, at_ms),
+        }
+    }
+
+    fn obey(&mut self, order: Order) {
+        if let (Order::Record { until: new }, Mode::Record { until, .. }) = (&order, &self.mode)
+            && new == until
+        {
+            // The same recording: what is pressed so far counts.
+            return;
+        }
+        self.old = self.held.clone();
+        self.old_buttons = self.buttons.clone();
+        self.mode = match order {
+            Order::Match(keys) => {
+                let mut matcher = Matcher::new(keys);
+                // Ctrl held through the change is still Ctrl for the next key, but no tap.
+                for &(vk, _) in self.held.iter().filter(|k| is_modifier(k.0)) {
+                    matcher.feed(Input::Key { vk, down: true }, 0);
+                }
+                matcher.feed(Input::OtherMouse, 0);
+                Mode::Match(matcher)
+            }
+            Order::Record { until } => Mode::Record {
+                recorder: Recorder::default(),
+                until,
+            },
+        };
+    }
+
+    fn forget(&mut self) {
+        self.held.clear();
+        self.buttons.clear();
+        self.old.clear();
+        self.old_buttons.clear();
+        match &mut self.mode {
+            Mode::Match(matcher) => matcher.reset(),
+            Mode::Record { recorder, .. } => {
+                if recorder.holding() {
+                    let _ = self.heard.send(Heard::LetGo);
+                }
+                *recorder = Recorder::default();
+            }
+        }
+    }
+
+    fn key(&mut self, vk: u16, down: bool, at_ms: u64) -> Verdict {
+        let input = Input::Key { vk, down };
+        let old = self.old.iter().find(|k| k.0 == vk).copied();
+        if !down {
+            self.held.retain(|k| k.0 != vk);
+            self.old.retain(|k| k.0 != vk);
+        }
+        if let Some((_, taken)) = old {
+            if is_modifier(vk) && !down {
+                self.decide(input, at_ms);
+                return if opens_menu(vk) {
+                    Verdict::Mask
+                } else {
+                    Verdict::Pass
+                };
+            }
+            return if taken { Verdict::Take } else { Verdict::Pass };
+        }
+        let verdict = self.decide(input, at_ms);
+        if down && !self.held.iter().any(|k| k.0 == vk) {
+            self.held.push((vk, verdict == Verdict::Take));
+        }
+        verdict
+    }
+
+    fn button(&mut self, button: Side, down: bool, at_ms: u64) -> Verdict {
+        if !down {
+            self.buttons.retain(|b| *b != button);
+            if let Some(i) = self.old_buttons.iter().position(|b| *b == button) {
+                self.old_buttons.remove(i);
+                return Verdict::Take;
+            }
+        }
+        let verdict = self.decide(Input::Mouse { button, down }, at_ms);
+        if down && verdict == Verdict::Take {
+            self.buttons.push(button);
+        }
+        verdict
+    }
+
+    fn decide(&mut self, input: Input, at_ms: u64) -> Verdict {
+        match &mut self.mode {
+            Mode::Match(matcher) => {
+                let (verdict, edges) = matcher.feed(input, at_ms);
+                for (action, edge) in edges {
+                    if edge == Edge::Pressed {
+                        // The window's thread ends only with the program.
+                        let _ = self.heard.send(Heard::Pressed(action));
+                    }
+                }
+                verdict
+            }
+            Mode::Record { recorder, .. } => {
+                if input
+                    == (Input::Key {
+                        vk: ESC,
+                        down: true,
+                    })
+                    && !recorder.holding()
+                {
+                    let _ = self.heard.send(Heard::GaveUp);
+                    return Verdict::Take;
+                }
+                let held = recorder.holding();
+                let key = recorder.feed(input, at_ms);
+                let heard = match (key, held, recorder.holding()) {
+                    (Some(key), ..) => Some(Heard::Recorded(key)),
+                    (None, false, true) => Some(Heard::Pressing),
+                    (None, true, false) => Some(Heard::LetGo),
+                    _ => None,
+                };
+                if let Some(heard) = heard {
+                    let _ = self.heard.send(heard);
+                }
+                match input {
+                    // A modifier kept would stick in the program in front.
+                    Input::Key { vk, down } if is_modifier(vk) => {
+                        if !down && opens_menu(vk) {
+                            Verdict::Mask
+                        } else {
+                            Verdict::Pass
+                        }
+                    }
+                    Input::Key { .. } | Input::Mouse { .. } => Verdict::Take,
+                    // The click may be on Cancel.
+                    Input::OtherMouse => Verdict::Pass,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hearing {
+    Works,
+    NotAllowed,
+    Failed,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Keep,
+    Start,
+    Stop,
+}
+
+fn step(hearing: Hearing, allowed: bool) -> Step {
+    match hearing {
+        _ if !allowed => Step::Stop,
+        Hearing::NotAllowed | Hearing::Failed => Step::Start,
+        Hearing::Works => Step::Keep,
+    }
+}
+
+/// The hook while it can work, and why not when it cannot.
+pub struct Keys {
+    hook: Option<(Hook, Sender<Order>)>,
+    heard: Sender<Heard>,
+    hearing: Hearing,
+}
+
+impl Keys {
+    pub fn new(heard: Sender<Heard>) -> Keys {
+        Keys {
+            hook: None,
+            heard,
+            hearing: Hearing::NotAllowed,
+        }
+    }
+
+    pub fn hearing(&self) -> Hearing {
+        self.hearing
+    }
+
+    /// Stops the hook when the permission is gone, and starts it when it is there again
+    /// or when the last start failed.
+    /// True when anything changed: a new hook has no keys until the next `order`.
+    pub fn check(&mut self) -> bool {
+        let was = self.hearing;
+        match step(was, access(Permission::Accessibility) == Access::Allowed) {
+            Step::Keep => {}
+            Step::Start => self.start(),
+            Step::Stop => {
+                self.hook = None;
+                self.hearing = Hearing::NotAllowed;
+            }
+        }
+        was != self.hearing
+    }
+
+    fn start(&mut self) {
+        let (sender, orders) = channel();
+        let mut listener = Listener::new(orders, self.heard.clone());
+        self.hearing = match Hook::start(move |event| listener.hear(event)) {
+            Ok(hook) => {
+                self.hook = Some((hook, sender));
+                Hearing::Works
+            }
+            Err(HookError::NotAllowed) => Hearing::NotAllowed,
+            Err(HookError::System(_)) => Hearing::Failed,
+        };
+    }
+
+    /// Tells that the time for a second tap is over, after all the hook has said by then.
+    pub fn tap_over(&self) -> impl Fn() + 'static {
+        let heard = self.heard.clone();
+        move || {
+            let _ = heard.send(Heard::TapOver);
+        }
+    }
+
+    pub fn order(&self, order: Order) {
+        if let Some((_, orders)) = &self.hook {
+            // The hook may have stopped a moment ago; `check` finds out.
+            let _ = orders.send(order);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Verdict::*;
+    use std::time::Duration;
+
+    const CTRL: u16 = 0xa2;
+    const ALT: u16 = 0xa4;
+    const T: u16 = 0x54;
+    const Q: u16 = 0x51;
+    const W: u16 = 0x57;
+    const F9: u16 = 0x78;
+    const A: u16 = 0x41;
+
+    struct Desk {
+        listener: Listener,
+        orders: Sender<Order>,
+        heard: Receiver<Heard>,
+        now: u64,
+        started: Instant,
+    }
+
+    impl Desk {
+        fn new() -> Desk {
+            let (orders, receiver) = channel();
+            let (sender, heard) = channel();
+            Desk {
+                listener: Listener::new(receiver, sender),
+                orders,
+                heard,
+                now: 1000,
+                started: Instant::now(),
+            }
+        }
+
+        fn matching(keys: &[(Action, &str)]) -> Desk {
+            let desk = Desk::new();
+            desk.bind(keys);
+            desk
+        }
+
+        fn bind(&self, keys: &[(Action, &str)]) {
+            let keys = keys.iter().map(|&(action, key)| Binding {
+                action,
+                hotkey: Hotkey::parse(key).unwrap(),
+                hold: false,
+            });
+            self.orders.send(Order::Match(keys.collect())).unwrap();
+        }
+
+        fn record(&self) {
+            let until = self.started + Duration::from_secs(10);
+            self.orders.send(Order::Record { until }).unwrap();
+        }
+
+        fn feed(&mut self, input: Input) -> Verdict {
+            self.now += 20;
+            let at_ms = self.now;
+            let now = self.started + Duration::from_millis(at_ms - 1000);
+            self.listener
+                .hear_at(HookEvent::Input { input, at_ms }, now)
+        }
+
+        fn down(&mut self, vk: u16) -> Verdict {
+            self.feed(Input::Key { vk, down: true })
+        }
+
+        fn up(&mut self, vk: u16) -> Verdict {
+            self.feed(Input::Key { vk, down: false })
+        }
+
+        /// What was done or recorded.
+        fn heard(&self) -> Vec<Heard> {
+            let mut said = self.said();
+            said.retain(|h| !matches!(h, Heard::Pressing | Heard::LetGo));
+            said
+        }
+
+        fn said(&self) -> Vec<Heard> {
+            self.heard.try_iter().collect()
+        }
+    }
+
+    fn recorded(key: &str) -> Heard {
+        Heard::Recorded(Hotkey::parse(key).unwrap())
+    }
+
+    #[test]
+    fn each_key_does_its_action_and_the_rest_is_typed() {
+        let mut d = Desk::matching(&[(Action::OpenWindow, "Control+T"), (Action::Pause, "F9")]);
+        assert_eq!(d.down(A), Pass);
+        assert_eq!(d.up(A), Pass);
+        assert_eq!(d.down(CTRL), Pass);
+        assert_eq!(d.down(T), Take);
+        assert_eq!(d.up(T), Take);
+        assert_eq!(d.up(CTRL), Pass);
+        assert_eq!(d.down(F9), Take);
+        assert_eq!(
+            d.heard(),
+            [
+                Heard::Pressed(Action::OpenWindow),
+                Heard::Pressed(Action::Pause)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_kept_stays_kept_when_the_keys_change_under_it() {
+        let mut d = Desk::matching(&[(Action::OpenWindow, "F9")]);
+        assert_eq!(d.down(F9), Take);
+        d.bind(&[]);
+        assert_eq!(d.down(F9), Take);
+        assert_eq!(d.up(F9), Take);
+        assert_eq!(d.down(F9), Pass);
+        assert_eq!(d.up(F9), Pass);
+        assert_eq!(d.heard().len(), 1);
+    }
+
+    #[test]
+    fn a_key_typed_stays_typed_when_it_becomes_tyts_s_own() {
+        let mut d = Desk::new();
+        assert_eq!(d.down(F9), Pass);
+        d.bind(&[(Action::Pause, "F9")]);
+        assert_eq!(d.down(F9), Pass);
+        assert_eq!(d.up(F9), Pass);
+        assert!(d.heard().is_empty());
+        assert_eq!(d.down(F9), Take);
+        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+    }
+
+    #[test]
+    fn a_modifier_held_through_the_change_counts_but_is_no_tap() {
+        let keys = [
+            (Action::Pause, "Control+T"),
+            (Action::OpenWindow, "LeftControl"),
+        ];
+        let mut d = Desk::matching(&keys);
+        d.down(CTRL);
+        d.bind(&keys);
+        assert_eq!(d.up(CTRL), Pass);
+        assert!(d.heard().is_empty());
+
+        d.down(CTRL);
+        d.bind(&keys);
+        assert_eq!(d.down(T), Take);
+        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+    }
+
+    #[test]
+    fn alt_opens_no_menu_after_its_key_changed_the_keys() {
+        let mut d = Desk::matching(&[(Action::Pause, "Alt+T")]);
+        d.down(ALT);
+        assert_eq!(d.down(T), Take);
+        d.bind(&[(Action::Pause, "Alt+T")]);
+        assert_eq!(d.up(T), Take);
+        assert_eq!(d.up(ALT), Mask);
+    }
+
+    #[test]
+    fn a_missed_release_leaves_nothing_held() {
+        let mut d = Desk::matching(&[(Action::Pause, "Control+T"), (Action::OpenWindow, "F9")]);
+        d.down(F9);
+        d.down(CTRL);
+        d.bind(&[(Action::Pause, "Control+T")]);
+        assert_eq!(d.listener.hear(HookEvent::Restarted), Pass);
+        assert_eq!(d.down(T), Pass);
+        assert_eq!(d.down(F9), Pass);
+        assert_eq!(d.heard(), [Heard::Pressed(Action::OpenWindow)]);
+    }
+
+    #[test]
+    fn quit_and_close_are_recorded_and_never_reach_the_window() {
+        for (vk, name) in [(Q, "Control+Q"), (W, "Control+W")] {
+            let mut d = Desk::new();
+            d.record();
+            assert_eq!(d.down(CTRL), Pass);
+            assert_eq!(d.down(vk), Take);
+            assert_eq!(d.heard(), [recorded(name)]);
+            // The recording ends while the keys are still down.
+            d.bind(&[]);
+            assert_eq!(d.down(vk), Take);
+            assert_eq!(d.up(vk), Take);
+            assert_eq!(d.up(CTRL), Pass);
+            assert_eq!(d.down(vk), Pass);
+        }
+    }
+
+    #[test]
+    fn a_key_just_recorded_does_nothing_until_pressed_again() {
+        let mut d = Desk::new();
+        d.record();
+        d.down(F9);
+        d.bind(&[(Action::Pause, "F9")]);
+        d.down(F9);
+        d.up(F9);
+        assert_eq!(d.heard(), [recorded("F9")]);
+        d.down(F9);
+        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+    }
+
+    #[test]
+    fn the_key_that_began_the_recording_is_not_recorded() {
+        const ENTER: u16 = 0x0d;
+        let mut d = Desk::new();
+        d.down(ENTER);
+        d.record();
+        assert_eq!(d.down(ENTER), Pass);
+        assert_eq!(d.up(ENTER), Pass);
+        assert!(d.heard().is_empty());
+    }
+
+    #[test]
+    fn a_double_tap_is_told_after_its_first_tap() {
+        let mut d = Desk::new();
+        d.record();
+        for _ in 0..2 {
+            d.down(CTRL);
+            d.up(CTRL);
+        }
+        assert_eq!(
+            d.heard(),
+            [recorded("LeftControl"), recorded("LeftControl*2")]
+        );
+    }
+
+    #[test]
+    fn esc_alone_gives_up_and_with_a_modifier_is_a_key() {
+        let mut d = Desk::new();
+        d.record();
+        assert_eq!(d.down(ESC), Take);
+        assert_eq!(d.heard(), [Heard::GaveUp]);
+        d.up(ESC);
+        d.down(CTRL);
+        d.down(ESC);
+        assert_eq!(d.heard(), [recorded("Control+Escape")]);
+    }
+
+    #[test]
+    fn a_side_button_is_recorded_and_other_clicks_pass() {
+        let mut d = Desk::new();
+        d.record();
+        let back = |down| Input::Mouse {
+            button: Side::Back,
+            down,
+        };
+        assert_eq!(d.feed(Input::OtherMouse), Pass);
+        assert_eq!(d.feed(back(true)), Take);
+        d.bind(&[]);
+        assert_eq!(d.feed(back(false)), Take);
+        assert_eq!(d.feed(back(true)), Pass);
+        assert_eq!(d.feed(back(false)), Pass);
+        assert_eq!(d.heard().len(), 1);
+    }
+
+    #[test]
+    fn alt_let_go_while_recording_opens_no_menu() {
+        let mut d = Desk::new();
+        d.record();
+        d.down(ALT);
+        assert_eq!(d.up(ALT), Mask);
+        assert_eq!(d.heard(), [recorded("LeftAlt")]);
+    }
+
+    #[test]
+    fn a_recording_nobody_ends_gives_the_keyboard_back() {
+        let mut d = Desk::new();
+        d.record();
+        d.now += 9_000;
+        assert_eq!(d.down(A), Take);
+        assert_eq!(d.up(A), Take);
+        assert_eq!(d.down(T), Take);
+        d.now += 1_000;
+        // Kept while the recording lasted, so its end is kept too.
+        assert_eq!(d.down(T), Take);
+        assert_eq!(d.up(T), Take);
+        for vk in [T, A, ESC] {
+            assert_eq!(d.down(vk), Pass);
+            assert_eq!(d.up(vk), Pass);
+        }
+        assert!(d.heard().is_empty());
+    }
+
+    #[test]
+    fn a_recording_ordered_again_forgets_nothing_and_ends_no_later() {
+        let mut d = Desk::new();
+        d.record();
+        d.down(CTRL);
+        d.record();
+        assert_eq!(d.down(Q), Take);
+        assert_eq!(d.heard(), [recorded("Control+Q")]);
+        d.up(Q);
+        d.up(CTRL);
+        d.now += 10_000;
+        d.record();
+        assert_eq!(d.down(A), Pass);
+    }
+
+    #[test]
+    fn a_press_is_told_when_it_begins_and_when_it_makes_no_key() {
+        let mut d = Desk::new();
+        d.record();
+        d.down(CTRL);
+        assert_eq!(d.said(), [Heard::Pressing]);
+        // A click in between: neither a tap nor a key.
+        d.feed(Input::OtherMouse);
+        d.up(CTRL);
+        assert_eq!(d.said(), [Heard::LetGo]);
+        d.down(CTRL);
+        d.up(CTRL);
+        assert_eq!(d.said(), [Heard::Pressing, recorded("LeftControl")]);
+    }
+
+    #[test]
+    fn a_hook_that_did_not_start_is_tried_again() {
+        use Hearing::*;
+        for hearing in [Works, NotAllowed, Failed] {
+            assert_eq!(step(hearing, false), Step::Stop);
+        }
+        assert_eq!(step(Works, true), Step::Keep);
+        assert_eq!(step(NotAllowed, true), Step::Start);
+        assert_eq!(step(Failed, true), Step::Start);
+    }
+}
