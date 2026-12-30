@@ -93,6 +93,14 @@ pub struct Took {
     pub marks: bool,
 }
 
+/// Whether anything of the person's is among these formats. `extras` mean nothing by themselves:
+/// Tyts's marks and what the system adds. One rule for what is kept and for what went back: were
+/// they to differ, a snapshot could be given up for nothing.
+pub fn any_data<K, E: PartialEq<K>>(kinds: impl IntoIterator<Item = K>, extras: &[E]) -> bool {
+    let is_extra = |kind: &K| extras.iter().any(|extra| extra == kind);
+    kinds.into_iter().any(|kind| !is_extra(&kind))
+}
+
 /// Whether a writing that made the change `sequence` did its work. A format the system refuses is
 /// lost alone: it would refuse it the next time too.
 pub fn written(took: Took, marks: Marks, sequence: i64) -> Result<i64, Trouble> {
@@ -874,6 +882,24 @@ mod tests {
         // Nothing to write: the clipboard was empty.
         assert_eq!(written(took(false, false, false), Marks::Without, 7), Ok(7));
         assert_eq!(written(took(true, true, false), Marks::Without, 7), Ok(7));
+    }
+
+    #[test]
+    fn what_goes_with_a_text_is_nothing_without_it() {
+        // CF_LOCALE and a mark, as on Windows; CF_UNICODETEXT.
+        let (extras, text) = ([16, 0xc001], 13);
+        let back = |taken: &[u32]| {
+            let took = Took {
+                asked: true,
+                data: any_data(taken.iter().copied(), &extras),
+                marks: true,
+            };
+            written(took, Marks::Wanted, 7)
+        };
+        for taken in [&[][..], &[16], &[0xc001], &[16, 0xc001]] {
+            assert_eq!(back(taken), Err(Trouble::Emptied(7)), "{taken:?}");
+        }
+        assert_eq!(back(&[16, text]), Ok(7));
     }
 
     #[test]

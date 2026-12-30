@@ -29,7 +29,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use super::access::access;
 use super::hook::PASTE;
 use crate::clipguard::{
-    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, can_go_back, written,
+    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, written,
 };
 use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
 use crate::{Access, Landed, PasteError, Permission, Rect};
@@ -426,11 +426,8 @@ impl Clipboard for Board {
         if any_unreadable {
             return Err(Trouble::Unreadable);
         }
-        let is_mark = |kind: &NSPasteboardType| MARKS.contains(&&*kind.to_string());
-        can_go_back(
-            there,
-            items.iter().flatten().any(|(kind, _)| !is_mark(kind)),
-        )?;
+        let kinds = items.iter().flatten().map(|(kind, _)| kind.to_string());
+        can_go_back(there, any_data(kinds, &MARKS))?;
         Ok((items, sequence))
     }
 
@@ -511,13 +508,15 @@ fn or_as_items(
 
 /// A type the system refuses is lost alone: it would refuse it the next time too.
 fn write_as_items(board: &NSPasteboard, items: &Items, over: i64) -> Result<i64, Trouble> {
-    let mut taken = false;
+    let mut taken = vec![];
     let objects: Vec<_> = items
         .iter()
         .map(|types| {
             let item = NSPasteboardItem::new();
             for (kind, bytes) in types {
-                taken |= item.setData_forType(bytes, kind);
+                if item.setData_forType(bytes, kind) {
+                    taken.push(kind.to_string());
+                }
             }
             ProtocolObject::from_retained(item)
         })
@@ -531,7 +530,7 @@ fn write_as_items(board: &NSPasteboard, items: &Items, over: i64) -> Result<i64,
     let sequence = board.clearContents() as i64;
     let took = Took {
         asked: !items.is_empty(),
-        data: taken && board.writeObjects(&objects),
+        data: any_data(taken, &MARKS) && board.writeObjects(&objects),
         marks: false,
     };
     written(took, Marks::Without, sequence)
@@ -957,10 +956,27 @@ mod tests {
     fn what_the_system_refuses_whole_has_not_gone_back() {
         let own = Own::new();
         let over = own.0.clearContents() as i64;
-        let kind = NSString::from_str("not a type");
-        let items = vec![vec![(kind, NSData::with_bytes(b"x"))]];
-        let written = write_as_items(&own.0, &items, over);
-        assert!(matches!(written, Err(Trouble::Emptied(_))), "{written:?}");
+        let types = |kinds: &[&str]| -> Types {
+            let one = |kind: &&str| (NSString::from_str(kind), NSData::with_bytes(b"x"));
+            kinds.iter().map(one).collect()
+        };
+        let mut over = over;
+        // A mark that is taken brings nothing of the person's back.
+        for items in [
+            vec![types(&["not a type"])],
+            vec![types(&["not a type", MARKS[0]])],
+            vec![types(&["not a type"]), types(&[MARKS[1]])],
+        ] {
+            let Err(Trouble::Emptied(ours)) = write_as_items(&own.0, &items, over) else {
+                panic!("a mark passed for data");
+            };
+            let second = or_as_items(&own.0, Err(Trouble::Emptied(ours)), &items);
+            let Err(Trouble::Emptied(ours)) = second else {
+                panic!("the second way: {second:?}");
+            };
+            over = ours;
+        }
+        assert!(write_as_items(&own.0, &vec![types(&[TEXT, MARKS[0]])], over).is_ok());
     }
 
     #[test]

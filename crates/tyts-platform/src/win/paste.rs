@@ -41,7 +41,8 @@ use windows::core::{PCWSTR, w};
 
 use super::hook::{OWN, input, pressed, send};
 use crate::clipguard::{
-    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, can_go_back, next_format, written,
+    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, next_format,
+    written,
 };
 use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
 use crate::{Landed, PasteError, Rect};
@@ -599,6 +600,12 @@ impl Board {
         })
     }
 
+    /// Nothing by themselves. Windows adds the language of a text by itself.
+    fn extras(&self) -> [u32; 4] {
+        let [a, b, c] = self.marks;
+        [LOCALE, a, b, c]
+    }
+
     /// In place of the change `over` alone: looked at while the clipboard is open, so no one can
     /// change it in between.
     fn replace(
@@ -630,10 +637,11 @@ impl Board {
             marks: true,
         };
         self.promised = promise.filter(|_| promise_text());
-        took.data |= self.promised.is_some();
-        for (format, memory) in formats {
-            took.data |= memory.give(format);
-        }
+        let taken: Vec<_> = formats
+            .into_iter()
+            .filter_map(|(format, memory)| memory.give(format).then_some(format))
+            .collect();
+        took.data = self.promised.is_some() || any_data(taken, &self.extras());
         for (mark, memory) in own {
             took.marks &= memory.give(mark);
         }
@@ -707,9 +715,7 @@ impl Clipboard for Board {
                 }
             }
         }
-        // Windows adds the language of a text by itself: without the text it is nothing.
-        let is_data = |f: &u32| *f != LOCALE && !self.marks.contains(f);
-        can_go_back(there, kept.iter().any(|(f, _)| is_data(f)))?;
+        can_go_back(there, any_data(kept.iter().map(|k| k.0), &self.extras()))?;
         // After the reading, which may have changed the count, and still open.
         Ok((kept, self.sequence()))
     }
@@ -1137,7 +1143,12 @@ mod tests {
     fn what_could_not_go_back_is_not_borrowed() {
         let mut person = Person::in_a_field();
         let mark = person.board.marks[0];
-        person.copies(&[(mark, &[0; 4])]);
+        patiently(|| {
+            let _open = Open::new(person.board.window)?;
+            // SAFETY: the clipboard is open.
+            unsafe { EmptyClipboard() }.ok()?;
+            Memory::of(&[0; 4])?.give(mark).then_some(())
+        });
         let refused = |person: &mut Person| {
             patiently(|| match person.board.snapshot() {
                 Err(Trouble::Held) => None,
