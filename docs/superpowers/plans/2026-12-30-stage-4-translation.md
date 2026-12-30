@@ -103,7 +103,7 @@ pub enum DownloadError { Offline, Refused(u16), NotWhole, NoSpace, Cancelled, Di
 pub fn fetch(file: &Pinned, target: &Path, progress: impl FnMut(u64) -> bool) -> Result<(), DownloadError>;   // false — отмена; через <target>.part
 // tyts-translate
 pub struct Models { /* папка, список моделей */ }
-impl Models { pub fn new(folder: PathBuf) -> Models; pub fn languages(&self) -> Vec<&'static str>; pub fn size(&self, native: &str) -> Option<u64>; pub fn state(&self, native: &str) -> ModelState; pub fn files(&self, from: &str, to: &str) -> Option<ModelFiles>; pub fn fetch(&self, native: &str, progress: impl FnMut(u64, u64) -> bool) -> Result<(), DownloadError>; pub fn remove(&self, native: &str) -> io::Result<u64>; }
+impl Models { pub fn new(folder: PathBuf) -> Models; pub fn languages(&self) -> Vec<&'static str>; pub fn size(&self, native: &str) -> Option<u64>; pub fn state(&self, native: &str) -> ModelState; pub fn files(&self, from: &str, to: &str) -> Option<ModelFiles>; pub fn fetch(&self, native: &str, progress: impl FnMut(u64, u64) -> bool) -> Result<(), DownloadError>; pub fn remove(&self, native: &str) -> io::Result<u64>; pub fn take_over(&self, native: &str, old: &Path) -> io::Result<bool>; /* модели старого Tyts */ }
 pub enum ModelState { Unsupported, Absent, Ready }
 pub struct Seen { pub text: String, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }                // строка картинки
 pub fn pick(readings: &[(String, Vec<Seen>)], known: impl Fn(&str) -> bool) -> Vec<Seen>;          // ocrpick.ts
