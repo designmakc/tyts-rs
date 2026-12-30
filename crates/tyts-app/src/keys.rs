@@ -6,20 +6,39 @@ use std::time::Instant;
 use tyts_core::{Binding, Edge, Hotkey, Input, Matcher, Recorder, Side, Verdict};
 use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, access};
 
+use crate::worker::Told;
+
 /// What a key of Tyts's does. A feature adds its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenWindow,
     Pause,
+    /// Records a phrase while held, or from one press to the next.
+    Dictate,
+    /// Types the last phrase once more.
+    Again,
 }
 
 impl Action {
-    pub const ALL: [Action; 2] = [Action::OpenWindow, Action::Pause];
+    pub const ALL: [Action; 4] = [
+        Action::OpenWindow,
+        Action::Pause,
+        Action::Dictate,
+        Action::Again,
+    ];
+}
+
+/// What a key is taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Does(Action),
+    /// Esc, while there is a phrase to throw away.
+    Escape,
 }
 
 /// What the hook does from the next key on.
 pub enum Order {
-    Match(Vec<Binding<Action>>),
+    Match(Vec<Binding<Bound>>),
     /// Every key goes to the settings and none to a program. Only while Tyts's window is in front.
     /// It ends by itself at `until`: a window that hangs must not cost the person their keyboard.
     Record {
@@ -30,7 +49,14 @@ pub enum Order {
 /// What the hook tells the window's thread.
 #[derive(Debug, PartialEq)]
 pub enum Heard {
-    Pressed(Action),
+    /// With the moment by the hook's clock, as `Released`.
+    Pressed(Action, u64),
+    Released(Action, u64),
+    /// The key held for the action was the beginning of a combination.
+    Cancelled(Action),
+    Escape,
+    /// The hook began anew: a release may have been missed.
+    Missed,
     /// The key being recorded; a later one replaces it.
     Recorded(Hotkey),
     /// While recording: a modifier went down, and how it ends is not known yet.
@@ -46,6 +72,9 @@ pub enum Heard {
     CopyOver(u64),
     /// Esc: no key after all.
     GaveUp,
+    /// Not from the hook: the worker, of the phrase with this number. It goes the hook's way, so that an Esc
+    /// kept from the programs is heard before the words that came after it.
+    Told(u64, Told),
 }
 
 /// Lives on the hook's thread. All typing waits for it, so it takes no lock and does no work.
@@ -62,11 +91,11 @@ pub struct Listener {
 }
 
 enum Mode {
-    Match(Matcher<Action>),
+    Match(Matcher<Bound>),
     Record { recorder: Recorder, until: Instant },
 }
 
-const ESC: u16 = 0x1b;
+pub const ESC: u16 = 0x1b;
 /// Left and right Shift, Ctrl and Alt, then the two Win keys.
 const MODIFIERS: [u16; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
 
@@ -104,7 +133,10 @@ impl Listener {
             self.obey(Order::Match(Vec::new()));
         }
         let HookEvent::Input { input, at_ms } = event else {
-            self.forget();
+            // Only this one says that input was missed.
+            if matches!(event, HookEvent::Restarted) {
+                self.forget();
+            }
             return Verdict::Pass;
         };
         match input {
@@ -114,12 +146,16 @@ impl Listener {
         }
     }
 
-    fn obey(&mut self, order: Order) {
+    fn obey(&mut self, mut order: Order) {
         if let (Order::Record { until: new }, Mode::Record { until, .. }) = (&order, &self.mode)
             && new == until
         {
             // The same recording: what is pressed so far counts.
             return;
+        }
+        if let (Order::Match(keys), Mode::Match(matcher)) = (&mut order, &mut self.mode) {
+            // What is held goes on: a phrase must hear its key let go.
+            return matcher.rebind(std::mem::take(keys));
         }
         self.old = self.held.clone();
         self.old_buttons = self.buttons.clone();
@@ -146,7 +182,10 @@ impl Listener {
         self.old.clear();
         self.old_buttons.clear();
         match &mut self.mode {
-            Mode::Match(matcher) => matcher.reset(),
+            Mode::Match(matcher) => {
+                matcher.reset();
+                let _ = self.heard.send(Heard::Missed);
+            }
             Mode::Record { recorder, .. } => {
                 if recorder.holding() {
                     let _ = self.heard.send(Heard::LetGo);
@@ -203,11 +242,16 @@ impl Listener {
         match &mut self.mode {
             Mode::Match(matcher) => {
                 let (verdict, edges) = matcher.feed(input, at_ms);
-                for (action, edge) in edges {
-                    if edge == Edge::Pressed {
-                        // The window's thread ends only with the program.
-                        let _ = self.heard.send(Heard::Pressed(action));
-                    }
+                for (bound, edge) in edges {
+                    let heard = match (bound, edge) {
+                        (Bound::Does(action), Edge::Pressed) => Heard::Pressed(action, at_ms),
+                        (Bound::Does(action), Edge::Released) => Heard::Released(action, at_ms),
+                        (Bound::Does(action), Edge::Cancelled) => Heard::Cancelled(action),
+                        (Bound::Escape, Edge::Pressed) => Heard::Escape,
+                        (Bound::Escape, _) => continue,
+                    };
+                    // The window's thread ends only with the program.
+                    let _ = self.heard.send(heard);
                 }
                 verdict
             }
@@ -267,12 +311,15 @@ enum Step {
     Keep,
     Start,
     Stop,
+    /// The hook is gone by itself.
+    Lose,
 }
 
-fn step(hearing: Hearing, allowed: bool) -> Step {
+fn step(hearing: Hearing, allowed: bool, ended: bool) -> Step {
     match hearing {
         _ if !allowed => Step::Stop,
         Hearing::NotAllowed | Hearing::Failed => Step::Start,
+        Hearing::Works if ended => Step::Lose,
         Hearing::Works => Step::Keep,
     }
 }
@@ -298,13 +345,22 @@ impl Keys {
     }
 
     /// Stops the hook when the permission is gone, and starts it when it is there again
-    /// or when the last start failed.
+    /// or when the last start failed. One that ended by itself is let go, and started at the next look.
     /// True when anything changed: a new hook has no keys until the next `order`.
     pub fn check(&mut self) -> bool {
         let was = self.hearing;
-        match step(was, access(Permission::Accessibility) == Access::Allowed) {
+        let allowed = access(Permission::Accessibility) == Access::Allowed;
+        let ended = self
+            .hook
+            .as_ref()
+            .is_some_and(|(hook, _)| hook.is_finished());
+        match step(was, allowed, ended) {
             Step::Keep => {}
             Step::Start => self.start(),
+            Step::Lose => {
+                self.hook = None;
+                self.hearing = Hearing::Failed;
+            }
             Step::Stop => {
                 self.hook = None;
                 self.hearing = Hearing::NotAllowed;
@@ -388,7 +444,7 @@ mod tests {
 
         fn bind(&self, keys: &[(Action, &str)]) {
             let keys = keys.iter().map(|&(action, key)| Binding {
-                action,
+                action: Bound::Does(action),
                 hotkey: Hotkey::parse(key).unwrap(),
                 hold: false,
             });
@@ -416,16 +472,30 @@ mod tests {
             self.feed(Input::Key { vk, down: false })
         }
 
-        /// What was done or recorded.
+        /// What was done or recorded, whenever that was.
         fn heard(&self) -> Vec<Heard> {
             let mut said = self.said();
-            said.retain(|h| !matches!(h, Heard::Pressing | Heard::LetGo));
+            said.retain(|h| {
+                !matches!(
+                    h,
+                    Heard::Pressing | Heard::LetGo | Heard::Released(..) | Heard::Missed
+                )
+            });
+            for heard in &mut said {
+                if let Heard::Pressed(_, at_ms) = heard {
+                    *at_ms = 0;
+                }
+            }
             said
         }
 
         fn said(&self) -> Vec<Heard> {
             self.heard.try_iter().collect()
         }
+    }
+
+    fn pressed(action: Action) -> Heard {
+        Heard::Pressed(action, 0)
     }
 
     fn recorded(key: &str) -> Heard {
@@ -444,10 +514,7 @@ mod tests {
         assert_eq!(d.down(F9), Take);
         assert_eq!(
             d.heard(),
-            [
-                Heard::Pressed(Action::OpenWindow),
-                Heard::Pressed(Action::Pause)
-            ]
+            [pressed(Action::OpenWindow), pressed(Action::Pause)]
         );
     }
 
@@ -472,7 +539,7 @@ mod tests {
         assert_eq!(d.up(F9), Pass);
         assert!(d.heard().is_empty());
         assert_eq!(d.down(F9), Take);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -481,16 +548,16 @@ mod tests {
             (Action::Pause, "Control+T"),
             (Action::OpenWindow, "LeftControl"),
         ];
-        let mut d = Desk::matching(&keys);
+        let mut d = Desk::matching(&keys[..1]);
         d.down(CTRL);
         d.bind(&keys);
         assert_eq!(d.up(CTRL), Pass);
         assert!(d.heard().is_empty());
 
         d.down(CTRL);
-        d.bind(&keys);
+        d.bind(&keys[..1]);
         assert_eq!(d.down(T), Take);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -512,7 +579,7 @@ mod tests {
         assert_eq!(d.listener.hear(HookEvent::Restarted), Pass);
         assert_eq!(d.down(T), Pass);
         assert_eq!(d.down(F9), Pass);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::OpenWindow)]);
+        assert_eq!(d.heard(), [pressed(Action::OpenWindow)]);
     }
 
     #[test]
@@ -542,7 +609,7 @@ mod tests {
         d.up(F9);
         assert_eq!(d.heard(), [recorded("F9")]);
         d.down(F9);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -676,10 +743,18 @@ mod tests {
     fn a_hook_that_did_not_start_is_tried_again() {
         use Hearing::*;
         for hearing in [Works, NotAllowed, Failed] {
-            assert_eq!(step(hearing, false), Step::Stop);
+            assert_eq!(step(hearing, false, false), Step::Stop);
+            assert_eq!(step(hearing, false, true), Step::Stop);
         }
-        assert_eq!(step(Works, true), Step::Keep);
-        assert_eq!(step(NotAllowed, true), Step::Start);
-        assert_eq!(step(Failed, true), Step::Start);
+        assert_eq!(step(Works, true, false), Step::Keep);
+        assert_eq!(step(NotAllowed, true, false), Step::Start);
+        assert_eq!(step(Failed, true, false), Step::Start);
+    }
+
+    #[test]
+    fn a_hook_that_ended_by_itself_is_let_go_and_started_again() {
+        // The permission was taken and given back between two looks.
+        assert_eq!(step(Hearing::Works, true, true), Step::Lose);
+        assert_eq!(step(Hearing::Failed, true, false), Step::Start);
     }
 }

@@ -183,6 +183,8 @@ fn key_line(state: &State, action: Action) -> KeyLine {
                 let by = match t.by {
                     Action::OpenWindow => say("keys.useWindow", lang),
                     Action::Pause => say("keys.usePause", lang),
+                    Action::Dictate => say("keys.useDictate", lang),
+                    Action::Again => say("keys.useAgain", lang),
                 };
                 say("keys.taken", lang)
                     .replace("{key}", &label(t.hotkey.clone()))

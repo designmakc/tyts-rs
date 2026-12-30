@@ -3,9 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tyts_core::{Binding, Hotkey, LoadProblem, Settings};
+use tyts_core::{Binding, Hotkey, Lang, LoadProblem, Settings};
 
-use crate::keys::{Action, Order};
+use crate::dictation::{Dictation, Do, put_right};
+use crate::keys::{Action, Bound, ESC, Heard, Order};
+use crate::worker::Told;
 
 /// How long a recording may last: it keeps every key from the programs.
 pub const RECORDING: Duration = Duration::from_secs(10);
@@ -20,6 +22,7 @@ pub struct State {
     pub save_failed: bool,
     /// Not kept between runs.
     pub paused: bool,
+    pub dictation: Dictation,
     pub recording: Option<Recording>,
     /// The key just recorded and what it is already for; nothing was changed.
     pub taken: Option<Taken>,
@@ -67,6 +70,7 @@ impl State {
             }),
             save_failed: false,
             paused: false,
+            dictation: Dictation::new(),
             recording: None,
             taken: None,
         }
@@ -95,6 +99,8 @@ impl State {
         Hotkey::parse(match action {
             Action::OpenWindow => &self.settings.window_key,
             Action::Pause => &self.settings.pause_key,
+            Action::Dictate => &self.settings.dictate_key,
+            Action::Again => &self.settings.again_key,
         })
     }
 
@@ -102,6 +108,8 @@ impl State {
         self.change(|s| match action {
             Action::OpenWindow => s.window_key = key,
             Action::Pause => s.pause_key = key,
+            Action::Dictate => s.dictate_key = key,
+            Action::Again => s.again_key = key,
         });
     }
 
@@ -110,8 +118,56 @@ impl State {
         self.set_key(action, String::new());
     }
 
+    /// What becomes of the phrase. `Again` is not here: it needs the log.
+    pub fn dictate(&mut self, heard: Heard) -> Vec<Do> {
+        let d = &mut self.dictation;
+        match heard {
+            Heard::Pressed(Action::Dictate, at_ms) => d.pressed(at_ms),
+            Heard::Released(Action::Dictate, at_ms) => d.released(at_ms),
+            Heard::Cancelled(Action::Dictate) => d.cancelled(),
+            Heard::Escape => d.give_up(),
+            Heard::Missed => d.missed(),
+            Heard::Told(_, told) => match told {
+                Told::Opened => d.opened(Instant::now()),
+                Told::Ended => d.finish(),
+                Told::Heard(heard) => {
+                    let text = put_right(&heard, &self.settings);
+                    d.recognized(text, heard)
+                }
+                Told::Failed(why) => d.failed(why),
+                Told::Typed(landed) => d.typed(landed),
+            },
+            _ => vec![],
+        }
+    }
+
+    /// Tyts is to end: from now on no key is its own.
+    pub fn leave(&mut self) -> Vec<Do> {
+        self.recording = None;
+        self.dictation.leave()
+    }
+
+    /// The languages a phrase may be in: the person's among those Tyts recognizes, their own first.
+    pub fn languages(&self) -> Vec<Lang> {
+        let own = Lang::from_code(&self.settings.native);
+        let others = self.settings.languages.iter();
+        let mut among: Vec<Lang> = own.into_iter().collect();
+        for lang in others.filter_map(|l| Lang::from_code(l)) {
+            if !among.contains(&lang) {
+                among.push(lang);
+            }
+        }
+        if among.is_empty() {
+            among.push(self.settings.ui_language);
+        }
+        among
+    }
+
     /// What the hook should do now.
     pub fn order(&self) -> Order {
+        if self.dictation.leaving() {
+            return Order::Match(vec![]);
+        }
         if let Some(Recording { until, .. }) = self.recording {
             return Order::Record { until };
         }
@@ -120,12 +176,21 @@ impl State {
             .filter(|a| !self.paused || *a == Action::Pause);
         let bind = |action| {
             Some(Binding {
-                action,
+                action: Bound::Does(action),
                 hotkey: self.hotkey(action)?,
-                hold: false,
+                hold: action == Action::Dictate,
             })
         };
-        Order::Match(keys.filter_map(bind).collect())
+        // First: it wins over any other use of Esc.
+        let esc = self.dictation.takes_esc().then(|| Binding {
+            action: Bound::Escape,
+            hotkey: Hotkey::Key {
+                mods: vec![],
+                vk: ESC,
+            },
+            hold: false,
+        });
+        Order::Match(esc.into_iter().chain(keys.filter_map(bind)).collect())
     }
 
     pub fn record(&mut self, action: Action) {
@@ -229,12 +294,12 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{Heard, Listener};
+    use crate::keys::Listener;
     use std::fs;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use tempfile::TempDir;
     use tyts_core::{Lang, Theme};
-    use tyts_platform::{HookEvent, Input};
+    use tyts_platform::{HookEvent, Input, Verdict};
 
     fn fresh() -> (TempDir, PathBuf, State) {
         let dir = tempfile::tempdir().unwrap();
@@ -249,7 +314,13 @@ mod tests {
 
     fn bound(state: &State) -> Vec<Action> {
         match state.order() {
-            Order::Match(keys) => keys.into_iter().map(|k| k.action).collect(),
+            Order::Match(keys) => keys
+                .into_iter()
+                .filter_map(|k| match k.action {
+                    Bound::Does(action) => Some(action),
+                    Bound::Escape => None,
+                })
+                .collect(),
             Order::Record { .. } => panic!("recording"),
         }
     }
@@ -316,6 +387,8 @@ mod tests {
         assert!(bound(&state).is_empty());
         state.set_key(Action::OpenWindow, "F8".into());
         state.set_key(Action::Pause, "F9".into());
+        state.set_key(Action::Dictate, "F10".into());
+        state.set_key(Action::Again, "F11".into());
         assert_eq!(bound(&state), Action::ALL);
         state.paused = true;
         assert_eq!(bound(&state), [Action::Pause]);
@@ -599,5 +672,228 @@ mod tests {
         d.key(CTRL, false, 1600);
         assert_eq!(d.catch_up(), Some(key("LeftControl")));
         assert_eq!(d.state.recording, None);
+    }
+
+    #[test]
+    fn a_phrase_is_in_a_language_of_the_person_s_their_own_first() {
+        let (_dir, _file, mut state) = fresh();
+        let mut among = |native: &str, languages: &[&str]| {
+            state.settings.native = native.into();
+            state.settings.languages = languages.iter().map(|l| l.to_string()).collect();
+            state.languages()
+        };
+        assert_eq!(
+            among("uk", &["en", "ru", "uk"]),
+            [Lang::Uk, Lang::En, Lang::Ru]
+        );
+        assert_eq!(among("ru", &["en", "pl"]), [Lang::Ru, Lang::En]);
+        assert_eq!(among("pl", &["en", "ru"]), [Lang::En, Lang::Ru]);
+        // None that Tyts recognizes: the one it speaks with the person.
+        assert_eq!(among("pl", &["pl"]), [Lang::En]);
+    }
+
+    const F9: u16 = 0x78;
+    const RALT: u16 = 0xa5;
+
+    /// Dictation with the hook's own listener: every change of the state is an order, as in the program.
+    struct Voice {
+        state: State,
+        listener: Listener,
+        heard: Receiver<Heard>,
+        tells: Sender<Heard>,
+        orders: Sender<Order>,
+        now: u64,
+        does: Vec<Do>,
+        _dir: TempDir,
+    }
+
+    impl Voice {
+        fn on(key: &str) -> Voice {
+            let (_dir, _, mut state) = fresh();
+            state.set_key(Action::Dictate, key.into());
+            let (orders, receiver) = channel();
+            let (sender, heard) = channel();
+            orders.send(state.order()).unwrap();
+            Voice {
+                state,
+                listener: Listener::new(receiver, sender.clone()),
+                heard,
+                tells: sender,
+                orders,
+                now: 1000,
+                does: vec![],
+                _dir,
+            }
+        }
+
+        fn event(&mut self, event: HookEvent) -> Verdict {
+            let verdict = self.listener.hear(event);
+            self.settle();
+            verdict
+        }
+
+        /// The window's thread takes what is told, the microphone opening at once.
+        fn settle(&mut self) {
+            while let Ok(heard) = self.heard.try_recv() {
+                let opens = matches!(heard, Heard::Pressed(Action::Dictate, _));
+                self.does.extend(self.state.dictate(heard));
+                if opens {
+                    self.does
+                        .extend(self.state.dictate(Heard::Told(1, Told::Opened)));
+                }
+                self.orders.send(self.state.order()).unwrap();
+            }
+        }
+
+        fn feed(&mut self, input: Input, after_ms: u64) -> Verdict {
+            self.now += after_ms;
+            let at_ms = self.now;
+            self.event(HookEvent::Input { input, at_ms })
+        }
+
+        fn key(&mut self, vk: u16, down: bool, after_ms: u64) -> Verdict {
+            self.feed(Input::Key { vk, down }, after_ms)
+        }
+
+        fn does(&mut self) -> Vec<Do> {
+            std::mem::take(&mut self.does)
+        }
+    }
+
+    #[test]
+    fn a_key_held_ends_the_phrase_though_esc_joined_the_keys() {
+        type Way = (&'static str, fn(bool) -> Input);
+        let ways: [Way; 3] = [
+            ("F9", |down| Input::Key { vk: F9, down }),
+            ("RightAlt", |down| Input::Key { vk: RALT, down }),
+            ("MouseBack", |down| Input::Mouse {
+                button: tyts_core::Side::Back,
+                down,
+            }),
+        ];
+        for (name, input) in ways {
+            let mut v = Voice::on(name);
+            v.feed(input(true), 20);
+            assert_eq!(v.does(), [Do::Open], "{name}");
+            v.feed(input(false), 300);
+            assert_eq!(v.does(), [Do::Finish], "{name}");
+
+            let mut v = Voice::on(name);
+            v.feed(input(true), 20);
+            v.feed(input(false), 100);
+            assert_eq!(v.does(), [Do::Open], "{name}");
+            v.feed(input(true), 5000);
+            v.feed(input(false), 900);
+            assert_eq!(v.does(), [Do::Finish], "{name}");
+        }
+    }
+
+    #[test]
+    fn alt_with_a_letter_is_no_phrase() {
+        let mut v = Voice::on("RightAlt");
+        v.key(RALT, true, 20);
+        assert_eq!(v.key(K, true, 400), Verdict::Pass);
+        assert_eq!(v.does(), [Do::Open, Do::Drop]);
+        v.key(K, false, 20);
+        v.key(RALT, false, 20);
+        assert_eq!(v.does(), []);
+    }
+
+    #[test]
+    fn esc_is_kept_from_the_programs_only_while_dictating() {
+        let mut v = Voice::on("F9");
+        assert_eq!(v.key(ESC, true, 20), Verdict::Pass);
+        assert_eq!(v.key(ESC, false, 20), Verdict::Pass);
+        v.key(F9, true, 20);
+        v.key(F9, false, 100);
+        assert_eq!(v.key(ESC, true, 500), Verdict::Take);
+        assert_eq!(v.does(), [Do::Open, Do::Drop]);
+        // Esc is no key of Tyts's any more, but this press was.
+        assert_eq!(v.key(ESC, false, 20), Verdict::Take);
+        assert_eq!(v.key(ESC, true, 20), Verdict::Pass);
+        assert_eq!(v.key(ESC, false, 20), Verdict::Pass);
+        assert_eq!(v.does(), []);
+    }
+
+    #[test]
+    fn a_hook_begun_anew_ends_a_phrase_whose_key_was_held() {
+        let mut v = Voice::on("F9");
+        v.key(F9, true, 20);
+        v.event(HookEvent::Restarted);
+        assert_eq!(v.does(), [Do::Open, Do::Finish]);
+        let mut v = Voice::on("F9");
+        v.key(F9, true, 20);
+        v.key(F9, false, 100);
+        v.event(HookEvent::Restarted);
+        assert_eq!(v.does(), [Do::Open]);
+    }
+
+    fn words() -> Heard {
+        Heard::Told(1, Told::Heard("words".into()))
+    }
+
+    #[test]
+    fn esc_kept_from_the_programs_is_heard_before_the_words_after_it() {
+        let mut v = Voice::on("F9");
+        v.key(F9, true, 20);
+        v.key(F9, false, 400);
+        assert_eq!(v.does(), [Do::Open, Do::Finish]);
+        // The window's thread is busy meanwhile.
+        let input = Input::Key {
+            vk: ESC,
+            down: true,
+        };
+        let taken = v.listener.hear(HookEvent::Input { input, at_ms: 2000 });
+        assert_eq!(taken, Verdict::Take);
+        v.tells.send(words()).unwrap();
+        v.settle();
+        assert_eq!(v.does(), [Do::Drop]);
+    }
+
+    #[test]
+    fn a_chord_that_begins_with_the_dictation_key_still_works() {
+        let mut v = Voice::on("RightAlt");
+        v.state.set_key(Action::Pause, "Alt+Shift".into());
+        v.orders.send(v.state.order()).unwrap();
+        v.key(RALT, true, 20);
+        v.key(0xa0, true, 20);
+        v.key(0xa0, false, 20);
+        assert_eq!(v.does(), [Do::Open, Do::Drop]);
+        let input = Input::Key {
+            vk: RALT,
+            down: false,
+        };
+        v.listener.hear(HookEvent::Input { input, at_ms: 1100 });
+        assert_eq!(v.heard.try_recv(), Ok(Heard::Pressed(Action::Pause, 1100)));
+    }
+
+    #[test]
+    fn while_leaving_no_key_is_tyts_s_and_the_phrase_is_kept() {
+        let mut v = Voice::on("F9");
+        v.key(F9, true, 20);
+        v.key(F9, false, 400);
+        v.does();
+        assert_eq!(v.state.leave(), []);
+        v.orders.send(v.state.order()).unwrap();
+        for vk in [ESC, F9] {
+            assert_eq!(v.key(vk, true, 20), Verdict::Pass);
+            assert_eq!(v.key(vk, false, 20), Verdict::Pass);
+        }
+        // Told before Tyts was asked to quit, heard after.
+        v.tells.send(Heard::Escape).unwrap();
+        v.tells.send(words()).unwrap();
+        v.settle();
+        let (text, heard) = ("words".into(), "words".into());
+        assert_eq!(v.does(), [Do::Keep { text, heard }, Do::Quit]);
+    }
+
+    #[test]
+    fn leaving_ends_the_recording_of_a_key() {
+        let (_dir, _file, mut state) = fresh();
+        state.set_key(Action::OpenWindow, "F9".into());
+        state.record(Action::Pause);
+        state.leave();
+        assert_eq!(state.recording, None);
+        assert!(bound(&state).is_empty());
     }
 }

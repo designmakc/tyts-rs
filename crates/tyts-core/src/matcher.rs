@@ -40,7 +40,7 @@ pub enum Edge {
     Cancelled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Binding<A> {
     pub action: A,
     pub hotkey: Hotkey,
@@ -133,6 +133,8 @@ impl<A: Copy + PartialEq> Matcher<A> {
                 Verdict::Pass
             }
         };
+        // An action the keys were taken from while it was held.
+        edges.retain(|(action, _)| self.keys.iter().any(|b| b.action == *action));
         (verdict, edges)
     }
 
@@ -140,6 +142,21 @@ impl<A: Copy + PartialEq> Matcher<A> {
     /// No `Released` follows, so the caller ends an action still held.
     pub fn reset(&mut self) {
         self.pressed = Pressed::default();
+    }
+
+    /// Other keys from now on, while some may be held. A key taken stays taken until it is let go, and its action still
+    /// ends. Not told of an action no longer among the keys, so the caller ends that itself. A tap, a double or a
+    /// chord begun goes on only if none of those keys changed: a modifier held is no tap of a key it was not when pressed.
+    pub fn rebind(&mut self, keys: Vec<Binding<A>>) {
+        let begun = |keys: &[Binding<A>]| -> Vec<Binding<A>> {
+            let whole =
+                |b: &&Binding<A>| matches!(b.hotkey, Hotkey::Key { .. } | Hotkey::Mouse { .. });
+            keys.iter().filter(|b| !whole(b)).cloned().collect()
+        };
+        if begun(&self.keys) != begun(&keys) {
+            self.pressed.spoil();
+        }
+        self.keys = keys;
     }
 
     fn find(&self, is: impl Fn(&Hotkey) -> bool) -> Option<&Binding<A>> {
@@ -296,6 +313,7 @@ mod tests {
     const LWIN: u16 = 0x5b;
     const T: u16 = 0x54;
     const F9: u16 = 0x78;
+    const ESC: u16 = 0x1b;
 
     /// A keyboard and a clock over a matcher; an action is its hotkey's text.
     struct Desk {
@@ -731,5 +749,110 @@ mod tests {
         desk.matcher.reset();
         assert_eq!(desk.up(RALT), NOTHING);
         assert_eq!(desk.down(RALT), (Pass, vec![("RightAlt", Pressed)]));
+    }
+
+    fn held(key: &'static str) -> Binding<&'static str> {
+        Binding {
+            action: key,
+            // No key a person may choose, so not one that is parsed.
+            hotkey: match key {
+                "Escape" => Hotkey::Key {
+                    mods: vec![],
+                    vk: ESC,
+                },
+                key => Hotkey::parse(key).unwrap(),
+            },
+            hold: true,
+        }
+    }
+
+    #[test]
+    fn an_action_held_ends_though_the_keys_changed_under_it() {
+        let mut desk = Desk::with(&[], &["F9", "MouseBack", "RightAlt"]);
+        let more = || ["Escape", "F9", "MouseBack", "RightAlt"].map(held).to_vec();
+        assert_eq!(desk.down(F9), (Take, vec![("F9", Pressed)]));
+        desk.matcher.rebind(more());
+        assert_eq!(desk.down(F9), (Take, vec![]), "repeated by the system");
+        assert_eq!(desk.up(F9), (Take, vec![("F9", Released)]));
+
+        desk.button(Side::Back, true);
+        desk.matcher.rebind(more());
+        assert_eq!(
+            desk.button(Side::Back, false),
+            (Take, vec![("MouseBack", Released)])
+        );
+
+        desk.down(RALT);
+        desk.matcher.rebind(more());
+        assert_eq!(desk.up(RALT), (Mask, vec![("RightAlt", Released)]));
+
+        desk.down(RALT);
+        desk.matcher.rebind(more());
+        assert_eq!(desk.down(T), (Pass, vec![("RightAlt", Cancelled)]));
+        assert_eq!(desk.up(T), NOTHING);
+        assert_eq!(desk.up(RALT), NOTHING);
+    }
+
+    #[test]
+    fn a_key_no_longer_bound_is_kept_to_its_end_and_nothing_is_told() {
+        let mut desk = Desk::with(&[], &["F9"]);
+        desk.down(F9);
+        desk.matcher.rebind(vec![held("Escape")]);
+        assert_eq!(desk.up(F9), (Take, vec![]));
+        assert_eq!(desk.down(F9), NOTHING);
+        assert_eq!(desk.up(F9), NOTHING);
+
+        assert_eq!(desk.down(ESC), (Take, vec![("Escape", Pressed)]));
+        desk.matcher.rebind(vec![held("RightAlt")]);
+        assert_eq!(desk.up(ESC), (Take, vec![]));
+        assert_eq!(desk.down(ESC), NOTHING);
+        assert_eq!(desk.up(ESC), NOTHING);
+
+        desk.down(RALT);
+        desk.matcher.rebind(Vec::new());
+        assert_eq!(desk.down(T), NOTHING);
+        desk.up(T);
+        desk.up(RALT);
+    }
+
+    #[test]
+    fn a_modifier_held_while_the_keys_change_is_no_tap_but_still_counts() {
+        let mut desk = Desk::new(&[]);
+        desk.down(LCTRL);
+        desk.matcher
+            .rebind(vec![held("LeftControl"), held("Control+T")]);
+        assert_eq!(desk.down(T), (Take, vec![("Control+T", Pressed)]));
+        desk.up(T);
+        desk.up(LCTRL);
+        let tapped = || Desk::new(&["LeftControl"]).matcher.keys;
+        desk.matcher.rebind(Vec::new());
+        desk.down(LCTRL);
+        desk.matcher.rebind(tapped());
+        assert_eq!(desk.up(LCTRL), NOTHING);
+    }
+
+    #[test]
+    fn what_is_begun_goes_on_when_only_other_keys_change() {
+        let keys = |esc: bool| {
+            let mut keys = Desk::with(&["Alt+Shift", "LeftControl*2"], &["RightAlt"])
+                .matcher
+                .keys;
+            if esc {
+                keys.insert(0, held("Escape"));
+            }
+            keys
+        };
+        let mut desk = Desk::new(&[]);
+        desk.matcher.rebind(keys(false));
+        assert_eq!(desk.down(RALT).1, [("RightAlt", Pressed)]);
+        desk.matcher.rebind(keys(true));
+        assert_eq!(desk.down(LSHIFT).1, [("RightAlt", Cancelled)]);
+        desk.matcher.rebind(keys(false));
+        assert_eq!(desk.up(LSHIFT), NOTHING);
+        assert_eq!(desk.up(RALT).1, [("Alt+Shift", Pressed)]);
+
+        desk.tap(LCTRL);
+        desk.matcher.rebind(keys(true));
+        assert_eq!(desk.tap(LCTRL), [("LeftControl*2", Pressed)]);
     }
 }

@@ -3187,6 +3187,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num_cpus"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
+dependencies = [
+ "hermit-abi 0.5.3",
+ "libc",
+]
+
+[[package]]
 name = "num_enum"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5281,6 +5291,7 @@ name = "tyts-app"
 version = "0.1.0"
 dependencies = [
  "interprocess",
+ "num_cpus",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "png",
@@ -5291,6 +5302,7 @@ dependencies = [
  "tray-icon",
  "tyts-core",
  "tyts-platform",
+ "tyts-speech",
  "windows-registry",
 ]
 

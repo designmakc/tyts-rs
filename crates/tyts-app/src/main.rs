@@ -1,27 +1,34 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dictation;
 mod keys;
+mod models;
 mod old;
 mod single;
 mod state;
 mod tray;
 mod window;
+mod worker;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use slint::winit_030::winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use slint::winit_030::{CustomApplicationHandler, EventResult};
 use slint::{Timer, TimerMode};
-use tyts_platform::{Permission, open_access_settings};
+use tyts_core::{PhraseLog, hints, word_entries};
+use tyts_platform::{Access, Permission, access, ask_for_microphone, open_access_settings};
 
+use dictation::{Do, Phase, Trouble, keep, keep_and_type};
 use keys::{Action, Heard, Hearing, Keys};
 use single::Start;
 use state::{RECORDING, State};
 use tray::{Pick, Tray};
 use window::{Asked, View, say};
+use worker::{Wanted, Worker};
 
 slint::include_modules!();
 
@@ -29,9 +36,21 @@ slint::include_modules!();
 const CHECK: Duration = Duration::from_secs(2);
 /// A little over tyts-core's time for a double tap, and for the second Ctrl+C.
 const SECOND_TAP: Duration = Duration::from_millis(450);
+/// How long Tyts, asked to quit, waits for a phrase already said to reach the log or the program.
+const LEAVING: Duration = Duration::from_secs(10);
+/// By then a Tyts asked to quit is gone: the hook takes a moment too.
+const GONE: Duration = LEAVING
+    .saturating_add(worker::GIVING_BACK)
+    .saturating_add(Duration::from_secs(4));
+
+/// Tyts was asked to quit. For another one starting now: this one's window would not stay.
+static LEAVES: AtomicBool = AtomicBool::new(false);
 
 struct App {
     state: State,
+    /// None: there is no place to keep it in.
+    log: Option<PhraseLog>,
+    worker: Worker,
     keys: Keys,
     /// None: the system gave no place for the icon.
     tray: Option<Tray>,
@@ -40,6 +59,7 @@ struct App {
     recording: Timer,
     second_tap: Timer,
     second_copy: Timer,
+    leaving: Timer,
     _check: Timer,
 }
 
@@ -63,7 +83,13 @@ fn later(work: impl FnOnce(&mut App) + Send + 'static) {
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let dir = tyts_core::data_dir();
     let file = dir.as_ref().map(|d| d.join("settings.json"));
-    let _first = match single::start(dir.as_deref(), || later(App::open_window)) {
+    let _first = match single::start(dir.as_deref(), GONE, || {
+        let stays = !LEAVES.load(Ordering::SeqCst);
+        if stays {
+            later(App::open_window);
+        }
+        stays
+    }) {
         Start::First(first) => first,
         Start::Second { asked } => {
             if let Err(e) = asked {
@@ -82,8 +108,9 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     select_backend()?;
     let state = State::load(file.as_deref());
+    let log = dir.map(|d| PhraseLog::load(&d.join("dictation.json")));
     slint::invoke_from_event_loop(move || {
-        let app = App::start(state);
+        let app = App::start(state, log);
         APP.set(Some(app));
         later(App::begin);
     })?;
@@ -125,8 +152,9 @@ fn select_backend() -> Result<(), slint::PlatformError> {
 }
 
 impl App {
-    fn start(state: State) -> App {
+    fn start(state: State, log: Option<PhraseLog>) -> App {
         let (heard, hears) = channel();
+        let words = heard.clone();
         // Waking the main thread takes a lock, and the hook must take none.
         std::thread::spawn(move || {
             for heard in hears {
@@ -140,6 +168,11 @@ impl App {
         check.start(TimerMode::Repeated, CHECK, || later(App::check));
         App {
             state,
+            log,
+            worker: Worker::start(move |phrase, told| {
+                // The window's thread ends only with the program.
+                let _ = words.send(Heard::Told(phrase, told));
+            }),
             keys: Keys::new(heard),
             tray,
             window: None,
@@ -147,6 +180,7 @@ impl App {
             recording: Timer::default(),
             second_tap: Timer::default(),
             second_copy: Timer::default(),
+            leaving: Timer::default(),
             _check: check,
         }
     }
@@ -165,6 +199,9 @@ impl App {
     }
 
     fn open_window(&mut self) {
+        if self.state.dictation.leaving() {
+            return;
+        }
         if self.window.is_none() {
             self.old_tyts = old::running();
             let made = window::create(|asked| later(|app| app.asked(asked)));
@@ -202,6 +239,9 @@ impl App {
         let mut changed = self.keys.check();
         if changed && self.keys.hearing() != Hearing::Works {
             self.state.give_up_recording();
+            // No key can end the phrase any more.
+            let does = self.state.dictation.finish();
+            self.perform(does);
         }
         if self.window.is_some() {
             let old_tyts = old::running();
@@ -214,9 +254,28 @@ impl App {
     }
 
     fn heard(&mut self, heard: Heard) {
+        if self.state.dictation.leaving() && !matches!(heard, Heard::Told(..)) {
+            return;
+        }
         match heard {
-            Heard::Pressed(Action::OpenWindow) => return self.open_window(),
-            Heard::Pressed(Action::Pause) => self.state.paused = !self.state.paused,
+            Heard::Pressed(Action::OpenWindow, _) => return self.open_window(),
+            Heard::Pressed(Action::Pause, _) => self.pause(),
+            Heard::Pressed(Action::Again, _) => {
+                let last = self.log.as_ref().and_then(|log| log.list().first());
+                let does = self.state.dictation.again(last.map(|p| p.text.as_str()));
+                self.perform(does);
+            }
+            Heard::Pressed(Action::Dictate, _) if !self.may_record() => return,
+            Heard::Told(phrase, _) if !self.worker.is_current(phrase) => return,
+            Heard::Released(..)
+            | Heard::Cancelled(_)
+            | Heard::Pressed(Action::Dictate, _)
+            | Heard::Escape
+            | Heard::Missed
+            | Heard::Told(..) => {
+                let does = self.state.dictate(heard);
+                self.perform(does);
+            }
             Heard::Recorded(hotkey) => {
                 if !self.state.recorded(hotkey) {
                     let over = self.keys.tell(Heard::TapOver);
@@ -247,20 +306,95 @@ impl App {
         self.update();
     }
 
-    fn picked(&mut self, pick: Pick) {
-        match pick {
-            Pick::Open => self.open_window(),
-            Pick::Pause => {
-                self.state.paused = !self.state.paused;
-                self.update();
-            }
-            Pick::Quit => {
-                let _ = slint::quit_event_loop();
+    fn pause(&mut self) {
+        self.state.paused = !self.state.paused;
+        if self.state.paused {
+            let does = self.state.dictation.give_up();
+            self.perform(does);
+        }
+    }
+
+    /// Never asked, the person is asked now, and the next press records.
+    fn may_record(&self) -> bool {
+        let ask = self.state.dictation.phase() == Phase::Idle
+            && access(Permission::Microphone) == Access::NotAsked;
+        if ask {
+            ask_for_microphone(|allowed| {
+                if !allowed {
+                    later(|app| app.perform(vec![Do::Say(Trouble::MicrophoneDenied)]));
+                }
+            });
+        }
+        !ask
+    }
+
+    fn perform(&mut self, does: Vec<Do>) {
+        for what in does {
+            match what {
+                Do::Open => self.worker.open(),
+                Do::Finish => {
+                    let words = word_entries(&self.state.settings);
+                    self.worker.finish(Wanted {
+                        among: self.state.languages(),
+                        hints: hints(&words).into_iter().map(str::to_owned).collect(),
+                    });
+                }
+                Do::Drop => self.worker.give_up(),
+                Do::Type { text, heard } => {
+                    let paste = |text| self.worker.paste(text);
+                    if !keep_and_type(self.log.as_mut(), text, heard, paste) {
+                        self.state.dictation.not_kept();
+                    }
+                }
+                // The space is for the next word, as after a phrase.
+                Do::Paste(text) => self.worker.paste(text + " "),
+                Do::Keep { text, heard } => {
+                    if !keep(self.log.as_mut(), text, heard) {
+                        eprintln!("tyts: {:?}", Trouble::NotKept);
+                    }
+                }
+                Do::Say(trouble) => eprintln!("tyts: {trouble:?}"),
+                Do::Quit => {
+                    let _ = slint::quit_event_loop();
+                }
             }
         }
     }
 
+    /// Out of sight at once, though a phrase already said may still be on its way.
+    fn leave(&mut self) {
+        LEAVES.store(true, Ordering::SeqCst);
+        self.tray = None;
+        self.window = None;
+        self.leaving.start(TimerMode::SingleShot, LEAVING, || {
+            later(|app| {
+                let does = app.state.dictation.waited();
+                app.perform(does);
+            });
+        });
+        let does = self.state.leave();
+        self.perform(does);
+        self.update();
+    }
+
+    fn picked(&mut self, pick: Pick) {
+        if self.state.dictation.leaving() {
+            return;
+        }
+        match pick {
+            Pick::Open => self.open_window(),
+            Pick::Pause => {
+                self.pause();
+                self.update();
+            }
+            Pick::Quit => self.leave(),
+        }
+    }
+
     fn asked(&mut self, asked: Asked) {
+        if self.state.dictation.leaving() {
+            return;
+        }
         match asked {
             Asked::Language(lang) => self.state.change(|s| s.ui_language = lang),
             Asked::Theme(theme) => {
@@ -271,6 +405,9 @@ impl App {
             }
             Asked::Native(code) => self.state.set_native(code),
             Asked::Record(action) => {
+                // The keys go to the settings now: none could end the phrase.
+                let does = self.state.dictation.finish();
+                self.perform(does);
                 self.state.record(action);
                 self.recording.start(TimerMode::SingleShot, RECORDING, || {
                     later(|app| {
