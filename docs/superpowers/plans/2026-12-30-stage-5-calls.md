@@ -28,7 +28,7 @@
 - **Записи лежат в своей папке**, а не в базе; библиотека старого Tyts не трогается.
 - **Фраз-призраков Whisper не ищем**: у tinyasr другое устройство. Появятся — вернём `phantoms.py`.
 - **Нужна macOS 14.6**: с неё библиотека `cpal` берёт звук компьютера. На 14.0–14.5 остаётся запись одного микрофона, и панель об этом говорит.
-- **Решает владелец:** расшифровка своих аудио- и видеофайлов и голосовые заметки (в старом есть, в проекте не названы). Предложение — отдельной задачей 5.8 после созвонов. До ответа не начинать и не считать отменённой.
+- **Свои аудио- и видеофайлы и голосовые заметки переносятся** после созвонов: владелец решил 2026-12-30, задача 5.8. Папка, за которой Tyts следит и сам расшифровывает новые файлы, не переносится: файлы выбирает или бросает в окно человек.
 
 ## На что смотреть
 
@@ -80,9 +80,10 @@ pub struct TrackReader; impl TrackReader { pub fn open(file: &Path) -> io::Resul
 pub fn shrink(file: &Path) -> io::Result<()>;                                              // в IMA ADPCM WAV: вчетверо меньше, играет в любой программе; TrackReader читает оба
 // store.rs: <папка>/<номер>/{call.json,text.json,notes.txt,mic.wav,computer.wav}
 pub enum Track { Microphone, Computer }
+pub enum Kind { Call, File, Note }                                                          // File и Note — одна дорожка (Track::Microphone), в тексте и экспорте без имён сторон
 pub enum State { Recording, Waiting, Transcribing, Done, Failed }
-pub struct Call { pub id: String, pub title: String, pub app: Option<String>, pub created: Timestamp, pub seconds: f64, pub state: State, pub names: [Option<String>; 2] }
-pub struct Calls; impl Calls { pub fn new(folder: PathBuf) -> Calls; pub fn create(&self, title: &str, app: Option<&str>) -> io::Result<Call>; pub fn list(&self) -> Vec<Call>; pub fn find(&self, words: &str) -> Vec<(Call, String)>; pub fn change(&self, id: &str, how: impl FnOnce(&mut Call)) -> io::Result<Call>; /* под замком: расшифровка не сотрёт новое название */ pub fn folder(&self, id: &str) -> io::Result<PathBuf>; pub fn track(&self, id: &str, track: Track) -> io::Result<PathBuf>; pub fn lines(&self, id: &str) -> io::Result<Vec<Line>>; pub fn save_lines(..); pub fn notes(..); pub fn save_notes(..); pub fn draft(&self, id: &str) -> io::Result<Option<Draft>>; pub fn save_draft(&self, id: &str, draft: &Draft) -> io::Result<()>; pub fn remove(&self, id: &str) -> io::Result<()>; pub fn remove_sound(&self, id: &str) -> io::Result<u64>; pub fn recover(&self) -> Vec<String>; /* Recording и Transcribing: repair, State::Waiting; ни одной целой дорожки — Failed; один раз при запуске */ }
+pub struct Call { pub id: String, pub kind: Kind, pub title: String, pub app: Option<String>, pub created: Timestamp, pub seconds: f64, pub state: State, pub names: [Option<String>; 2] }
+pub struct Calls; impl Calls { pub fn new(folder: PathBuf) -> Calls; pub fn create(&self, kind: Kind, title: &str, app: Option<&str>) -> io::Result<Call>; pub fn list(&self) -> Vec<Call>; pub fn find(&self, words: &str) -> Vec<(Call, String)>; pub fn change(&self, id: &str, how: impl FnOnce(&mut Call)) -> io::Result<Call>; /* под замком: расшифровка не сотрёт новое название */ pub fn folder(&self, id: &str) -> io::Result<PathBuf>; pub fn track(&self, id: &str, track: Track) -> io::Result<PathBuf>; pub fn lines(&self, id: &str) -> io::Result<Vec<Line>>; pub fn save_lines(..); pub fn notes(..); pub fn save_notes(..); pub fn draft(&self, id: &str) -> io::Result<Option<Draft>>; pub fn save_draft(&self, id: &str, draft: &Draft) -> io::Result<()>; pub fn remove(&self, id: &str) -> io::Result<()>; pub fn remove_sound(&self, id: &str) -> io::Result<u64>; pub fn recover(&self) -> Vec<String>; /* Recording и Transcribing: repair, State::Waiting; ни одной целой дорожки — Failed; один раз при запуске */ }
 pub struct Draft { pub words: [Vec<Said>; 2], pub done: [f64; 2], pub skipped: u32 }        // готовые куски расшифровки; удаляется при State::Done
 // merge.rs
 pub struct Said { pub word: String, pub start: f64, pub end: f64 }
@@ -165,6 +166,20 @@ pub fn transcribe(calls: &Calls, id: &str, speech: &Speech, among: &[Lang], word
 
 **Мера:** потерь нет; память при записи до 80 МБ; час расшифровывается до 10 минут на M1.
 
-### Задача 5.8. Свои файлы и голосовые заметки
+### Задача 5.8. Свои файлы и голосовые заметки (speech, ui; после 5.7)
 
-Ждёт решения владельца, см. «Что отличается».
+**5.8а, speech.** Файл: создать `crates/tyts-calls/src/media.rs`.
+
+```rust
+pub fn import(file: &Path, to: &mut TrackWriter, go_on: impl FnMut(f64) -> bool) -> Result<Duration, MediaError>;   // первая звуковая дорожка → 16 кГц, моно
+pub enum MediaError { NoSound, Unknown, Broken { after: Duration }, Cancelled, Disk(io::ErrorKind) }                  // без имени файла
+```
+
+- Разбор — `symphonia` (MPL-2.0), только нужные возможности: wav, mp3, aac, alac, flac, vorbis, mp4, mkv/webm, ogg. **Opus в нём нет**, а это голосовые Telegram и записи старого Tyts: найти декодер на Rust с подходящей лицензией и сверить его на своих файлах. Не нашлось — остановиться и написать ведущему, что есть.
+- Старый Tyts брал ещё `.avi` и `.wma`. Не читаются — ошибка `Unknown` и строка в отчёте для владельца.
+- Час видео не держится в памяти. Обрыв посередине: всё до него расшифровывается, человек об этом узнаёт. Исходный файл только читается.
+
+**5.8б, ui.** Страница «Созвоны»: «Выбрать файл», перетаскивание в окно, несколько файлов встают в очередь; «Записать заметку» — время, уровень, «Отмена», «Остановить и расшифровать», красная точка в трее. Заметка пишется на диск, как созвон, и переживает падение. Во время созвона заметка не начинается, диктовка работает.
+
+- [ ] Тесты до кода: каждый формат на синтезированной речи (файлы делает тест или `afconvert`); видео без звука; переименованный текстовый файл; обрыв; отмена; 5.1 и 8 кГц.
+- [ ] Вживую на Mac: файл каждого вида, заметка на 30 секунд. Коммиты `calls: the person's own files`, `app: files and voice notes`.
