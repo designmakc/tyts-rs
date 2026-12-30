@@ -50,6 +50,7 @@ struct Place {
 /// `dir` is the data folder, if the system names one.
 /// `open` runs on another thread each time a second Tyts starts; false: this one was asked to quit.
 /// The second then waits up to `leaves_in` for it to be gone, and starts in its place.
+/// The name it was asked by may be free only after that, so it is waited for as long.
 pub fn start(
     dir: Option<&Path>,
     leaves_in: Duration,
@@ -78,6 +79,7 @@ fn start_in(
 
     let by = Instant::now() + leaves_in;
     let mut leaves = false;
+    let mut failed = None;
     let taken = loop {
         let mut taken = Vec::new();
         let mut error = None;
@@ -99,13 +101,20 @@ fn start_in(
             }
         }
         drop(taken);
+        if let Some(e) = failed {
+            return Start::Second { asked: Err(e) };
+        }
         // One that leaves is waited for. Once it has gone, another start may be there before this one:
         // so it is asked anew each time, and until it listens that is an error.
         match ask(places.clone(), if leaves { AGAIN } else { PATIENCE }) {
             Ok(Answer::Opened) => return Start::Second { asked: Ok(()) },
             Ok(Answer::Leaves) => leaves = true,
             Err(_) if leaves => {}
-            Err(e) => return Start::Second { asked: Err(e) },
+            Err(e) => {
+                // It may have been gone before it could answer: the locks are tried once more.
+                failed = Some(e);
+                continue;
+            }
         }
         if Instant::now() >= by {
             let late = io::ErrorKind::TimedOut.into();
@@ -116,7 +125,7 @@ fn start_in(
 
     let open = Arc::new(open);
     let locks = taken.into_iter().map(|(lock, place)| {
-        serve(place, open.clone());
+        serve(place.clone(), leaves_in, open.clone());
         lock
     });
     Start::First(First {
@@ -125,22 +134,32 @@ fn start_in(
 }
 
 /// Opens the window for each Tyts that asks at `place`, whose lock is held.
-fn serve(place: &Place, open: Arc<impl Fn() -> bool + Send + Sync + 'static>) {
-    match listen(place) {
-        Ok(listener) => {
-            std::thread::spawn(move || {
-                for asking in listener.incoming().flatten() {
-                    let open = open.clone();
-                    // Each on its own: one that says nothing keeps no other waiting.
-                    let answers = std::thread::Builder::new().spawn(move || answer(asking, &*open));
-                    if let Err(e) = answers {
-                        eprintln!("tyts: a second start is not answered: {}", e.kind());
-                    }
-                }
-            });
+///
+/// The one before lets its lock go first, and Windows gives no pipe a name while any end of an old
+/// one is open. So the name is asked for again, up to `leaves_in`, and the start does not wait.
+fn serve(place: Place, leaves_in: Duration, open: Arc<impl Fn() -> bool + Send + Sync + 'static>) {
+    let by = Instant::now() + leaves_in;
+    let mut listener = listen(&place);
+    std::thread::spawn(move || {
+        while listener.is_err() && Instant::now() < by {
+            std::thread::sleep(AGAIN);
+            listener = listen(&place);
         }
-        Err(e) => eprintln!("tyts: a second start may not open this one's window: {e}"),
-    }
+        let listener = match listener {
+            Ok(listener) => listener,
+            Err(e) => {
+                return eprintln!("tyts: a second start may not open this one's window: {e}");
+            }
+        };
+        for asking in listener.incoming().flatten() {
+            let open = open.clone();
+            // Each on its own: one that says nothing keeps no other waiting.
+            let answers = std::thread::Builder::new().spawn(move || answer(asking, &*open));
+            if let Err(e) = answers {
+                eprintln!("tyts: a second start is not answered: {}", e.kind());
+            }
+        }
+    });
 }
 
 /// None: another process holds it. The file stays when Tyts quits: removing it could free
@@ -290,7 +309,10 @@ fn passing(temp: &Path, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interprocess::local_socket::ListenerNonblockingMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Receiver;
+    use std::thread::JoinHandle;
     use tempfile::TempDir;
 
     fn first(dir: &Path, temp: &Path) -> (First, Receiver<()>) {
@@ -313,6 +335,10 @@ mod tests {
 
     fn place(dir: &Path) -> Place {
         Place::main(dir, dir)
+    }
+
+    fn places(dir: &Path) -> [Place; 2] {
+        [place(dir), Place::spare(Some(dir), dir)]
     }
 
     fn held(dir: &Path) -> File {
@@ -540,12 +566,94 @@ mod tests {
         opened.recv_timeout(PATIENCE).unwrap();
     }
 
-    /// A Tyts that was asked to quit and still holds its locks.
-    fn leaving(dir: &Path) -> First {
-        match start_in(Some(dir), dir, PATIENCE, || false) {
-            Start::First(first) => first,
-            _ => panic!("not the first"),
+    /// A Tyts that was asked to quit. As when a process ends, its lock is let go before its pipe.
+    struct Leaving {
+        lock: Option<File>,
+        over: Arc<AtomicBool>,
+        serves: Option<JoinHandle<()>>,
+    }
+
+    fn leaving(dir: &Path) -> Leaving {
+        let lock = Some(held(dir));
+        let [listener, spare] = places(dir).map(|place| {
+            let mut listener = listen(&place).unwrap();
+            // By then the name is the next one's.
+            listener.do_not_reclaim_name_on_drop();
+            listener
+        });
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = over.clone();
+        let serves = Some(std::thread::spawn(move || {
+            let _spare = spare;
+            while !ends.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok(asking) => answer(asking, &|| false),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }));
+        Leaving { lock, over, serves }
+    }
+
+    impl Drop for Leaving {
+        fn drop(&mut self) {
+            self.lock = None;
+            std::thread::sleep(Duration::from_millis(300));
+            self.over.store(true, Ordering::SeqCst);
+            self.serves.take().unwrap().join().unwrap();
         }
+    }
+
+    /// The name of one that has just gone is free a little later than its lock.
+    fn second_in_time(dir: &Path) {
+        let by = Instant::now() + PATIENCE;
+        while let Err(e) = second(dir, dir) {
+            assert!(Instant::now() < by, "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_name_still_taken_at_the_start_is_taken_later() {
+        let dir = TempDir::new().unwrap();
+        // On Windows pipes that are not closed yet, elsewhere something that cannot be removed.
+        let old = places(dir.path()).map(|place| {
+            if cfg!(windows) {
+                return Some(listen(&place).unwrap());
+            }
+            fs::create_dir(place.socket).unwrap();
+            None
+        });
+        let began = Instant::now();
+        let (_first, opened) = first(dir.path(), dir.path());
+        assert!(began.elapsed() < Duration::from_secs(1), "the start waits");
+        std::thread::sleep(Duration::from_millis(300));
+        drop(old);
+        if cfg!(unix) {
+            for place in places(dir.path()) {
+                fs::remove_dir(place.socket).unwrap();
+            }
+        }
+        second_in_time(dir.path());
+        opened.recv_timeout(PATIENCE).unwrap();
+    }
+
+    #[test]
+    fn one_that_goes_without_an_answer_is_replaced() {
+        let dir = TempDir::new().unwrap();
+        let held = held(dir.path());
+        let listener = listen(&place(dir.path())).unwrap();
+        let goes = std::thread::spawn(move || {
+            let mut asking = listener.accept().unwrap();
+            asking.read_exact(&mut [0; OPEN.len()]).unwrap();
+            drop(held);
+        });
+        let next = start_in(Some(dir.path()), dir.path(), PATIENCE, || true);
+        assert!(matches!(next, Start::First(_)));
+        goes.join().unwrap();
     }
 
     #[test]
@@ -559,7 +667,7 @@ mod tests {
         let next = start_in(Some(dir.path()), dir.path(), PATIENCE, || true);
         assert!(matches!(next, Start::First(_)));
         leaves.join().unwrap();
-        second(dir.path(), dir.path()).unwrap();
+        second_in_time(dir.path());
     }
 
     #[test]
@@ -594,7 +702,7 @@ mod tests {
         let Start::First(_next) = waits.join().unwrap() else {
             panic!("not taken over");
         };
-        second(dir.path(), dir.path()).unwrap();
+        second_in_time(dir.path());
         opened.recv_timeout(PATIENCE).unwrap();
     }
 
