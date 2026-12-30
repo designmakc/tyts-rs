@@ -13,13 +13,14 @@ mod worddiff;
 mod words;
 
 pub use corrections::{Correction, Found, add_correction, apply_corrections, find_correction};
+pub use files::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
-pub use oldtyts::{OldWords, old_words, take_over};
-pub use paths::data_dir;
+pub use oldtyts::{OldLayout, OldWords, old_layout, old_words, take_over, take_over_layout};
+pub use paths::{data_dir, old_tyts_dir};
 pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
-pub use settings::{LoadProblem, Settings, Theme};
+pub use settings::{Settings, Theme, add_kept};
 pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};

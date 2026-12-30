@@ -134,7 +134,7 @@ fn two_capitals(text: &str) -> bool {
             .all(char::is_uppercase)
 }
 
-fn letters_of(text: &str) -> usize {
+pub(crate) fn letters_of(text: &str) -> usize {
     text.chars().filter(|&c| is_letter(c)).count()
 }
 

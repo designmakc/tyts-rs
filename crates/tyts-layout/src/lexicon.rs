@@ -12,6 +12,7 @@ type Run = [char; 3];
 
 /// A language's words, most frequent first, and the three-letter runs they are made of. The list
 /// stays the one text it came in: 45 000 separate strings would take several times its size.
+#[cfg_attr(test, derive(Clone))]
 pub struct Lexicon {
     text: String,
     /// Each word once, sorted by the word.
@@ -22,6 +23,7 @@ pub struct Lexicon {
     own_runs: HashSet<Run>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Entry {
     /// Where in the text the word starts; it goes on to the end of the line.
     start: u32,

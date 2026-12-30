@@ -19,7 +19,7 @@ fn locate(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathB
 }
 
 /// Old Tyts's folder, never written to; it may not exist.
-pub(crate) fn old_tyts_dir() -> Option<PathBuf> {
+pub fn old_tyts_dir() -> Option<PathBuf> {
     locate_old(cfg!(windows), |name| std::env::var_os(name))
 }
 

@@ -73,6 +73,14 @@ pub(crate) static LEXICONS: LazyLock<HashMap<String, Lexicon>> = LazyLock::new(|
         .collect()
 });
 
+pub(crate) fn word_list(lang: &str) -> String {
+    let file = format!(
+        "{}/../../assets/layout/{lang}.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(file).unwrap()
+}
+
 pub(crate) fn table(layout: u16) -> &'static KeyTable {
     &TABLES[usize::from(layout)]
 }

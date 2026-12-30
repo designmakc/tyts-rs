@@ -1,15 +1,15 @@
 //! The person's settings: settings.json in Tyts's folder.
 
-use std::fs;
+use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::corrections::correction_list;
-use crate::files::{beside, plain, write_whole};
+use crate::files::{Earlier, LoadProblem, load_fields, write_whole};
 use crate::words::vocabulary_lines;
 use crate::{Correction, Lang};
 
@@ -45,18 +45,45 @@ pub struct Settings {
     pub vocabulary: Vec<String>,
     /// What dictation learned from the person's own fixes, the newest last.
     pub corrections: Vec<Correction>,
+    /// The key that switches to the next of `layouts`; empty for none.
+    pub switch_key: String,
+    /// The key that types the last words again in the right layout; empty for none.
+    pub fix_key: String,
+    /// The key of a layout's own, by the layout's id as the system names it.
+    pub layout_keys: BTreeMap<String, String>,
+    /// The layouts the keys go through, by id, in order; empty: those of the person's languages.
+    pub layouts: Vec<String>,
+    /// Words typed in the wrong layout are fixed as one types.
+    pub auto_fix: bool,
+    /// So are two capitals at a word's start.
+    pub fix_two_caps: bool,
+    /// And a word typed with Caps Lock left on.
+    pub fix_caps_lock: bool,
+    /// Words in capitals are left as typed.
+    pub keep_caps: bool,
+    /// A word is fixed after a pause too, not only when it ends.
+    pub fix_on_pause: bool,
+    /// Tyts learns from what is typed.
+    pub learn: bool,
+    /// Words never fixed by themselves, in lower case.
+    pub keep_words: Vec<String>,
+    /// Programs where nothing is fixed as one types or switched, in lower case.
+    pub left_out: Vec<String>,
+    /// The layouts are left alone while a program fills the screen.
+    pub quiet_full_screen: bool,
+    /// The key that translates the selection in a card; empty for none.
+    pub translate_key: String,
+    /// The key that translates the text in a piece of the screen; empty for none.
+    pub text_key: String,
+    /// The key that puts the translation in place of the selection; empty for none.
+    pub in_place_key: String,
+    /// The key that opens an empty card to type a text into; empty for none.
+    pub type_key: String,
+    /// How wide the person made the card, in points.
+    pub card_width: u32,
     /// What a newer Tyts wrote: kept, so that going back a version loses nothing.
     #[serde(flatten)]
     unknown: Map<String, Value>,
-}
-
-/// Why the settings are the defaults although there is a file.
-#[derive(Debug)]
-pub enum LoadProblem {
-    /// Not settings at all. The file is set aside as `kept`; saving is safe.
-    Broken { kept: PathBuf },
-    /// The file could not be read or set aside, and may be good: saving now would lose it.
-    Unreadable(io::Error),
 }
 
 impl Default for Settings {
@@ -73,6 +100,24 @@ impl Default for Settings {
             dictation_badge: true,
             vocabulary: Vec::new(),
             corrections: Vec::new(),
+            switch_key: String::new(),
+            fix_key: String::new(),
+            layout_keys: BTreeMap::new(),
+            layouts: Vec::new(),
+            auto_fix: false,
+            fix_two_caps: true,
+            fix_caps_lock: true,
+            keep_caps: false,
+            fix_on_pause: false,
+            learn: true,
+            keep_words: Vec::new(),
+            left_out: Vec::new(),
+            quiet_full_screen: true,
+            translate_key: String::new(),
+            text_key: String::new(),
+            in_place_key: String::new(),
+            type_key: String::new(),
+            card_width: 440,
             unknown: Map::new(),
         }
     }
@@ -80,20 +125,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(file: &Path) -> (Settings, Option<LoadProblem>) {
-        let bytes = match fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
-            Err(e) => return (Settings::default(), Some(LoadProblem::Unreadable(e))),
-        };
-        if let Ok(fields) = serde_json::from_slice(plain(&bytes)) {
-            return (Settings::from_fields(fields), None);
-        }
-        let kept = beside(file, ".broken");
-        let problem = match fs::rename(file, &kept) {
-            Ok(()) => LoadProblem::Broken { kept },
-            Err(e) => LoadProblem::Unreadable(e),
-        };
-        (Settings::default(), Some(problem))
+        let (fields, problem) = load_fields(file, Earlier::Replaced);
+        (Settings::from_fields(fields), problem)
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
@@ -124,6 +157,27 @@ impl Settings {
             corrections: take(&mut fields, "corrections")
                 .map(correction_list)
                 .unwrap_or_default(),
+            switch_key: key(take(&mut fields, "switchKey")),
+            fix_key: key(take(&mut fields, "fixKey")),
+            layout_keys: take(&mut fields, "layoutKeys")
+                .map(keys_by_layout)
+                .unwrap_or_default(),
+            layouts: strings(take(&mut fields, "layouts"), trimmed),
+            auto_fix: take(&mut fields, "autoFix").unwrap_or(usual.auto_fix),
+            fix_two_caps: take(&mut fields, "fixTwoCaps").unwrap_or(usual.fix_two_caps),
+            fix_caps_lock: take(&mut fields, "fixCapsLock").unwrap_or(usual.fix_caps_lock),
+            keep_caps: take(&mut fields, "keepCaps").unwrap_or(usual.keep_caps),
+            fix_on_pause: take(&mut fields, "fixOnPause").unwrap_or(usual.fix_on_pause),
+            learn: take(&mut fields, "learn").unwrap_or(usual.learn),
+            keep_words: strings(take(&mut fields, "keepWords"), lower),
+            left_out: strings(take(&mut fields, "leftOut"), lower),
+            quiet_full_screen: take(&mut fields, "quietFullScreen")
+                .unwrap_or(usual.quiet_full_screen),
+            translate_key: key(take(&mut fields, "translateKey")),
+            text_key: key(take(&mut fields, "textKey")),
+            in_place_key: key(take(&mut fields, "inPlaceKey")),
+            type_key: key(take(&mut fields, "typeKey")),
+            card_width: take(&mut fields, "cardWidth").map_or(usual.card_width, card_width),
             unknown: fields,
         }
     }
@@ -134,20 +188,40 @@ fn take<T: DeserializeOwned>(fields: &mut Map<String, Value>, name: &str) -> Opt
     serde_json::from_value(fields.remove(name)?).ok()
 }
 
-fn code(v: Value) -> Option<String> {
-    let code = v.as_str()?.trim().to_lowercase();
-    (!code.is_empty()).then_some(code)
+fn trimmed(text: &str) -> String {
+    text.trim().to_owned()
 }
 
-/// The good ones among `items`, each once.
+/// The form of a word kept, a program and a language's code.
+pub(crate) fn lower(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+fn code(v: Value) -> Option<String> {
+    Some(lower(v.as_str()?)).filter(|code| !code.is_empty())
+}
+
 fn codes(items: Vec<Value>) -> Vec<String> {
-    let mut codes = Vec::new();
-    for c in items.into_iter().filter_map(code) {
-        if !codes.contains(&c) {
-            codes.push(c);
+    strings(Some(items), lower)
+}
+
+/// The texts among `items`, tidied by `form`, each once.
+pub(crate) fn strings(items: Option<Vec<Value>>, form: fn(&str) -> String) -> Vec<String> {
+    let mut texts = Vec::new();
+    for text in items.iter().flatten().filter_map(Value::as_str).map(form) {
+        if !text.is_empty() && !texts.contains(&text) {
+            texts.push(text);
         }
     }
-    codes
+    texts
+}
+
+/// Only the layouts that have a key.
+fn keys_by_layout(keys: Map<String, Value>) -> BTreeMap<String, String> {
+    keys.into_iter()
+        .map(|(id, v)| (trimmed(&id), trimmed(v.as_str().unwrap_or_default())))
+        .filter(|(id, key)| !id.is_empty() && !key.is_empty())
+        .collect()
 }
 
 /// No key is set by default, so a wrong one is none.
@@ -155,9 +229,26 @@ fn key(v: Option<String>) -> String {
     v.unwrap_or_default().trim().to_owned()
 }
 
+/// Between the narrowest and the widest card that is still of use.
+fn card_width(width: f64) -> u32 {
+    width.clamp(320.0, 1200.0).round() as u32
+}
+
+/// Adds a word to those kept as typed; false when it is there already or is none.
+pub fn add_kept(words: &mut Vec<String>, word: &str) -> bool {
+    let word = lower(word);
+    let new = !word.is_empty() && !words.contains(&word);
+    if new {
+        words.push(word);
+    }
+    new
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// A folder with a settings.json holding `bytes`.
@@ -404,5 +495,128 @@ mod tests {
         assert_eq!(s.corrections.len(), 1);
         assert!(s.dictation_badge);
         assert_eq!(s.dictate_key, "F8");
+    }
+
+    #[test]
+    fn no_layout_key_is_set_and_nothing_is_fixed_by_itself_at_first() {
+        let s = loaded("{}");
+        assert_eq!(s, Settings::default());
+        assert_eq!((s.switch_key.as_str(), s.fix_key.as_str()), ("", ""));
+        assert!(s.layout_keys.is_empty() && s.layouts.is_empty());
+        assert!(!s.auto_fix && !s.keep_caps && !s.fix_on_pause);
+        assert!(s.fix_two_caps && s.fix_caps_lock && s.learn && s.quiet_full_screen);
+        assert!(s.keep_words.is_empty() && s.left_out.is_empty());
+    }
+
+    const LAYOUTS: &str = r#"{"switchKey": " RightControl ", "fixKey": "Pause",
+        "layoutKeys": {"com.apple.keylayout.ABC": " F9 ", "04190419": "", "04220422": 7, " ": "F8"},
+        "layouts": ["04090409", " com.apple.keylayout.Russian ", 5, "", "04090409"],
+        "autoFix": true, "fixTwoCaps": false, "fixCapsLock": false, "keepCaps": true,
+        "fixOnPause": true, "learn": false, "quietFullScreen": false,
+        "keepWords": ["jwt", " JWT ", "", 5, "Ghbdtn"], "leftOut": [" Game.EXE ", "game.exe", null]}"#;
+
+    #[test]
+    fn lists_of_layouts_words_and_programs_are_tidied() {
+        let s = loaded(LAYOUTS);
+        assert_eq!(
+            (s.switch_key.as_str(), s.fix_key.as_str()),
+            ("RightControl", "Pause")
+        );
+        let keys = [("com.apple.keylayout.ABC".to_owned(), "F9".to_owned())];
+        assert_eq!(s.layout_keys, BTreeMap::from(keys));
+        assert_eq!(s.layouts, ["04090409", "com.apple.keylayout.Russian"]);
+        assert_eq!(s.keep_words, ["jwt", "ghbdtn"]);
+        assert_eq!(s.left_out, ["game.exe"]);
+        assert!(s.auto_fix && s.keep_caps && s.fix_on_pause);
+        assert!(!s.fix_two_caps && !s.fix_caps_lock && !s.learn && !s.quiet_full_screen);
+    }
+
+    #[test]
+    fn layouts_survive_a_save() {
+        let s = loaded(LAYOUTS);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).0, s);
+        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["layoutKeys"]["com.apple.keylayout.ABC"], "F9");
+        assert_eq!(json["keepWords"], serde_json::json!(["jwt", "ghbdtn"]));
+    }
+
+    #[test]
+    fn a_wrong_value_of_the_layouts_costs_only_its_own_field() {
+        let right = loaded(LAYOUTS);
+        for name in [
+            "switchKey",
+            "fixKey",
+            "layoutKeys",
+            "layouts",
+            "autoFix",
+            "fixTwoCaps",
+            "fixCapsLock",
+            "keepCaps",
+            "fixOnPause",
+            "learn",
+            "quietFullScreen",
+            "keepWords",
+            "leftOut",
+        ] {
+            let mut json: Value = serde_json::from_str(LAYOUTS).unwrap();
+            json[name] = 7.into();
+            let wrong = serde_json::to_value(loaded(&json.to_string())).unwrap();
+            let mut expected = serde_json::to_value(&right).unwrap();
+            expected[name] = serde_json::to_value(Settings::default()).unwrap()[name].clone();
+            assert_eq!(wrong, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_word_is_kept_once_and_in_lower_case() {
+        let mut words = vec!["vbh".to_owned()];
+        assert!(add_kept(&mut words, " GHBDTN"));
+        assert!(!add_kept(&mut words, "Ghbdtn"));
+        assert!(!add_kept(&mut words, "   "));
+        assert_eq!(words, ["vbh", "ghbdtn"]);
+    }
+
+    #[test]
+    fn no_translation_key_is_set_at_first() {
+        let s = loaded("{}");
+        let keys = [s.translate_key, s.text_key, s.in_place_key, s.type_key];
+        assert_eq!(keys, [""; 4]);
+        assert_eq!(s.card_width, 440);
+    }
+
+    #[test]
+    fn translation_survives_a_save() {
+        let s = loaded(
+            r#"{"translateKey": " Control+C*2 ", "textKey": "Control+Alt+T", "inPlaceKey": "F7",
+                "typeKey": "F8", "cardWidth": 500.4}"#,
+        );
+        let keys = [&s.translate_key, &s.text_key, &s.in_place_key, &s.type_key];
+        assert_eq!(keys, ["Control+C*2", "Control+Alt+T", "F7", "F8"]);
+        assert_eq!(s.card_width, 500);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).0, s);
+        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["inPlaceKey"], "F7");
+        assert_eq!(json["cardWidth"], 500);
+    }
+
+    #[test]
+    fn the_card_is_never_too_narrow_or_too_wide() {
+        for (width, kept) in [
+            ("1", 320),
+            ("-5", 320),
+            ("1e300", 1200),
+            ("1200", 1200),
+            ("\"wide\"", 440),
+            ("null", 440),
+        ] {
+            let s = loaded(&format!(r#"{{"cardWidth": {width}, "typeKey": "F8"}}"#));
+            assert_eq!((s.card_width, s.type_key.as_str()), (kept, "F8"), "{width}");
+        }
     }
 }

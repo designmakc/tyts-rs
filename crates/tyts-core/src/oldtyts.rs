@@ -1,14 +1,14 @@
 //! What the person taught old Tyts, taken over. Its folder is only read.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::corrections::{MOST_CORRECTIONS, correction_list, heard_key};
-use crate::files::plain;
+use crate::files::read_fields;
 use crate::paths::old_tyts_dir;
+use crate::settings::{lower, strings};
 use crate::words::{MOST_WORDS, vocabulary_lines, word_key};
 use crate::{Correction, Settings};
 
@@ -25,8 +25,7 @@ pub fn old_words() -> Option<OldWords> {
 }
 
 fn words_in(folder: &Path) -> Option<OldWords> {
-    let bytes = fs::read(folder.join("settings.json")).ok()?;
-    let mut fields: Map<String, Value> = serde_json::from_slice(plain(&bytes)).ok()?;
+    let mut fields = read_fields(&folder.join("settings.json"))?;
     let mut list = |name| match fields.remove(name) {
         Some(Value::Array(items)) => items,
         _ => Vec::new(),
@@ -56,6 +55,58 @@ pub fn take_over(s: &mut Settings, old: OldWords) -> usize {
     s.vocabulary.append(&mut words);
     s.corrections.splice(0..0, pairs);
     added
+}
+
+/// What old Tyts was told about the layouts. No `Debug`: the words and the programs are the
+/// person's.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OldLayout {
+    /// Words it leaves as typed.
+    pub keep_words: Vec<String>,
+    /// Programs where it does not fix as one types.
+    pub left_out: Vec<String>,
+    /// It fixes words by itself: two that do would fix each other's.
+    pub auto_fix: bool,
+}
+
+/// None: there is no old Tyts.
+pub fn old_layout() -> Option<OldLayout> {
+    layout_in(&old_tyts_dir()?)
+}
+
+fn layout_in(folder: &Path) -> Option<OldLayout> {
+    let mut fields = read_fields(&folder.join("settings.json"))?;
+    let mut list = |name| match fields.remove(name) {
+        Some(Value::Array(items)) => Some(items),
+        _ => None,
+    };
+    let no_fixing = |mut rule: Value| {
+        let fix = rule["off"].as_array()?.iter().any(|part| part == "fix");
+        fix.then(|| rule["exe"].take())
+    };
+    // Before there were rules for each program, there was a list of those where nothing is fixed.
+    let left_out = match list("apps") {
+        Some(rules) => Some(rules.into_iter().filter_map(no_fixing).collect()),
+        None => list("fixApps"),
+    };
+    Some(OldLayout {
+        keep_words: strings(list("keepWords"), lower),
+        left_out: strings(left_out, lower),
+        auto_fix: fields.get("autoFix").is_some_and(|v| v == true),
+    })
+}
+
+/// Adds the words and the programs the person does not have here yet; how many of each.
+pub fn take_over_layout(s: &mut Settings, old: OldLayout) -> (usize, usize) {
+    let add = |mine: &mut Vec<String>, mut old: Vec<String>| {
+        old.retain(|text| !mine.contains(text));
+        mine.extend_from_slice(&old);
+        old.len()
+    };
+    (
+        add(&mut s.keep_words, old.keep_words),
+        add(&mut s.left_out, old.left_out),
+    )
 }
 
 #[cfg(test)]
@@ -194,5 +245,54 @@ mod tests {
             ),
             ("old2", "own0")
         );
+    }
+
+    const OLD_LAYOUT: &str = r#"{"autoFix": true, "keepWords": ["jwt", " Vbh ", 5],
+        "apps": [{"exe": " Game.exe ", "off": ["badge", "fix"], "layout": "04190419"},
+                 {"exe": "editor.exe", "off": ["switch"]}, {"exe": "game.exe", "off": ["fix"]},
+                 {"off": ["fix"]}, 7]}"#;
+
+    fn old_layout_of(json: &str) -> Option<OldLayout> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, json).unwrap();
+        let old = layout_in(dir.path());
+        assert_eq!(fs::read_to_string(&file).unwrap(), json, "only read");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        old
+    }
+
+    #[test]
+    fn the_old_words_kept_and_the_programs_not_fixed_in_are_read() {
+        let old = old_layout_of(OLD_LAYOUT).unwrap();
+        assert_eq!(old.keep_words, ["jwt", "vbh"]);
+        assert_eq!(old.left_out, ["game.exe"]);
+        assert!(old.auto_fix);
+        // Before it had rules for programs, it had a list.
+        let older = old_layout_of(r#"{"fixApps": ["Game.exe", 7]}"#).unwrap();
+        assert_eq!(older.left_out, ["game.exe"]);
+        assert!(older.keep_words.is_empty() && !older.auto_fix);
+        let both = old_layout_of(r#"{"apps": [], "fixApps": ["game.exe"]}"#).unwrap();
+        assert!(both.left_out.is_empty());
+    }
+
+    #[test]
+    fn no_old_layout_without_the_old_tyts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(layout_in(&dir.path().join("nothing")).is_none());
+        assert!(old_layout_of("{").is_none());
+    }
+
+    #[test]
+    fn old_words_and_programs_are_added_to_the_persons_own_once() {
+        let mut s = Settings::default();
+        s.keep_words = vec!["jwt".into()];
+        s.left_out = vec!["mine.exe".into()];
+        let old = old_layout_of(OLD_LAYOUT).unwrap();
+        assert_eq!(take_over_layout(&mut s, old.clone()), (1, 1));
+        assert_eq!(s.keep_words, ["jwt", "vbh"]);
+        assert_eq!(s.left_out, ["mine.exe", "game.exe"]);
+        assert!(!s.auto_fix, "that is the person's to turn on");
+        assert_eq!(take_over_layout(&mut s, old), (0, 0));
     }
 }

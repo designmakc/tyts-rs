@@ -36,6 +36,11 @@ phrases! {
     "app.name" { en: "Tyts", uk: "Тиць", ru: "Тиць" }
     "app.running" { en: "Tyts is already running", uk: "Тиць уже запущений", ru: "Тиць уже запущен" }
     "common.cancel" { en: "Cancel", uk: "Скасувати", ru: "Отмена" }
+    "common.close" { en: "Close", uk: "Закрити", ru: "Закрыть" }
+    "common.copy" { en: "Copy", uk: "Копіювати", ru: "Копировать" }
+    "common.copied" { en: "Copied", uk: "Скопійовано", ru: "Скопировано" }
+    "common.paste" { en: "Paste", uk: "Вставити", ru: "Вставить" }
+    "common.tryAgain" { en: "Try again", uk: "Спробувати ще раз", ru: "Попробовать ещё раз" }
 
     "tray.open" { en: "Open", uk: "Відкрити", ru: "Открыть" }
     "tray.pause" { en: "Pause", uk: "Пауза", ru: "Пауза" }
@@ -278,6 +283,471 @@ phrases! {
     "ui.uk" { en: "Українська", uk: "Українська", ru: "Українська" }
     "ui.ru" { en: "Русский", uk: "Русский", ru: "Русский" }
 
+    // The page of the layouts.
+    "nav.layout" { en: "Layouts", uk: "Розкладка", ru: "Раскладка" }
+    "keys.useSwitch" { en: "switching the layout", uk: "перемикання розкладки", ru: "переключение раскладки" }
+    "keys.useFix" { en: "fixing the layout", uk: "виправлення розкладки", ru: "исправление раскладки" }
+    "keys.useLayout" { en: "going to {layout}", uk: "перехід на {layout}", ru: "переход на {layout}" }
+    "layout.autoFix" { en: "Fix words as I type", uk: "Виправляти слова під час набору", ru: "Исправлять слова при наборе" }
+    "layout.autoFixNote" {
+        en: "{typed} → {fixed} on space; the fix key right after undoes it",
+        uk: "{typed} → {fixed} на пробілі; клавіша виправлення одразу після скасовує",
+        ru: "{typed} → {fixed} по пробелу; клавиша исправления сразу после отменяет"
+    }
+    "layout.switchKey" {
+        en: "Switch to the next layout",
+        uk: "Перемкнути на наступну розкладку",
+        ru: "Переключить на следующую раскладку"
+    }
+    "layout.switchKeyNote" {
+        en: "goes to the next of the layouts listed below",
+        uk: "перемикає на наступну з розкладок, перелічених нижче",
+        ru: "переключает на следующую из раскладок, перечисленных ниже"
+    }
+    "layout.fixKey" { en: "Fix the last words", uk: "Виправити останні слова", ru: "Исправить последние слова" }
+    "layout.fixKeyNote" {
+        en: "retypes what came out in the wrong layout; press again for the next one",
+        uk: "передруковує набране не в тій розкладці; ще одне натискання — наступна розкладка",
+        ru: "перепечатывает набранное не в той раскладке; ещё нажатие — следующая раскладка"
+    }
+    "layout.ownKey" { en: "A key of its own", uk: "Власна клавіша", ru: "Своя клавиша" }
+    "layout.ownKeyNote" { en: "goes straight to it", uk: "перемикає одразу на неї", ru: "переключает сразу на неё" }
+    "layout.order" { en: "Layout order", uk: "Порядок розкладок", ru: "Порядок раскладок" }
+    "layout.orderNote" {
+        en: "the layouts the switch key goes through, in order",
+        uk: "розкладки, якими по черзі проходить клавіша перемикання",
+        ru: "раскладки, по которым по очереди проходит клавиша переключения"
+    }
+    "layout.orderOwn" {
+        en: "Your own order. Leave every layout out to go back to the languages you use.",
+        uk: "Ваш власний порядок. Вилучіть усі розкладки, щоб повернутися до мов, якими ви користуєтеся.",
+        ru: "Ваш собственный порядок. Исключите все раскладки, чтобы вернуться к языкам, которыми вы пользуетесь."
+    }
+    "layout.orderLanguages" {
+        en: "The order comes from your languages; move a layout or leave one out to set your own.",
+        uk: "Порядок береться з ваших мов; перемістіть або вилучіть розкладку, щоб задати свій.",
+        ru: "Порядок берётся из ваших языков; переместите или исключите раскладку, чтобы задать свой."
+    }
+    "layout.earlier" { en: "Earlier", uk: "Раніше", ru: "Раньше" }
+    "layout.later" { en: "Later", uk: "Пізніше", ru: "Позже" }
+    "layout.leaveOut" { en: "Leave out", uk: "Вилучити", ru: "Исключить" }
+    "layout.add" { en: "Add a layout", uk: "Додати розкладку", ru: "Добавить раскладку" }
+    "layout.capitals" { en: "Capitals", uk: "Великі літери", ru: "Заглавные буквы" }
+    "layout.twoCaps" {
+        en: "Fix two capitals at the start",
+        uk: "Виправляти дві великі літери на початку",
+        ru: "Исправлять две заглавные в начале"
+    }
+    "layout.twoCapsNote" {
+        en: "ПРивет → Привет; IDs and URLs stay",
+        uk: "ПРивіт → Привіт; ID та URL лишаються",
+        ru: "ПРивет → Привет; ID и URL остаются"
+    }
+    "layout.capsLock" {
+        en: "Fix a word typed with Caps Lock on",
+        uk: "Виправляти слово, набране з увімкненим Caps Lock",
+        ru: "Исправлять слово, набранное с включённым Caps Lock"
+    }
+    "layout.capsLockNote" {
+        en: "пРИВЕТ → Привет, and Caps Lock is turned off",
+        uk: "пРИВІТ → Привіт, і Caps Lock вимикається",
+        ru: "пРИВЕТ → Привет, и Caps Lock выключается"
+    }
+    "layout.keepCaps" {
+        en: "Leave words in capitals as typed",
+        uk: "Не чіпати слова великими літерами",
+        ru: "Не трогать слова заглавными буквами"
+    }
+    "layout.keepCapsNote" {
+        en: "abbreviations in capitals are never fixed",
+        uk: "абревіатури великими літерами ніколи не виправляються",
+        ru: "аббревиатуры заглавными никогда не исправляются"
+    }
+    "layout.onPause" { en: "Also fix after a pause", uk: "Виправляти також після паузи", ru: "Исправлять также после паузы" }
+    "layout.onPauseNote" {
+        en: "a wrong word is fixed a second after you stop typing",
+        uk: "хибне слово виправиться за секунду, як ви перестали друкувати",
+        ru: "неверное слово исправится через секунду, как вы перестали печатать"
+    }
+    "layout.fullScreen" { en: "Stay off in full screen", uk: "Вимикатися на повному екрані", ru: "Отключаться на полном экране" }
+    "layout.fullScreenNote" { en: "games, presentations, videos", uk: "ігри, презентації, відео", ru: "игры, презентации, видео" }
+    "layout.shortWords" {
+        en: "Short words are fixed together with the word after them: z rfr → я как. After you switch the layout yourself, the next word is left as typed.",
+        uk: "Короткі слова виправляються разом із наступним словом: z zr → я як. Після того як ви самі перемкнете розкладку, наступне слово лишається як набране.",
+        ru: "Короткие слова исправляются вместе со следующим словом: z rfr → я как. После того как вы сами переключите раскладку, следующее слово остаётся как набрано."
+    }
+
+    "layout.programs" { en: "Programs", uk: "Програми", ru: "Программы" }
+    "layout.programsNote" {
+        en: "Here words stay as typed and the switch keys do nothing; the fix key still works.",
+        uk: "Тут слова лишаються як набрані, а клавіші перемикання не діють; клавіша виправлення працює.",
+        ru: "Здесь слова остаются как набраны, а клавиши переключения не действуют; клавиша исправления работает."
+    }
+    "layout.programsEmpty" {
+        en: "None yet. Add a program where Tyts is to leave the layouts alone.",
+        uk: "Поки немає. Додайте програму, у якій Тиць не чіпатиме розкладку.",
+        ru: "Пока нет. Добавьте программу, в которой Тиць не будет трогать раскладку."
+    }
+    "layout.addProgram" { en: "Add a program", uk: "Додати програму", ru: "Добавить программу" }
+    "layout.addProgramNote" { en: "one that is running now", uk: "одну із запущених зараз", ru: "одну из запущенных сейчас" }
+    "layout.pickProgram" { en: "Pick a program", uk: "Виберіть програму", ru: "Выберите программу" }
+    "layout.remove" { en: "Remove", uk: "Видалити", ru: "Удалить" }
+
+    "layout.kept" { en: "Kept as typed", uk: "Не виправляти", ru: "Не исправлять" }
+    "layout.keptPlaceholder" { en: "word, as you type it", uk: "слово, як ви його набираєте", ru: "слово, как вы его набираете" }
+    "layout.keptNote" {
+        en: "The fix key right after a fix adds the word too.",
+        uk: "Клавіша виправлення одразу після виправлення теж додає слово.",
+        ru: "Клавиша исправления сразу после исправления тоже добавляет слово."
+    }
+    "layout.keptEmpty" {
+        en: "None yet. Add a word above, or press the fix key right after a fix you did not want.",
+        uk: "Поки немає. Додайте слово вище або натисніть клавішу виправлення одразу після небажаного виправлення.",
+        ru: "Пока нет. Добавьте слово выше или нажмите клавишу исправления сразу после нежелательного исправления."
+    }
+    "layout.keptThere" {
+        en: "This word is in the list already.",
+        uk: "Це слово вже є у списку.",
+        ru: "Это слово уже есть в списке."
+    }
+
+    "layout.learn" { en: "Learn from my typing", uk: "Навчатися з мого набору", ru: "Учиться по моему набору" }
+    "layout.learnNote" {
+        en: "never in a password field, a program left out of fixing, or on the full screen",
+        uk: "ніколи в полі пароля, у програмі без виправлення чи на повному екрані",
+        ru: "никогда в поле пароля, в программе без исправления или на полном экране"
+    }
+    "layout.fixedAlways" { en: "Fixed always", uk: "Завжди виправляються", ru: "Всегда исправляются" }
+    "layout.fixedInto" { en: "into {lang}", uk: "→ {lang}", ru: "→ {lang}" }
+    "layout.fixedAlwaysEmpty" {
+        en: "A word you fix by hand twice (the fix key, or erased and typed again in the other layout) is fixed by itself from then on.",
+        uk: "Слово, яке ви двічі виправили вручну (клавішею виправлення або стерши й набравши в іншій розкладці), далі виправляється саме.",
+        ru: "Слово, которое вы дважды исправили вручную (клавишей исправления или стерев и набрав в другой раскладке), дальше исправляется само."
+    }
+    "layout.myWords" { en: "Your words", uk: "Ваші слова", ru: "Ваши слова" }
+    "layout.myWordNote" {
+        en: "{lang} · left as typed, and fixed into it from another layout",
+        uk: "{lang} · як набране не виправляється, а з чужої розкладки виправляється на нього",
+        ru: "{lang} · как набрано не исправляется, а из чужой раскладки исправляется в него"
+    }
+    "layout.myWordsEmpty" {
+        en: "A word in no dictionary that you type right three times becomes yours: Tyts leaves it as typed, and fixes into it what is typed in the wrong layout. Until then only an unreadable fingerprint of it is kept.",
+        uk: "Слово, якого немає в жодному словнику і яке ви тричі набрали правильно, стає вашим: Тиць лишає його як набране і виправляє на нього, коли його набрано в чужій розкладці. До того зберігається лише нечитабельний відбиток слова.",
+        ru: "Слово, которого нет ни в одном словаре и которое вы трижды набрали правильно, становится вашим: Тиць оставляет его как набрано и исправляет на него, когда его набрали в чужой раскладке. До тех пор хранится только нечитаемый отпечаток слова."
+    }
+    "layout.forgetAll" { en: "Forget all", uk: "Забути все", ru: "Забыть всё" }
+    "layout.forgetAllNote" {
+        en: "what Tyts learned goes; Kept as typed stays",
+        uk: "вивчене Тиць зникне; «Не виправляти» лишиться",
+        ru: "выученное Тиць исчезнет; «Не исправлять» останется"
+    }
+    "layout.forget" { en: "Forget", uk: "Забути", ru: "Забыть" }
+    "layout.privacy" {
+        en: "Tyts reads your keystrokes only to fix the layout, and sends nothing anywhere. It keeps only the words it learned, on this computer.",
+        uk: "Тиць читає натискання клавіш лише для виправлення розкладки і нічого нікуди не надсилає. Він зберігає тільки вивчені слова, на цьому комп’ютері.",
+        ru: "Тиць читает нажатия клавиш только для исправления раскладки и ничего никуда не отправляет. Он хранит только выученные слова, на этом компьютере."
+    }
+    "layout.learningBroken" {
+        en: "The file of learned words was damaged, so Tyts starts learning anew. The old file is kept: {file}",
+        uk: "Файл вивчених слів пошкоджено, тому Тиць починає вчитися наново. Старий файл збережено: {file}",
+        ru: "Файл выученных слов повреждён, поэтому Тиць начинает учиться заново. Старый файл сохранён: {file}"
+    }
+    "layout.learningUnreadable" {
+        en: "The file of learned words could not be read. Tyts leaves it as it is, and what it learns now lasts until it quits.",
+        uk: "Не вдалося прочитати файл вивчених слів. Тиць його не чіпає, а вивчене зараз діє, доки ви не закриєте Тиць.",
+        ru: "Не удалось прочитать файл выученных слов. Тиць его не трогает, а выученное сейчас действует, пока Тиць не закрыт."
+    }
+    "layout.learningNotSaved" {
+        en: "The learned words could not be saved. Tyts will try again.",
+        uk: "Не вдалося зберегти вивчені слова. Тиць спробує ще раз.",
+        ru: "Не удалось сохранить выученные слова. Тиць попробует ещё раз."
+    }
+
+    "layout.oldFixes" {
+        en: "The old Tyts fixes words by itself too. Turn that off in one of the two, or words get fixed twice.",
+        uk: "Старий Тиць теж виправляє слова сам. Вимкніть це в одній із двох програм, інакше слова виправлятимуться двічі.",
+        ru: "Старый Тиць тоже исправляет слова сам. Отключите это в одной из двух программ, иначе слова будут исправляться дважды."
+    }
+    "layout.takeOld" {
+        en: "Take from the old Tyts: words {words}, programs {programs}",
+        uk: "Взяти зі старого Тиць: слів {words}, програм {programs}",
+        ru: "Взять из старого Тиць: слов {words}, программ {programs}"
+    }
+    "layout.takenOld" {
+        en: "Added: words {words}, programs {programs}",
+        uk: "Додано: слів {words}, програм {programs}",
+        ru: "Добавлено: слов {words}, программ {programs}"
+    }
+    "layout.fixingStopped" {
+        en: "Fixing words is off until Tyts is started again: something went wrong in it. Your keys work as usual.",
+        uk: "Виправлення слів вимкнено до перезапуску Тиць: у ньому стався збій. Клавіші працюють як звичайно.",
+        ru: "Исправление слов выключено до перезапуска Тиць: в нём случился сбой. Клавиши работают как обычно."
+    }
+    "layout.fixingPaused" {
+        en: "Fixing words is paused: typing got stuck. It comes back by itself. Your keys work as usual.",
+        uk: "Виправлення слів призупинено: друкування зависло. Воно повернеться саме. Клавіші працюють як звичайно.",
+        ru: "Исправление слов приостановлено: печать зависла. Оно вернётся само. Клавиши работают как обычно."
+    }
+
+    // Downloads: the models, later the updates.
+    "download.start" { en: "Download, {size} MB", uk: "Завантажити, {size} МБ", ru: "Скачать, {size} МБ" }
+    "download.progress" { en: "{got} of {size} MB", uk: "{got} з {size} МБ", ru: "{got} из {size} МБ" }
+    "download.offline" {
+        en: "No connection to the server, or it broke off. Check the internet and try again.",
+        uk: "Немає зв’язку із сервером, або він обірвався. Перевірте інтернет і спробуйте ще раз.",
+        ru: "Нет связи с сервером, или она оборвалась. Проверьте интернет и попробуйте ещё раз."
+    }
+    "download.refused" {
+        en: "The server did not give the file (answer {status}). Try again later.",
+        uk: "Сервер не віддав файл (відповідь {status}). Спробуйте пізніше.",
+        ru: "Сервер не отдал файл (ответ {status}). Попробуйте позже."
+    }
+    "download.notWhole" {
+        en: "The file arrived damaged, so it was not kept. Try again.",
+        uk: "Файл надійшов пошкодженим, тому його не збережено. Спробуйте ще раз.",
+        ru: "Файл пришёл повреждённым, поэтому он не сохранён. Попробуйте ещё раз."
+    }
+    "download.noSpace" {
+        en: "Not enough space on the disk: {size} MB are needed.",
+        uk: "Бракує місця на диску: потрібно {size} МБ.",
+        ru: "Не хватает места на диске: нужно {size} МБ."
+    }
+    "download.disk" {
+        en: "The file could not be written to the disk.",
+        uk: "Не вдалося записати файл на диск.",
+        ru: "Не удалось записать файл на диск."
+    }
+
+    // The card with a translation.
+    "card.text" { en: "The text", uk: "Текст", ru: "Текст" }
+    "card.from" { en: "From", uk: "З мови", ru: "С языка" }
+    "card.fromTitle" { en: "The language of the text", uk: "Мова тексту", ru: "Язык текста" }
+    "card.into" { en: "Into", uk: "На мову", ru: "На язык" }
+    "card.intoTitle" {
+        en: "The language to translate into",
+        uk: "Мова, на яку перекласти",
+        ru: "Язык, на который перевести"
+    }
+    "card.yours" { en: "Yours", uk: "Ваші", ru: "Ваши" }
+    "card.allLanguages" { en: "All languages", uk: "Усі мови", ru: "Все языки" }
+    "card.swap" { en: "Swap", uk: "Поміняти", ru: "Поменять" }
+    "card.swapTitle" {
+        en: "Swap the languages: the translation becomes the text",
+        uk: "Поміняти мови місцями: переклад стане текстом",
+        ru: "Поменять языки местами: перевод станет текстом"
+    }
+    "card.pin" { en: "Pin: keep open", uk: "Закріпити: не закривати", ru: "Закрепить: не закрывать" }
+    "card.unpin" {
+        en: "Unpin: close when another window is clicked",
+        uk: "Відкріпити: закривати, коли клацнуто інше вікно",
+        ru: "Открепить: закрывать при щелчке по другому окну"
+    }
+    "card.expand" { en: "Expand", uk: "Розгорнути", ru: "Развернуть" }
+    "card.restore" { en: "Restore", uk: "Відновити", ru: "Восстановить" }
+    "card.pasteOver" {
+        en: "Paste over the selection (Enter)",
+        uk: "Вставити замість виділеного (Enter)",
+        ru: "Вставить вместо выделенного (Enter)"
+    }
+    "card.pasteLater" {
+        en: "Pastes once the translation is in (Enter)",
+        uk: "Вставиться, щойно надійде переклад (Enter)",
+        ru: "Вставится, как только придёт перевод (Enter)"
+    }
+    "card.translating" { en: "Translating…", uk: "Переклад…", ru: "Перевод…" }
+    "card.translatedBy" {
+        en: "Translated on this computer",
+        uk: "Перекладено на цьому комп’ютері",
+        ru: "Переведено на этом компьютере"
+    }
+    "card.newLine" {
+        en: "{by} · Shift+Enter, a new line",
+        uk: "{by} · Shift+Enter — новий рядок",
+        ru: "{by} · Shift+Enter — новая строка"
+    }
+    "card.longText" {
+        en: "Long text: the first part is translated, the rest stays as it is.",
+        uk: "Довгий текст: перекладено початок, решта лишається як є.",
+        ru: "Длинный текст: переведено начало, остальное остаётся как есть."
+    }
+    "card.notTranslated" { en: "Not translated", uk: "Не перекладено", ru: "Не переведено" }
+    "card.engineFailed" {
+        en: "The translator did not start. Quit Tyts and start it again.",
+        uk: "Перекладач не запустився. Закрийте Тиць і запустіть знову.",
+        ru: "Переводчик не запустился. Закройте Тиць и запустите снова."
+    }
+    "card.translatorPair" { en: "Translator, {pair}", uk: "Перекладач, {pair}", ru: "Переводчик, {pair}" }
+    "card.fromMozilla" {
+        en: "Downloads once from Mozilla, then translates on this computer.",
+        uk: "Завантажується один раз із Mozilla, далі перекладає на цьому комп’ютері.",
+        ru: "Скачивается один раз из Mozilla, дальше переводит на этом компьютере."
+    }
+    "card.nothingSelected" {
+        en: "No text is selected. Select a text and press the key again.",
+        uk: "Текст не виділено. Виділіть текст і натисніть клавішу ще раз.",
+        ru: "Текст не выделен. Выделите текст и нажмите клавишу ещё раз."
+    }
+    "card.notReplaced" {
+        en: "Another window came forward, so the text was left as it is.",
+        uk: "Відкрилося інше вікно, тому текст лишено як є.",
+        ru: "Открылось другое окно, поэтому текст оставлен как есть."
+    }
+    "card.readingScreen" {
+        en: "Reading the text on the screen…",
+        uk: "Читаю текст на екрані…",
+        ru: "Читаю текст на экране…"
+    }
+    "card.noText" { en: "No text here", uk: "Тут немає тексту", ru: "Здесь нет текста" }
+    "card.noTextNote" {
+        en: "The piece of the screen holds no text Tyts can read. Snip a piece with words in it.",
+        uk: "На цьому фрагменті екрана немає тексту, який Тиць може прочитати. Виділіть фрагмент зі словами.",
+        ru: "На этом фрагменте экрана нет текста, который Тиць может прочитать. Выделите фрагмент со словами."
+    }
+    "card.screenDenied" {
+        en: "macOS does not let Tyts see the screen. Allow it: System Settings → Privacy & Security → Screen & System Audio Recording.",
+        uk: "macOS не дає Тиць бачити екран. Дозвольте: Системні параметри → Приватність і безпека → Запис екрана та системного аудіо.",
+        ru: "macOS не даёт Тиць видеть экран. Разрешите: Системные настройки → Конфиденциальность и безопасность → Запись экрана и системного звука."
+    }
+
+    // Windows only: a Mac reads text by itself.
+    "card.noOcr" {
+        en: "Windows cannot read text yet",
+        uk: "Windows поки не вміє читати текст",
+        ru: "Windows пока не умеет читать текст"
+    }
+    "card.noOcrNote" {
+        en: "Add text recognition for {lang} or English: Settings → Time & language → Language & region → the language → Language options → Optical character recognition.",
+        uk: "Додайте розпізнавання тексту для мови «{lang}» або англійської: Параметри → Час і мова → Мова та регіон → мова → Параметри мови → Оптичне розпізнавання символів.",
+        ru: "Добавьте распознавание текста для языка «{lang}» или английского: Параметры → Время и язык → Язык и регион → язык → Языковые параметры → Оптическое распознавание символов."
+    }
+    "card.openLanguageSettings" {
+        en: "Open language settings",
+        uk: "Відкрити параметри мови",
+        ru: "Открыть языковые параметры"
+    }
+    "card.ocrFailed" {
+        en: "The text could not be read from the screen. Try again.",
+        uk: "Не вдалося прочитати текст з екрана. Спробуйте ще раз.",
+        ru: "Не удалось прочитать текст с экрана. Попробуйте ещё раз."
+    }
+
+    // The page of the translation.
+    "nav.translate" { en: "Translate", uk: "Переклад", ru: "Перевод" }
+    "keys.useTranslate" { en: "translating the selection", uk: "переклад виділеного", ru: "перевод выделенного" }
+    "keys.useText" {
+        en: "translating text on the screen",
+        uk: "переклад тексту з екрана",
+        ru: "перевод текста с экрана"
+    }
+    "keys.useInPlace" {
+        en: "replacing the selection with its translation",
+        uk: "заміна виділеного перекладом",
+        ru: "замена выделенного переводом"
+    }
+    "keys.useType" {
+        en: "typing a text to translate",
+        uk: "введення тексту для перекладу",
+        ru: "ввод текста для перевода"
+    }
+    "keys.copyTwice" { en: "{key} twice", uk: "{key} двічі", ru: "{key} дважды" }
+    "keys.copyTwiceOnly" {
+        en: "{key} twice can only be the key of an action on the selected text.",
+        uk: "{key} двічі може бути лише клавішею дії з виділеним текстом.",
+        ru: "{key} дважды может быть только клавишей действия с выделенным текстом."
+    }
+    "translate.selected" { en: "Selected text", uk: "Виділений текст", ru: "Выделенный текст" }
+    "translate.key" { en: "Translate", uk: "Перекласти", ru: "Перевести" }
+    "translate.keyNote" {
+        en: "Enter puts the translation in place of the text",
+        uk: "Enter вставить переклад замість тексту",
+        ru: "Enter вставит перевод вместо текста"
+    }
+    "translate.inPlace" { en: "Replace with translation", uk: "Замінити перекладом", ru: "Заменить переводом" }
+    "translate.inPlaceNote" {
+        en: "no window, right in the text",
+        uk: "без вікна, просто в тексті",
+        ru: "без окна, прямо в тексте"
+    }
+    "translate.screen" { en: "Text on the screen", uk: "Текст з екрана", ru: "Текст с экрана" }
+    "translate.screenKey" { en: "Translate", uk: "Перекласти", ru: "Перевести" }
+    "translate.screenKeyNote" {
+        en: "draw a box around the text; it is read on this computer",
+        uk: "обведіть текст рамкою; він читається на цьому комп’ютері",
+        ru: "обведите текст рамкой; он читается на этом компьютере"
+    }
+    "translate.own" { en: "Your own text", uk: "Свій текст", ru: "Свой текст" }
+    "translate.typeKey" {
+        en: "Type a text to translate",
+        uk: "Ввести текст для перекладу",
+        ru: "Ввести текст для перевода"
+    }
+    "translate.typeKeyNote" {
+        en: "an empty card by the pointer, from any program",
+        uk: "порожня картка біля вказівника, з будь-якої програми",
+        ru: "пустая карточка у указателя, из любой программы"
+    }
+    "translate.translator" { en: "Translator", uk: "Перекладач", ru: "Переводчик" }
+    "translate.chipReady" { en: "ready", uk: "готово", ru: "готово" }
+    "translate.chipAbsent" { en: "not downloaded", uk: "не завантажено", ru: "не скачан" }
+    "translate.chipDownloading" { en: "downloading", uk: "завантаження", ru: "скачивание" }
+    "translate.chipFailed" { en: "failed", uk: "помилка", ru: "ошибка" }
+    "translate.chipUnsupported" { en: "not offered", uk: "недоступно", ru: "недоступно" }
+    "translate.readyNote" { en: "works offline", uk: "працює офлайн", ru: "работает офлайн" }
+    "translate.absentNote" {
+        en: "downloads from Mozilla when you ask, then works offline",
+        uk: "завантажується з Mozilla на ваше прохання, потім працює офлайн",
+        ru: "скачивается с Mozilla по вашей просьбе, затем работает офлайн"
+    }
+    "translate.downloadingNote" {
+        en: "downloading from Mozilla, once",
+        uk: "завантажується з Mozilla, один раз",
+        ru: "скачивается с Mozilla, один раз"
+    }
+    "translate.unsupportedNote" {
+        en: "no offline translator for this language yet",
+        uk: "для цієї мови ще немає офлайн-перекладача",
+        ru: "для этого языка пока нет офлайн-переводчика"
+    }
+    "translate.takeOld" {
+        en: "Take from the old Tyts, without a download",
+        uk: "Взяти зі старого Тиць, без завантаження",
+        ru: "Взять из старого Тиць, без скачивания"
+    }
+    "translate.takeOldFailed" {
+        en: "The old Tyts’s translator does not fit. Download it instead.",
+        uk: "Перекладач старого Тиць не підходить. Завантажте його.",
+        ru: "Переводчик старого Тиць не подходит. Скачайте его."
+    }
+    "translate.remove" {
+        en: "Delete the translator, {size} MB",
+        uk: "Видалити перекладач, {size} МБ",
+        ru: "Удалить переводчик, {size} МБ"
+    }
+    "translate.removeFailed" {
+        en: "The translator could not be deleted. Try again.",
+        uk: "Не вдалося видалити перекладач. Спробуйте ще раз.",
+        ru: "Не удалось удалить переводчик. Попробуйте ещё раз."
+    }
+    "translate.try" { en: "Try it", uk: "Спробувати", ru: "Попробовать" }
+    "translate.tryKey" {
+        en: "Select this text and press {key}.",
+        uk: "Виділіть цей текст і натисніть {key}.",
+        ru: "Выделите этот текст и нажмите {key}."
+    }
+    "translate.tryNone" {
+        en: "Set a key above, then select the text and press the key.",
+        uk: "Задайте клавішу вгорі, потім виділіть текст і натисніть її.",
+        ru: "Задайте клавишу выше, затем выделите текст и нажмите её."
+    }
+    "translate.recent" { en: "Recent translations", uk: "Останні переклади", ru: "Последние переводы" }
+    "translate.empty" {
+        en: "Nothing yet. Translations are kept here 30 days, 200 at most.",
+        uk: "Поки нічого. Переклади зберігаються тут 30 днів, не більше 200.",
+        ru: "Пока ничего. Переводы хранятся здесь 30 дней, не более 200."
+    }
+    "translate.forget" { en: "Delete this translation", uk: "Видалити цей переклад", ru: "Удалить этот перевод" }
+    "translate.forgetAll" { en: "Delete all", uk: "Видалити всі", ru: "Удалить все" }
+
     // The person's own language: every one that old Tyts knew.
     "lang.en" { en: "English", uk: "Англійська", ru: "Английский" }
     "lang.uk" { en: "Ukrainian", uk: "Українська", ru: "Украинский" }
@@ -435,5 +905,187 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn the_layouts_have_their_words() {
+        for key in [
+            "nav.layout",
+            "keys.useSwitch",
+            "keys.useFix",
+            "keys.useLayout",
+            "layout.autoFix",
+            "layout.autoFixNote",
+            "layout.switchKey",
+            "layout.switchKeyNote",
+            "layout.fixKey",
+            "layout.fixKeyNote",
+            "layout.ownKey",
+            "layout.ownKeyNote",
+            "layout.order",
+            "layout.orderNote",
+            "layout.orderOwn",
+            "layout.orderLanguages",
+            "layout.earlier",
+            "layout.later",
+            "layout.leaveOut",
+            "layout.add",
+            "layout.capitals",
+            "layout.twoCaps",
+            "layout.twoCapsNote",
+            "layout.capsLock",
+            "layout.capsLockNote",
+            "layout.keepCaps",
+            "layout.keepCapsNote",
+            "layout.onPause",
+            "layout.onPauseNote",
+            "layout.fullScreen",
+            "layout.fullScreenNote",
+            "layout.shortWords",
+            "layout.programs",
+            "layout.programsNote",
+            "layout.programsEmpty",
+            "layout.addProgram",
+            "layout.addProgramNote",
+            "layout.pickProgram",
+            "layout.remove",
+            "layout.kept",
+            "layout.keptPlaceholder",
+            "layout.keptNote",
+            "layout.keptEmpty",
+            "layout.keptThere",
+            "layout.learn",
+            "layout.learnNote",
+            "layout.fixedAlways",
+            "layout.fixedInto",
+            "layout.fixedAlwaysEmpty",
+            "layout.myWords",
+            "layout.myWordNote",
+            "layout.myWordsEmpty",
+            "layout.forgetAll",
+            "layout.forgetAllNote",
+            "layout.forget",
+            "layout.privacy",
+            "layout.learningBroken",
+            "layout.learningUnreadable",
+            "layout.learningNotSaved",
+            "layout.oldFixes",
+            "layout.takeOld",
+            "layout.takenOld",
+            "layout.fixingStopped",
+            "layout.fixingPaused",
+        ] {
+            assert!(phrase(key, Lang::En).is_some(), "{key}");
+        }
+        for (key, filled) in [
+            ("layout.autoFixNote", vec!["fixed", "typed"]),
+            ("layout.fixedInto", vec!["lang"]),
+            ("layout.myWordNote", vec!["lang"]),
+            ("keys.useLayout", vec!["layout"]),
+            ("layout.takeOld", vec!["programs", "words"]),
+            ("layout.takenOld", vec!["programs", "words"]),
+            ("layout.learningBroken", vec!["file"]),
+        ] {
+            assert_eq!(slots(phrase(key, Lang::En).unwrap()), filled, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_translation_has_its_words() {
+        for key in [
+            "common.close",
+            "common.copy",
+            "common.copied",
+            "common.paste",
+            "common.tryAgain",
+            "download.offline",
+            "download.notWhole",
+            "download.disk",
+            "card.text",
+            "card.from",
+            "card.fromTitle",
+            "card.into",
+            "card.intoTitle",
+            "card.yours",
+            "card.allLanguages",
+            "card.swap",
+            "card.swapTitle",
+            "card.pin",
+            "card.unpin",
+            "card.expand",
+            "card.restore",
+            "card.pasteOver",
+            "card.pasteLater",
+            "card.translating",
+            "card.translatedBy",
+            "card.longText",
+            "card.notTranslated",
+            "card.engineFailed",
+            "card.fromMozilla",
+            "card.nothingSelected",
+            "card.notReplaced",
+            "card.readingScreen",
+            "card.noText",
+            "card.noTextNote",
+            "card.screenDenied",
+            "card.noOcr",
+            "card.openLanguageSettings",
+            "card.ocrFailed",
+            "nav.translate",
+            "keys.useTranslate",
+            "keys.useText",
+            "keys.useInPlace",
+            "keys.useType",
+            "translate.selected",
+            "translate.key",
+            "translate.keyNote",
+            "translate.inPlace",
+            "translate.inPlaceNote",
+            "translate.screen",
+            "translate.screenKey",
+            "translate.screenKeyNote",
+            "translate.own",
+            "translate.typeKey",
+            "translate.typeKeyNote",
+            "translate.translator",
+            "translate.chipReady",
+            "translate.chipAbsent",
+            "translate.chipDownloading",
+            "translate.chipFailed",
+            "translate.chipUnsupported",
+            "translate.readyNote",
+            "translate.absentNote",
+            "translate.downloadingNote",
+            "translate.unsupportedNote",
+            "translate.takeOld",
+            "translate.takeOldFailed",
+            "translate.removeFailed",
+            "translate.try",
+            "translate.tryNone",
+            "translate.recent",
+            "translate.empty",
+            "translate.forget",
+            "translate.forgetAll",
+        ] {
+            assert!(phrase(key, Lang::En).is_some(), "{key}");
+        }
+        for (key, filled) in [
+            ("download.start", "size"),
+            ("download.refused", "status"),
+            ("download.noSpace", "size"),
+            ("card.newLine", "by"),
+            ("card.translatorPair", "pair"),
+            ("card.noOcrNote", "lang"),
+            ("keys.copyTwice", "key"),
+            ("keys.copyTwiceOnly", "key"),
+            ("translate.remove", "size"),
+            ("translate.tryKey", "key"),
+        ] {
+            assert_eq!(slots(phrase(key, Lang::En).unwrap()), [filled], "{key}");
+        }
+        assert_eq!(
+            slots(phrase("download.progress", Lang::En).unwrap()),
+            ["got", "size"]
+        );
     }
 }
