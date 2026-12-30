@@ -66,6 +66,60 @@ pub enum Trouble {
     Refused,
     /// Something there cannot be read, so it could not go back.
     Unreadable,
+    /// No one waits for it any more: nothing is written.
+    Late,
+}
+
+/// The marks that ask clipboard programs to leave a text out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marks {
+    Without,
+    /// What the person had goes back without them too: a second entry in a history is less than
+    /// their data.
+    Wanted,
+    /// The text would get into a history.
+    Needed,
+}
+
+/// What the system took of one writing.
+#[derive(Clone, Copy, Debug)]
+pub struct Took {
+    /// There was a text or anything of the person's to write.
+    pub asked: bool,
+    /// A part of that was taken, or the promise of it. The marks are told apart: with them alone
+    /// nothing has been written.
+    pub data: bool,
+    /// All of them.
+    pub marks: bool,
+}
+
+/// Whether a writing that made the change `sequence` did its work. A format the system refuses is
+/// lost alone: it would refuse it the next time too.
+pub fn written(took: Took, marks: Marks, sequence: i64) -> Result<i64, Trouble> {
+    if (took.data || !took.asked) && (took.marks || marks != Marks::Needed) {
+        Ok(sequence)
+    } else {
+        Err(Trouble::Emptied(sequence))
+    }
+}
+
+/// Whether a snapshot may be written over. `there`: the clipboard was not empty; `kept`: something
+/// other than marks was read. Else what the person had would be lost.
+pub fn can_go_back(there: bool, kept: bool) -> Result<(), Trouble> {
+    if there && !kept {
+        Err(Trouble::Unreadable)
+    } else {
+        Ok(())
+    }
+}
+
+/// The next format Windows tells of. It says 0 at the end, and for an error too.
+pub fn next_format(format: u32, error: u32) -> Result<Option<u32>, Trouble> {
+    match (format, error) {
+        (0, 0) => Ok(None),
+        (0, _) => Err(Trouble::Held),
+        _ => Ok(Some(format)),
+    }
 }
 
 pub struct Guard<C: Clipboard> {
@@ -163,12 +217,15 @@ impl<C: Clipboard> Guard<C> {
     }
 
     /// The person's own copy: in place of whatever is there, and what was kept never goes back
-    /// over it. After an error that is still kept.
-    pub fn copy(&mut self, text: &str) -> Result<(), Trouble> {
+    /// over it. After an error that is still kept. `wanted` is asked right before each try.
+    pub fn copy(&mut self, text: &str, wanted: impl Fn() -> bool) -> Result<(), Trouble> {
         let mut left = BORROWS;
         loop {
             left -= 1;
             let copied = self.tried(&RETRY_MS, |guard| {
+                if !wanted() {
+                    return Err(Trouble::Late);
+                }
                 let over = guard.clipboard.sequence();
                 guard.clipboard.write_text(text, To::Stay, over)
             });
@@ -346,7 +403,9 @@ impl<C: Clipboard> Guard<C> {
             match trouble {
                 Trouble::Held => {}
                 Trouble::Emptied(sequence) => self.own(sequence),
-                Trouble::Changed | Trouble::Refused | Trouble::Unreadable => return Err(trouble),
+                Trouble::Changed | Trouble::Refused | Trouble::Unreadable | Trouble::Late => {
+                    return Err(trouble);
+                }
             }
             let Some(&ms) = pauses.next() else {
                 return Err(trouble);
@@ -741,7 +800,7 @@ mod tests {
         guard.pasted();
         guard.release(None, 0);
         assert!(guard.read(None, None, 0));
-        guard.copy("a phrase").unwrap();
+        guard.copy("a phrase", || true).unwrap();
         assert_eq!(clip.0.to.get(), Some(To::Stay));
         assert_eq!(guard.due(), None);
         guard.put_back().unwrap();
@@ -758,13 +817,13 @@ mod tests {
     fn a_copy_through_tyts_is_tried_again_and_a_failed_one_loses_nothing() {
         let (clip, mut guard) = start();
         clip.0.busy.set(2);
-        guard.copy("a phrase").unwrap();
+        guard.copy("a phrase", || true).unwrap();
         assert_eq!(clip.text(), "a phrase");
 
         guard.hold().unwrap();
         guard.write("translation", true).unwrap();
         clip.0.breaks.set(6);
-        assert!(guard.copy("one more").is_err());
+        assert!(guard.copy("one more", || true).is_err());
         assert!(guard.holding());
         guard.put_back().unwrap();
         assert_eq!(clip.text(), "a phrase");
@@ -774,8 +833,88 @@ mod tests {
     fn a_copy_through_tyts_comes_after_one_made_at_that_moment() {
         let (clip, mut guard) = start();
         *clip.0.in_preparing.borrow_mut() = copies(&["their new copy"]);
-        guard.copy("a phrase").unwrap();
+        guard.copy("a phrase", || true).unwrap();
         assert_eq!(clip.text(), "a phrase");
+    }
+
+    #[test]
+    fn a_copy_no_one_waits_for_leaves_the_clipboard_alone() {
+        let (clip, mut guard) = start();
+        clip.change("their new copy");
+        assert_eq!(guard.copy("a phrase", || false), Err(Trouble::Late));
+        assert_eq!(clip.text(), "their new copy");
+
+        // Time runs out while another program holds the clipboard.
+        clip.0.busy.set(2);
+        let late = guard.copy("a phrase", || clip.0.waited.get() < 90);
+        assert_eq!(late, Err(Trouble::Late));
+        assert_eq!(clip.text(), "their new copy");
+    }
+
+    #[test]
+    fn a_late_copy_keeps_what_is_to_go_back() {
+        let (clip, mut guard) = start();
+        guard.hold().unwrap();
+        guard.write("translation", true).unwrap();
+        assert_eq!(guard.copy("a phrase", || false), Err(Trouble::Late));
+        guard.put_back().unwrap();
+        assert_eq!(clip.text(), "mine");
+    }
+
+    // What the system took.
+
+    #[test]
+    fn marks_alone_are_nothing_written() {
+        let took = |asked, data, marks| Took { asked, data, marks };
+        for marks in [Marks::Wanted, Marks::Needed] {
+            let refused = written(took(true, false, true), marks, 7);
+            assert_eq!(refused, Err(Trouble::Emptied(7)), "{marks:?}");
+            assert_eq!(written(took(true, true, true), marks, 7), Ok(7));
+        }
+        // Nothing to write: the clipboard was empty.
+        assert_eq!(written(took(false, false, false), Marks::Without, 7), Ok(7));
+        assert_eq!(written(took(true, true, false), Marks::Without, 7), Ok(7));
+    }
+
+    #[test]
+    fn a_text_without_its_marks_is_not_pasted_and_what_goes_back_does_without() {
+        let took = Took {
+            asked: true,
+            data: true,
+            marks: false,
+        };
+        assert_eq!(written(took, Marks::Needed, 7), Err(Trouble::Emptied(7)));
+        assert_eq!(written(took, Marks::Wanted, 7), Ok(7));
+    }
+
+    #[test]
+    fn only_a_clipboard_that_is_empty_may_be_kept_as_nothing() {
+        assert_eq!(can_go_back(true, false), Err(Trouble::Unreadable));
+        assert_eq!(can_go_back(true, true), Ok(()));
+        assert_eq!(can_go_back(false, false), Ok(()));
+    }
+
+    #[test]
+    fn an_error_is_not_the_end_of_the_formats() {
+        assert_eq!(next_format(13, 0), Ok(Some(13)));
+        assert_eq!(next_format(0, 0), Ok(None));
+        assert_eq!(next_format(0, 1418), Err(Trouble::Held));
+        // Left from before.
+        assert_eq!(next_format(13, 1418), Ok(Some(13)));
+    }
+
+    #[test]
+    fn what_did_not_go_back_is_kept_for_later() {
+        let (clip, mut guard) = start();
+        guard.hold().unwrap();
+        guard.write("translation", false).unwrap();
+        clip.0.breaks.set(6);
+        guard.release(Some(0), 0);
+        assert!(guard.tick(0).is_err());
+        assert!(guard.holding());
+        assert_eq!(guard.due(), Some(LATER_MS));
+        guard.tick(LATER_MS).unwrap();
+        assert_eq!(clip.text(), "mine");
     }
 
     // A copy of the person's is never written over once it can be seen.

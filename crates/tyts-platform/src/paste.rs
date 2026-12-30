@@ -1,6 +1,8 @@
 //! Typing a phrase into the program in front, through the clipboard.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::clipguard::Trouble;
 use crate::sys;
@@ -15,8 +17,36 @@ pub(crate) const PASTES: u32 = 2;
 pub(crate) const PRESSED_BY: Duration = Duration::from_millis(3500);
 /// From the call to the answer at most: the above, the wait for the read and the putting back.
 pub(crate) const ANSWERED_BY: Duration = Duration::from_millis(8000);
+/// From the call of `copy` to the last try to write at most: a paste before it may take most of
+/// this. Sooner than `ANSWERED_BY`, so that no copy is made after the caller was told of none.
+pub(crate) const COPIED_BY: Duration = Duration::from_millis(7000);
 /// How long quitting waits for the clipboard to go back.
 pub(crate) const LAST_WAIT: Duration = Duration::from_secs(1);
+
+/// One call of `paste` or `copy`, as its thread knows it.
+#[derive(Clone)]
+pub(crate) struct Call {
+    pub at: Instant,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Call {
+    pub fn now() -> Call {
+        Call {
+            at: Instant::now(),
+            dropped: Arc::default(),
+        }
+    }
+
+    /// The caller has its answer: what is not done yet is not to be done.
+    pub fn give_up(&self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+
+    pub fn is_wanted(&self, within: Duration) -> bool {
+        !self.dropped.load(Ordering::Acquire) && self.at.elapsed() < within
+    }
+}
 
 /// Pastes texts. It has a thread of its own, which owns the clipboard while that is borrowed.
 /// Dropping it puts back at once what the person had there.
@@ -49,6 +79,10 @@ impl Paster {
     ///
     /// Not for the main thread: it waits for that paste, and on a Mac the paste may be waiting
     /// for the main thread.
+    ///
+    /// `Busy` after 8 s, and no copy is begun later than 7 s after the call: the person may have
+    /// copied something else by then. One begun in time that the system holds up for longer than
+    /// the second between may still be made after `Busy`: it cannot be called back.
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
         self.0.copy(text)
     }
@@ -81,9 +115,11 @@ pub enum PasteError {
 impl From<Trouble> for PasteError {
     fn from(trouble: Trouble) -> PasteError {
         match trouble {
-            Trouble::Held | Trouble::Emptied(_) | Trouble::Changed | Trouble::Unreadable => {
-                PasteError::Busy
-            }
+            Trouble::Held
+            | Trouble::Emptied(_)
+            | Trouble::Changed
+            | Trouble::Unreadable
+            | Trouble::Late => PasteError::Busy,
             Trouble::Refused => PasteError::NotAllowed,
         }
     }
@@ -104,4 +140,23 @@ pub struct Rect {
 /// aside, and the front one of them is still given, though the text does not go there.
 pub fn front_window() -> Option<Rect> {
     sys::front_window()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_is_wanted_until_its_time_is_out_or_it_is_given_up() {
+        let mut call = Call::now();
+        assert!(call.is_wanted(COPIED_BY));
+        call.clone().give_up();
+        assert!(!call.is_wanted(COPIED_BY));
+
+        call = Call::now();
+        call.at -= COPIED_BY;
+        assert!(!call.is_wanted(COPIED_BY));
+    }
+
+    const _: () = assert!(COPIED_BY.as_millis() < ANSWERED_BY.as_millis());
 }

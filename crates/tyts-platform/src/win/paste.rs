@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_LOCALE, CF_UNICODETEXT};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -40,12 +40,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::hook::{OWN, input, pressed, send};
-use crate::clipguard::{AFTER_READ_MS, Clipboard, Guard, To, Trouble};
-use crate::paste::{ANSWERED_BY, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
+use crate::clipguard::{
+    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, can_go_back, next_format, written,
+};
+use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
 use crate::{Landed, PasteError, Rect};
 
 const V: u16 = 0x56;
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
+const LOCALE: u32 = CF_LOCALE.0 as u32;
 /// A format with more data than this is not kept, and is lost.
 const MOST_BYTES: usize = 128 * 1024 * 1024;
 /// Windows' clipboard history and its cloud clipboard leave out what carries these, with a zero:
@@ -62,11 +65,12 @@ const WAKE: u32 = WM_APP;
 enum Event {
     Paste {
         text: String,
-        called: Instant,
+        call: Call,
         answer: Sender<Result<Landed, PasteError>>,
     },
     Copy {
         text: String,
+        call: Call,
         answer: Sender<Result<(), PasteError>>,
     },
     Stop,
@@ -98,14 +102,15 @@ impl Pasting {
             .name("tyts-paste".into())
             .spawn(move || {
                 let _ends = ends;
-                let window = match Window::new() {
-                    Ok(window) => window,
+                let made = Window::new().and_then(|w| Ok((Board::new(w.0)?, w)));
+                let (board, window) = match made {
+                    Ok(made) => made,
                     Err(e) => {
                         let _ = ready.send(Err(system(&e)));
                         return;
                     }
                 };
-                GUARD.set(Some(Guard::new(Board::new(window.0))));
+                GUARD.set(Some(Guard::new(board)));
                 if ready.send(Ok(window.0.0 as isize)).is_ok() {
                     let began = guard(|g| g.clipboard().began);
                     let keys = keys();
@@ -131,33 +136,33 @@ impl Pasting {
     }
 
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
-        let called = Instant::now();
         let text = text.into();
-        self.ask(|answer| Event::Paste {
-            text,
-            called,
-            answer,
-        })
+        self.ask(|call, answer| Event::Paste { text, call, answer })
     }
 
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
         let text = text.into();
-        self.ask(|answer| Event::Copy { text, answer })
+        self.ask(|call, answer| Event::Copy { text, call, answer })
     }
 
     fn ask<T>(
         &self,
-        event: impl FnOnce(Sender<Result<T, PasteError>>) -> Event,
+        event: impl FnOnce(Call, Sender<Result<T, PasteError>>) -> Event,
     ) -> Result<T, PasteError> {
+        let call = Call::now();
         let tell = self.tell.lock().unwrap_or_else(|e| e.into_inner());
         let (answer, answered) = channel();
-        tell.send(event(answer))
+        tell.send(event(call.clone(), answer))
             .map_err(|_| PasteError::System(0))?;
-        wake(self.window).map_err(|e| system(&e))?;
+        wake(self.window).map_err(|e| {
+            call.give_up();
+            system(&e)
+        })?;
         // No answer: the clipboard's thread waits for a program that has promised something.
-        answered
-            .recv_timeout(ANSWERED_BY)
-            .unwrap_or(Err(PasteError::Busy))
+        answered.recv_timeout(ANSWERED_BY).unwrap_or_else(|_| {
+            call.give_up();
+            Err(PasteError::Busy)
+        })
     }
 }
 
@@ -216,15 +221,11 @@ impl Worker {
     fn run(mut self) {
         loop {
             match self.events.try_recv() {
-                Ok(Event::Paste {
-                    text,
-                    called,
-                    answer,
-                }) => {
-                    let _ = answer.send(self.paste(&text, called)); // no one waits any more
+                Ok(Event::Paste { text, call, answer }) => {
+                    let _ = answer.send(self.paste(&text, &call)); // no one waits any more
                 }
-                Ok(Event::Copy { text, answer }) => {
-                    let _ = answer.send(self.copy(&text)); // the same
+                Ok(Event::Copy { text, call, answer }) => {
+                    let _ = answer.send(self.copy(&text, &call)); // the same
                 }
                 Ok(Event::Stop) | Err(TryRecvError::Disconnected) => {
                     guard(Guard::flush);
@@ -243,17 +244,17 @@ impl Worker {
         let _ = guard(|g| g.tick(self.now()));
     }
 
-    fn copy(&self, text: &str) -> Result<(), PasteError> {
+    fn copy(&self, text: &str, call: &Call) -> Result<(), PasteError> {
         // The program that has just read a pasted text finishes its paste first.
         if let Some(due) = self.due() {
             let most = Duration::from_millis(AFTER_READ_MS);
             rest(due.saturating_duration_since(Instant::now()).min(most));
         }
-        Ok(guard(|g| g.copy(text))?)
+        Ok(guard(|g| g.copy(text, || call.is_wanted(COPIED_BY)))?)
     }
 
-    fn paste(&mut self, text: &str, called: Instant) -> Result<Landed, PasteError> {
-        match self.borrow_and_press(text, called) {
+    fn paste(&mut self, text: &str, call: &Call) -> Result<Landed, PasteError> {
+        match self.borrow_and_press(text, call) {
             Ok(()) => Ok(self.wait_for_the_read()),
             Err(e) => {
                 // Kept for later when it cannot go back now.
@@ -264,10 +265,10 @@ impl Worker {
         }
     }
 
-    fn borrow_and_press(&mut self, text: &str, called: Instant) -> Result<(), PasteError> {
-        let by = called + PRESSED_BY;
+    fn borrow_and_press(&mut self, text: &str, call: &Call) -> Result<(), PasteError> {
+        let by = call.at + PRESSED_BY;
         let in_time = || {
-            if Instant::now() < by {
+            if call.is_wanted(PRESSED_BY) {
                 Ok(())
             } else {
                 Err(PasteError::Busy)
@@ -579,16 +580,23 @@ struct Board {
 }
 
 impl Board {
-    fn new(window: HWND) -> Board {
-        Board {
+    fn new(window: HWND) -> windows::core::Result<Board> {
+        let mut marks = [0; 3];
+        for (mark, name) in marks.iter_mut().zip(MARKS) {
+            // SAFETY: a constant string.
+            *mark = unsafe { RegisterClipboardFormatW(name) };
+            if *mark == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+        }
+        Ok(Board {
             window,
             began: Instant::now(),
-            // SAFETY: constant strings.
-            marks: MARKS.map(|mark| unsafe { RegisterClipboardFormatW(mark) }),
+            marks,
             most_bytes: MOST_BYTES,
             promised: None,
             wrote: None,
-        }
+        })
     }
 
     /// In place of the change `over` alone: looked at while the clipboard is open, so no one can
@@ -597,42 +605,42 @@ impl Board {
         &mut self,
         formats: &[(u32, &[u8])],
         promise: Option<Vec<u8>>,
-        marked: bool,
+        marks: Marks,
         over: i64,
     ) -> Result<i64, Trouble> {
-        let marks = if marked { &self.marks[..] } else { &[] };
-        let formats = formats.iter().filter(|(f, _)| !marks.contains(f)).copied();
-        let marks = marks.iter().map(|&mark| (mark, &[0; 4][..]));
+        let own = match marks {
+            Marks::Without => &[],
+            Marks::Wanted | Marks::Needed => &self.marks[..],
+        };
         // Before the clipboard is emptied: there may be no memory for it.
-        let ready: Option<Vec<_>> = formats
-            .chain(marks)
-            .map(|(format, data)| Some((format, Memory::of(data)?)))
-            .collect();
-        let ready = ready.ok_or(Trouble::Held)?;
+        let ready = |(format, data): (u32, &[u8])| Some((format, Memory::of(data)?));
+        let formats = formats.iter().filter(|(f, _)| !own.contains(f)).copied();
+        let formats: Option<Vec<_>> = formats.map(ready).collect();
+        let own: Option<Vec<_>> = own.iter().map(|&mark| ready((mark, &[0; 4]))).collect();
+        let (formats, own) = (formats.ok_or(Trouble::Held)?, own.ok_or(Trouble::Held)?);
         let _open = Open::new(self.window).ok_or(Trouble::Held)?;
         if self.sequence() != over {
             return Err(Trouble::Changed);
         }
         // SAFETY: the clipboard is open.
         unsafe { EmptyClipboard() }.map_err(|_| Trouble::Held)?;
-        let empty = ready.is_empty() && promise.is_none();
-        let mut written = empty;
-        self.promised = promise;
-        if self.promised.is_some() {
-            written |= promise_text();
+        let mut took = Took {
+            asked: !formats.is_empty() || promise.is_some(),
+            data: false,
+            marks: true,
+        };
+        self.promised = promise.filter(|_| promise_text());
+        took.data |= self.promised.is_some();
+        for (format, memory) in formats {
+            took.data |= memory.give(format);
         }
-        // A format Windows refuses is lost alone: it would refuse it the next time too.
-        for (format, memory) in ready {
-            written |= memory.give(format);
+        for (mark, memory) in own {
+            took.marks &= memory.give(mark);
         }
         // SAFETY: only asks the system.
         let sequence = i64::from(unsafe { GetClipboardSequenceNumber() });
         self.wrote = Some(sequence);
-        if written {
-            Ok(sequence)
-        } else {
-            Err(Trouble::Emptied(sequence))
-        }
+        written(took, marks, sequence)
     }
 }
 
@@ -643,6 +651,16 @@ fn promise_text() -> bool {
         SetLastError(ERROR_SUCCESS);
         let _ = SetClipboardData(TEXT, None);
         GetLastError() == ERROR_SUCCESS
+    }
+}
+
+/// On the open clipboard; 0 gives the first one.
+fn format_after(last: u32) -> Result<Option<u32>, Trouble> {
+    // SAFETY: only asks the system. The error of an earlier call must not pass for this one's.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let format = EnumClipboardFormats(last);
+        next_format(format, GetLastError().0)
     }
 }
 
@@ -663,14 +681,10 @@ impl Clipboard for Board {
     fn snapshot(&mut self) -> Result<(Formats, i64), Trouble> {
         let _open = Open::new(self.window).ok_or(Trouble::Held)?;
         let mut kept = Formats::new();
-        let (mut there, mut read) = (false, false);
-        let mut format = 0;
-        loop {
-            // SAFETY: the clipboard is open.
-            format = unsafe { EnumClipboardFormats(format) };
-            if format == 0 {
-                break;
-            }
+        let mut there = false;
+        let mut last = 0;
+        while let Some(format) = format_after(last)? {
+            last = format;
             there = true;
             if !is_memory(format) {
                 continue;
@@ -683,24 +697,19 @@ impl Clipboard for Board {
             // SAFETY: the clipboard's memory, of this size, locked while it is copied.
             unsafe {
                 let size = GlobalSize(memory);
-                if size == 0 {
-                    continue;
-                }
-                if size > self.most_bytes {
-                    read = true;
+                if size == 0 || size > self.most_bytes {
                     continue;
                 }
                 let at = GlobalLock(memory).cast::<u8>();
                 if !at.is_null() {
-                    read = true;
                     kept.push((format, std::slice::from_raw_parts(at, size).to_vec()));
                     let _ = GlobalUnlock(memory); // says "not locked any more" as an error
                 }
             }
         }
-        if there && !read {
-            return Err(Trouble::Unreadable);
-        }
+        // Windows adds the language of a text by itself: without the text it is nothing.
+        let is_data = |f: &u32| *f != LOCALE && !self.marks.contains(f);
+        can_go_back(there, kept.iter().any(|(f, _)| is_data(f)))?;
         // After the reading, which may have changed the count, and still open.
         Ok((kept, self.sequence()))
     }
@@ -708,16 +717,21 @@ impl Clipboard for Board {
     fn restore(&mut self, saved: &Formats, over: i64) -> Result<i64, Trouble> {
         let formats: Vec<_> = saved.iter().map(|(f, data)| (*f, &data[..])).collect();
         // Marked too: the clipboard history has it already. Nothing at all needs no marks.
-        self.replace(&formats, None, !formats.is_empty(), over)
+        let marks = if formats.is_empty() {
+            Marks::Without
+        } else {
+            Marks::Wanted
+        };
+        self.replace(&formats, None, marks, over)
     }
 
     fn write_text(&mut self, text: &str, to: To, over: i64) -> Result<i64, Trouble> {
         let units = text.encode_utf16().chain([0]);
         let text: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
         match to {
-            To::Paste => self.replace(&[], Some(text), true, over),
-            To::Pass => self.replace(&[(TEXT, &text)], None, true, over),
-            To::Stay => self.replace(&[(TEXT, &text)], None, false, over),
+            To::Paste => self.replace(&[], Some(text), Marks::Needed, over),
+            To::Pass => self.replace(&[(TEXT, &text)], None, Marks::Needed, over),
+            To::Stay => self.replace(&[(TEXT, &text)], None, Marks::Without, over),
         }
     }
 
@@ -808,7 +822,7 @@ mod tests {
             let window = Window::new().unwrap();
             let mut person = Person {
                 front: Front::of(class),
-                board: Board::new(window.0),
+                board: Board::new(window.0).unwrap(),
                 _window: window,
                 _turn: turn,
             };
@@ -823,7 +837,7 @@ mod tests {
         fn copies(&mut self, formats: &[(u32, &[u8])]) {
             patiently(|| {
                 let over = self.board.sequence();
-                self.board.replace(formats, None, false, over).ok()
+                self.board.replace(formats, None, Marks::Without, over).ok()
             });
         }
 
@@ -892,11 +906,13 @@ mod tests {
     fn copy_elsewhere(text: &'static str) {
         let copying = thread::spawn(move || {
             let window = Window::new().unwrap();
-            let mut board = Board::new(window.0);
+            let mut board = Board::new(window.0).unwrap();
             patiently(|| {
                 let over = board.sequence();
                 let text = utf16(text);
-                board.replace(&[(TEXT, &text)], None, false, over).ok()
+                board
+                    .replace(&[(TEXT, &text)], None, Marks::Without, over)
+                    .ok()
             });
         });
         while !copying.is_finished() {
@@ -1094,6 +1110,92 @@ mod tests {
         assert_eq!(text_of(&has).as_deref(), Some("фраза"));
         let marked = |(format, _): &(u32, _)| person.board.marks.contains(format);
         assert!(!has.iter().any(marked));
+    }
+
+    #[test]
+    fn what_was_copied_through_tyts_goes_back() {
+        let mut person = Person::in_a_field();
+        let pasting = Pasting::start().unwrap();
+        pasting.copy("фраза").unwrap();
+        assert_eq!(person.pastes(&pasting), Ok(Landed::Read));
+        settle();
+        assert_eq!(text_of(&person.has()).as_deref(), Some("фраза"));
+        assert_eq!(person.field(), "проба");
+    }
+
+    #[test]
+    fn an_empty_clipboard_goes_back_empty() {
+        let mut person = Person::in_a_field();
+        person.copies(&[]);
+        let pasting = Pasting::start().unwrap();
+        assert_eq!(person.pastes(&pasting), Ok(Landed::Read));
+        settle();
+        assert_eq!(person.has(), []);
+    }
+
+    #[test]
+    fn what_could_not_go_back_is_not_borrowed() {
+        let mut person = Person::in_a_field();
+        let mark = person.board.marks[0];
+        person.copies(&[(mark, &[0; 4])]);
+        let refused = |person: &mut Person| {
+            patiently(|| match person.board.snapshot() {
+                Err(Trouble::Held) => None,
+                told => Some(told.err()),
+            })
+        };
+        assert_eq!(refused(&mut person), Some(Trouble::Unreadable));
+        let pasting = Pasting::start().unwrap();
+        assert_eq!(person.pastes(&pasting), Err(PasteError::Busy));
+        assert_eq!(person.field(), "");
+
+        // Too big, and alone; then beside another.
+        // SAFETY: a constant string.
+        let own = unsafe { RegisterClipboardFormatW(w!("Tyts test format")) };
+        person.board.most_bytes = 99;
+        person.copies(&[(own, &[1; 200])]);
+        assert_eq!(refused(&mut person), Some(Trouble::Unreadable));
+        person.copies(&[(TEXT, &[1; 400])]);
+        assert_eq!(refused(&mut person), Some(Trouble::Unreadable));
+        person.copies(&[(own, &[1; 200]), (TEXT, &utf16("mine"))]);
+        let has = person.has();
+        assert_eq!(text_of(&has).as_deref(), Some("mine"));
+        assert!(has.iter().all(|(format, _)| *format != own));
+    }
+
+    #[test]
+    fn a_copy_no_one_waits_for_leaves_the_newer_one() {
+        let mut person = Person::in_a_field();
+        let pasting = Pasting::start().unwrap();
+        let given_up = Call::now();
+        given_up.give_up();
+        let mut late = Call::now();
+        late.at -= COPIED_BY;
+        for call in [given_up, late] {
+            let (answer, answered) = channel();
+            let copy = Event::Copy {
+                text: "фраза".into(),
+                call,
+                answer,
+            };
+            pasting.tell.lock().unwrap().send(copy).unwrap();
+            wake(pasting.window).unwrap();
+            let answer = answered.recv_timeout(Duration::from_secs(5));
+            assert_eq!(answer, Ok(Err(PasteError::Busy)));
+        }
+        assert_eq!(text_of(&person.has()).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_window_that_goes_leaves_the_text_it_promised() {
+        let mut person = Person::in_a_field();
+        let window = Window::new().unwrap();
+        GUARD.set(Some(Guard::new(Board::new(window.0).unwrap())));
+        guard(Guard::hold).unwrap();
+        guard(|g| g.write("проба", true)).unwrap();
+        drop(window);
+        GUARD.set(None);
+        assert_eq!(text_of(&person.has()).as_deref(), Some("проба"));
     }
 
     #[test]

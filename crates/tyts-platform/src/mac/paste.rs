@@ -28,8 +28,10 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::access::access;
 use super::hook::PASTE;
-use crate::clipguard::{AFTER_READ_MS, Clipboard, Guard, To, Trouble};
-use crate::paste::{ANSWERED_BY, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
+use crate::clipguard::{
+    AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, can_go_back, written,
+};
+use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
 use crate::{Access, Landed, PasteError, Permission, Rect};
 
 /// The V key, by its place: ⌘V then works in a layout without Latin letters too.
@@ -55,11 +57,12 @@ const MARKS: [&str; 2] = [
 enum Event {
     Paste {
         text: String,
-        called: Instant,
+        call: Call,
         answer: Sender<Result<Landed, PasteError>>,
     },
     Copy {
         text: String,
+        call: Call,
         answer: Sender<Result<(), PasteError>>,
     },
     /// A program has read the promised text with this number.
@@ -118,32 +121,29 @@ impl Pasting {
     }
 
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
-        let called = Instant::now();
         let text = text.into();
-        self.ask(|answer| Event::Paste {
-            text,
-            called,
-            answer,
-        })
+        self.ask(|call, answer| Event::Paste { text, call, answer })
     }
 
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
         let text = text.into();
-        self.ask(|answer| Event::Copy { text, answer })
+        self.ask(|call, answer| Event::Copy { text, call, answer })
     }
 
     fn ask<T>(
         &self,
-        event: impl FnOnce(Sender<Result<T, PasteError>>) -> Event,
+        event: impl FnOnce(Call, Sender<Result<T, PasteError>>) -> Event,
     ) -> Result<T, PasteError> {
+        let call = Call::now();
         let tell = self.tell.lock().unwrap_or_else(|e| e.into_inner());
         let (answer, answered) = channel();
-        tell.send(event(answer))
+        tell.send(event(call.clone(), answer))
             .map_err(|_| PasteError::System(0))?;
         // No answer: the clipboard's thread waits for a program that has promised something.
-        answered
-            .recv_timeout(ANSWERED_BY)
-            .unwrap_or(Err(PasteError::Busy))
+        answered.recv_timeout(ANSWERED_BY).unwrap_or_else(|_| {
+            call.give_up();
+            Err(PasteError::Busy)
+        })
     }
 }
 
@@ -188,15 +188,11 @@ impl Worker {
 
     fn take(&mut self, event: Option<Event>) -> bool {
         match event {
-            Some(Event::Paste {
-                text,
-                called,
-                answer,
-            }) => {
-                let _ = answer.send(self.paste(&text, called)); // no one waits any more
+            Some(Event::Paste { text, call, answer }) => {
+                let _ = answer.send(self.paste(&text, &call)); // no one waits any more
             }
-            Some(Event::Copy { text, answer }) => {
-                let _ = answer.send(self.copy(&text)); // no one waits any more
+            Some(Event::Copy { text, call, answer }) => {
+                let _ = answer.send(self.copy(&text, &call)); // no one waits any more
             }
             Some(Event::Read { .. }) => {} // a second look at a text already pasted
             Some(Event::Stop) => {
@@ -213,17 +209,17 @@ impl Worker {
         let _ = self.guard.tick(self.now());
     }
 
-    fn copy(&mut self, text: &str) -> Result<(), PasteError> {
+    fn copy(&mut self, text: &str, call: &Call) -> Result<(), PasteError> {
         // The program that has just read a pasted text finishes its paste first.
         if let Some(due) = self.guard.due() {
             thread::sleep(self.until(due).min(Duration::from_millis(AFTER_READ_MS)));
         }
-        Ok(self.guard.copy(text)?)
+        Ok(self.guard.copy(text, || call.is_wanted(COPIED_BY))?)
     }
 
-    fn paste(&mut self, text: &str, called: Instant) -> Result<Landed, PasteError> {
+    fn paste(&mut self, text: &str, call: &Call) -> Result<Landed, PasteError> {
         (self.keys.allowed)()?;
-        match self.borrow_and_press(text, called) {
+        match self.borrow_and_press(text, call) {
             Ok(pressed) => Ok(self.wait_for_the_read(pressed)),
             Err(e) => {
                 // Kept for later when it cannot go back now.
@@ -235,10 +231,10 @@ impl Worker {
     }
 
     /// Gives when ⌘V was pressed.
-    fn borrow_and_press(&mut self, text: &str, called: Instant) -> Result<Instant, PasteError> {
-        let by = called + PRESSED_BY;
+    fn borrow_and_press(&mut self, text: &str, call: &Call) -> Result<Instant, PasteError> {
+        let by = call.at + PRESSED_BY;
         let in_time = || {
-            if Instant::now() < by {
+            if call.is_wanted(PRESSED_BY) {
                 Ok(())
             } else {
                 Err(PasteError::Busy)
@@ -427,9 +423,14 @@ impl Clipboard for Board {
         if there && !any_read && self.may_be_refused() {
             return Err(Trouble::Refused);
         }
-        if any_unreadable || (there && !any_read) {
+        if any_unreadable {
             return Err(Trouble::Unreadable);
         }
+        let is_mark = |kind: &NSPasteboardType| MARKS.contains(&&*kind.to_string());
+        can_go_back(
+            there,
+            items.iter().flatten().any(|(kind, _)| !is_mark(kind)),
+        )?;
         Ok((items, sequence))
     }
 
@@ -443,7 +444,7 @@ impl Clipboard for Board {
         // SAFETY: a constant of the framework's.
         let kind = unsafe { NSPasteboardTypeString };
         let item = NSPasteboardItem::new();
-        let set = if self.promised {
+        let mut set = if self.promised {
             self.promise += 1;
             let promise = Promise::new(text, self.promise, self.tell.clone());
             let promise = ProtocolObject::from_ref(&*promise);
@@ -458,8 +459,12 @@ impl Clipboard for Board {
         } else {
             let nothing = NSData::new();
             for mark in MARKS {
-                item.setData_forType(&nothing, &NSString::from_str(mark));
+                set &= item.setData_forType(&nothing, &NSString::from_str(mark));
             }
+        }
+        // Without its marks the text would get into a history.
+        if !set {
+            return Err(Trouble::Held);
         }
         // Only now: the main thread may have taken its time.
         if self.sequence() != over {
@@ -467,10 +472,9 @@ impl Clipboard for Board {
         }
         let sequence = self.board.prepareForNewContentsWithOptions(options) as i64;
         let item = ProtocolObject::from_retained(item);
-        if set
-            && self
-                .board
-                .writeObjects(&NSArray::from_retained_slice(&[item]))
+        if self
+            .board
+            .writeObjects(&NSArray::from_retained_slice(&[item]))
         {
             Ok(sequence)
         } else {
@@ -496,23 +500,24 @@ fn write(board: &NSPasteboard, items: &Items, over: i64) -> Result<i64, Trouble>
 /// The second way, when the first has failed half-way.
 fn or_as_items(
     board: &NSPasteboard,
-    written: Result<i64, Trouble>,
+    first: Result<i64, Trouble>,
     items: &Items,
 ) -> Result<i64, Trouble> {
-    match written {
+    match first {
         Err(Trouble::Emptied(sequence)) => write_as_items(board, items, sequence),
-        written => written,
+        first => first,
     }
 }
 
 /// A type the system refuses is lost alone: it would refuse it the next time too.
 fn write_as_items(board: &NSPasteboard, items: &Items, over: i64) -> Result<i64, Trouble> {
+    let mut taken = false;
     let objects: Vec<_> = items
         .iter()
         .map(|types| {
             let item = NSPasteboardItem::new();
-            for (kind, data) in types {
-                item.setData_forType(data, kind);
+            for (kind, bytes) in types {
+                taken |= item.setData_forType(bytes, kind);
             }
             ProtocolObject::from_retained(item)
         })
@@ -524,11 +529,12 @@ fn write_as_items(board: &NSPasteboard, items: &Items, over: i64) -> Result<i64,
         return Err(Trouble::Changed);
     }
     let sequence = board.clearContents() as i64;
-    if items.is_empty() || board.writeObjects(&objects) {
-        Ok(sequence)
-    } else {
-        Err(Trouble::Emptied(sequence))
-    }
+    let took = Took {
+        asked: !items.is_empty(),
+        data: taken && board.writeObjects(&objects),
+        marks: false,
+    };
+    written(took, Marks::Without, sequence)
 }
 
 /// The system makes plain text of RTF by itself, and in an `NSPasteboardItem` puts it right after
@@ -924,7 +930,7 @@ mod tests {
         assert_eq!(own.board().snapshot().err(), Some(Trouble::Unreadable));
         assert_ne!(own.board().sequence(), before);
 
-        // Not when a part of its types can be, nor when it is only too big.
+        // Not when a part of its types can be. One that is too big is lost only beside another.
         let part = provided(&[TEXT, "com.example.none"], |item, kind| {
             if kind.to_string() == TEXT {
                 item.setString_forType(&NSString::from_str("a part"), kind);
@@ -935,7 +941,26 @@ mod tests {
         own.put(&[&[("com.example.big", &[1; 100])]]);
         let mut board = own.board();
         board.most_bytes = 99;
-        assert!(board.snapshot().unwrap().0.is_empty());
+        assert_eq!(board.snapshot().err(), Some(Trouble::Unreadable));
+    }
+
+    #[test]
+    fn a_clipboard_with_marks_alone_is_not_borrowed() {
+        let own = Own::new();
+        own.put(&[&[(MARKS[0], b""), (MARKS[1], b"")]]);
+        assert_eq!(own.board().snapshot().err(), Some(Trouble::Unreadable));
+        own.put(&[&[(MARKS[0], b""), (TEXT, b"a secret")]]);
+        assert_eq!(own.board().snapshot().unwrap().0[0].len(), 2);
+    }
+
+    #[test]
+    fn what_the_system_refuses_whole_has_not_gone_back() {
+        let own = Own::new();
+        let over = own.0.clearContents() as i64;
+        let kind = NSString::from_str("not a type");
+        let items = vec![vec![(kind, NSData::with_bytes(b"x"))]];
+        let written = write_as_items(&own.0, &items, over);
+        assert!(matches!(written, Err(Trouble::Emptied(_))), "{written:?}");
     }
 
     #[test]
@@ -1384,11 +1409,13 @@ mod tests {
             },
         );
         // Asked for a while ago: 300 ms are left.
-        let called = Instant::now() - PRESSED_BY + Duration::from_millis(300);
+        let mut call = Call::now();
+        call.at -= PRESSED_BY - Duration::from_millis(300);
+        let by = call.at + PRESSED_BY;
         let (answer, answered) = channel();
         let paste = Event::Paste {
             text: "проба".into(),
-            called,
+            call,
             answer,
         };
         desk.pasting.tell.lock().unwrap().send(paste).unwrap();
@@ -1396,7 +1423,7 @@ mod tests {
         assert_eq!(answer, Err(PasteError::Busy));
         let waits: Vec<_> = told.try_iter().collect();
         assert_eq!(waits.len(), 2);
-        assert!(waits.iter().all(|by| *by <= called + PRESSED_BY));
+        assert!(waits.iter().all(|&until| until <= by));
         assert!(pressed.try_recv().is_err(), "nothing was pressed");
         settle();
         assert_eq!(read(&desk.own.0).as_deref(), Some("first"));
@@ -1452,6 +1479,63 @@ mod tests {
             assert_eq!(paste.join().unwrap(), Ok(Landed::NotRead));
         });
         assert!(copied(&desk));
+    }
+
+    /// A copy the worker comes to only now.
+    fn copies(desk: &Desk, call: Call) -> Receiver<Result<(), PasteError>> {
+        let (answer, answered) = channel();
+        let copy = Event::Copy {
+            text: "фраза".into(),
+            call,
+            answer,
+        };
+        desk.pasting.tell.lock().unwrap().send(copy).unwrap();
+        answered
+    }
+
+    #[test]
+    fn a_copy_that_had_to_wait_too_long_leaves_the_newer_one() {
+        let desk = desk_with(
+            || true,
+            |board, _| {
+                thread::sleep(Duration::from_millis(400));
+                copy(board, "their new copy");
+            },
+            |_| Ok(()),
+        );
+        let (answer, _answered) = channel();
+        let paste = Event::Paste {
+            text: "проба".into(),
+            call: Call::now(),
+            answer,
+        };
+        desk.pasting.tell.lock().unwrap().send(paste).unwrap();
+        // The worker is busy for longer than is left.
+        let mut call = Call::now();
+        call.at -= COPIED_BY - Duration::from_millis(200);
+        let answer = copies(&desk, call).recv_timeout(Duration::from_secs(5));
+        assert_eq!(answer, Ok(Err(PasteError::Busy)));
+        assert_eq!(read(&desk.own.0).as_deref(), Some("their new copy"));
+    }
+
+    #[test]
+    fn a_call_given_up_does_nothing() {
+        let desk = desk(|| true, |_| panic!("pressed"));
+        let call = Call::now();
+        call.give_up();
+        let answer = copies(&desk, call.clone()).recv_timeout(Duration::from_secs(5));
+        assert_eq!(answer, Ok(Err(PasteError::Busy)));
+        let (answer, answered) = channel();
+        let paste = Event::Paste {
+            text: "проба".into(),
+            call,
+            answer,
+        };
+        desk.pasting.tell.lock().unwrap().send(paste).unwrap();
+        let answer = answered.recv_timeout(Duration::from_secs(5));
+        assert_eq!(answer, Ok(Err(PasteError::Busy)));
+        settle();
+        assert!(mine(&desk));
     }
 
     #[test]
