@@ -7,6 +7,7 @@ for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
   [ -s "models/$model" ] || { echo "no models/$model: run ./scripts/fetch-models.sh" >&2; exit 1; }
 done
 makensis=$(command -v makensis || echo "/c/Program Files (x86)/NSIS/makensis.exe")
+[ -x "$makensis" ] || { echo "no NSIS 3: get it from nsis.sourceforge.io" >&2; exit 1; }
 
 # The C library goes inside: a clean Windows has no Visual C++ Runtime, and Tyts would not start.
 export RUSTFLAGS="-C target-feature=+crt-static"

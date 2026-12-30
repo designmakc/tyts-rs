@@ -22,26 +22,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
         with:
-          path: |
+          path: &cached |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
           key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: ${{ runner.os }}-
+      # GitHub's Windows has it no more. The version is the one the script was tried with on a Mac.
+      - run: choco install nsis.install --version=3.13.0 --yes --no-progress
+        if: runner.os == 'Windows'
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: ./scripts/fetch-models.sh
         shell: bash
       - run: cargo test -p tyts-speech --locked -- --ignored
+        id: tested
       - name: Package
         run: |
           ./packaging/${{ runner.os == 'Windows' && 'win' || 'mac' }}/build.sh
           ./packaging/${{ runner.os == 'Windows' && 'win' || 'mac' }}/check.sh release/Tyts-RS-*
         shell: bash
+      # Also when the package failed: the build before it is good, and takes 20 minutes on Windows.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.tested.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: *cached
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: release/Tyts-RS-*
