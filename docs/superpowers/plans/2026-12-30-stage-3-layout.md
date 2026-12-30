@@ -72,36 +72,43 @@ pub trait Desk {
     fn full_screen(&self) -> bool;
 }
 pub struct Keyboard { pub id: String, pub lang: String, pub table: KeyTable }
-pub struct Rules { pub auto_fix: bool, pub two_caps: bool, pub caps_lock: bool, pub on_pause: bool, pub learn: bool, pub quiet_full_screen: bool, pub left_out: Vec<String>, pub keep: Vec<String>, pub cycle: Vec<String>, pub languages: Vec<String> }
+pub struct Rules { pub auto_fix: bool, pub two_caps: bool, pub caps_lock: bool, pub keep_caps: bool, pub on_pause: bool, pub learn: bool, pub quiet_full_screen: bool, pub left_out: Vec<String>, pub keep: Vec<String>, pub cycle: Vec<String>, pub languages: Vec<String> }
 pub enum Press { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
 pub enum Do {
     Switch { window: u64, to: u16 },
     Press(Vec<Press>),
-    AskField,                                  // ответ — field()
+    AskField(u32),                             // номер вопроса; ответ — field()
     Later,                                     // позвать due(), когда перехват ответил
-    ConvertSelection { from: u16, to: u16 },   // ответ — converted()
+    ConvertSelection { cycle: Vec<u16>, now: Option<u16> },   // что во что — convert_selection(); ответ — converted()
     Tell(Told),
 }
 pub enum Told { Kept(String), FixedByHand(Learned), Tally { hash: String, count: u32, word: Option<Learned> }, Unlearn(String), NotLearned, SwitchIgnored }
 pub struct Learned { pub word: String, pub lang: String }
+pub struct Known { pub always: Vec<Learned>, pub words: Vec<Learned>, pub tally: HashMap<String, u32>, pub salt: String }
+pub fn convert_selection(text: &str, keyboards: &[Keyboard], cycle: &[u16], now: Option<u16>) -> Option<(String, u16)>;   // для приложения
 pub enum Field { Password, Plain, Unknown }
 pub enum Pointer { LeftDown, LeftUp, Other }
 
 impl Typist {
-    pub fn configure(&mut self, keyboards: Vec<Keyboard>, lexicons: Vec<(String, Lexicon)>, rules: Rules, known: Known);
+    pub fn configure(&mut self, keyboards: Vec<Keyboard>, rules: Rules, known: Known) -> Vec<Do>;   // раскладки сменились — сначала как forget()
+    pub fn set_lexicons(&mut self, lexicons: Vec<(String, Lexicon)>) -> Vec<Do>;
     pub fn holding(&self) -> bool;             // исправление в пути: клавиши идут в очередь, раньше Matcher
-    pub fn key(&mut self, vk: u16, down: bool, at_ms: u64, desk: &impl Desk) -> (Verdict, Vec<Do>);
-    pub fn foreign_key(&mut self, vk: u16, down: bool);
+    pub fn key(&mut self, vk: u16, down: bool, replayed: bool, at_ms: u64, desk: &impl Desk) -> (Verdict, Vec<Do>);
+    pub fn foreign_key(&mut self, vk: u16, down: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
     pub fn pointer(&mut self, p: Pointer, x: i32, y: i32, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
     pub fn switch(&mut self, to: Option<u16>, at_ms: u64, desk: &impl Desk) -> Vec<Do>;   // None — следующая
+    pub fn unswitch(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                 // второе нажатие двойного Ctrl отменяет переключение
     pub fn fix(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
-    pub fn field(&mut self, answer: Field, at_ms: u64) -> Vec<Do>;
-    pub fn converted(&mut self, selected: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
-    pub fn due(&mut self, desk: &impl Desk) -> Vec<Do>;
+    pub fn field(&mut self, ask: u32, answer: Field, at_ms: u64) -> Vec<Do>;
+    pub fn converted(&mut self, to: Option<u16>, selected: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn due(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
+    pub fn pressed(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                  // Press целиком в потоке ввода: HookEvent::Typed
     pub fn tick(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                      // раз в 100 мс
     pub fn forget(&mut self) -> Vec<Do>;       // перехват начат заново, Tyts на паузе: задержанное вернуть
 }
 ```
+
+`holding()` остаётся `true`, пока не пришёл `pressed()`: иначе нажатие человека обгонит стирание. Нет `pressed()` или `due()` — клавиши отпускаются, в сумме не позже 500 мс. `at_ms` — часы перехвата. У `Do`, `Press`, `Told`, `Learned`, `Known` нет `Debug`: там слова человека. В программе из `left_out` нет исправления само, переключения и обучения; клавиша исправления работает.
 
 Клавиши самого Tyts распознаёт `Matcher` из `tyts-core`: `Typist` получает только то, что он пропустил, и действия `switch`, `fix`.
 
@@ -122,7 +129,7 @@ pub struct Desktop;                                         // дёшево, и�
 impl Desktop { pub fn start(changed: impl Fn() + Send + 'static) -> Desktop; pub fn front(&self) -> (u64, String); pub fn keyboard(&self) -> Option<String>; pub fn caps(&self) -> bool; pub fn full_screen(&self) -> bool; pub fn switch_to(&self, window: u64, id: &str); }
 pub enum FieldKind { Password, Plain, Unknown }
 pub fn ask_field(answered: impl FnOnce(FieldKind) + Send + 'static);   // свой поток
-// HookEvent: добавляются Replayed { input, at_ms } (своё повторённое нажатие человека), Foreign { vk, down }, Pointer { kind, x, y, at_ms }
+// HookEvent: добавляются Replayed { input, at_ms } (своё повторённое нажатие человека), Foreign { vk, down, at_ms }, Pointer { kind, x, y, at_ms }, Typed { at_ms } (метка в конце press: перехват её съедает)
 ```
 
 - Mac: функции TIS зовутся только из главного потока, иначе система роняет программу; поток перехвата читает запомненное, оно обновляется по уведомлениям `kTISNotifySelectedKeyboardInputSourceChanged` и `…EnabledKeyboardInputSourcesChanged`. Поле пароля: `IsSecureEventInputEnabled` или `AXSecureTextField`.
@@ -143,6 +150,7 @@ pub fn press(keys: &[Stroke]) -> Result<(), TypeError>;     // NotAllowed, Syste
 impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError>; }  // true: новый текст снова выделен
 ```
 
+- Каждый `press` заканчивается событием-пустышкой со своей меткой: перехват съедает его и сообщает `Typed`. Так всё, что стояло в потоке раньше, уже увидено.
 - Свои нажатия несут метку Tyts, повторённые — метку повтора: первые перехват не слышит, вторые приходят как `Replayed`.
 - `selection` копирует через `ClipboardGuard` (`claim`): буфер возвращается; ничего не выделено — `None`.
 
@@ -158,7 +166,7 @@ impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub
 ```rust
 pub struct Learning { /* learning.json: salt, fixedOnce, alwaysFix, myWords, tally — вид файла как в старом Tyts */ }
 impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<LoadProblem>); pub fn hear(&mut self, told: &Told) -> bool; /* true: слова для Typist изменились */ pub fn known(&self) -> Known; pub fn remove(..); pub fn forget_all(&mut self); pub fn save(&mut self) -> io::Result<()>; }
-// settings.rs: switchKey, fixKey, layoutKeys, layouts, autoFix (false), fixTwoCaps, fixCapsLock (true), fixOnPause (false), learn (true), keepWords, leftOut, quietFullScreen (true)
+// settings.rs: switchKey, fixKey, layoutKeys, layouts, autoFix (false), fixTwoCaps, fixCapsLock (true), keepCaps (false), fixOnPause (false), learn (true), keepWords, leftOut, quietFullScreen (true)
 ```
 
 - [ ] **Шаг 1.** Перенести `learning.test.ts` (кроме резервной копии); испорченный файл → `.broken`, ничего не затёрто; запись через `write_whole`. Чтение `keepWords` и `learning.json` старого Tyts — только на чтение.
@@ -170,9 +178,10 @@ impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<Load
 
 - В потоке перехвата: `holding()` → очередь; иначе `Matcher`; пропущенное → `Typist`. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
 - Пауза, запись клавиши в окне, `Restarted` → `forget()`: клавиши человека возвращаются.
+- Shift+клавиша исправления сразу после выделения с Shift работает, как в старом Tyts: `Matcher` сверяет модификаторы точно, поэтому привязать и этот вариант. Второе нажатие двойного Ctrl зовёт `unswitch`.
 - Паника в `Typist` не отключает клавиатуру: ввод идёт мимо, исправление выключается до перезапуска, об этом видно в настройках.
 
-- [ ] **Шаг 1.** Тесты `Listener` с настоящими `Matcher` и `Typist`: клавиша переключения не доходит до программы; слово исправлено, очередь вернулась; `Replayed` не попадает в очередь второй раз; пауза посреди исправления.
+- [ ] **Шаг 1.** Тесты `Listener` с настоящими `Matcher` и `Typist`: клавиша переключения не доходит до программы; слово исправлено, очередь вернулась; `Replayed` не попадает в очередь второй раз, кроме случая, когда возвращённая клавиша сама начала новое исправление: тогда следующие возвращённые встают впереди свежих; пауза посреди исправления.
 - [ ] **Шаг 2.** Страница: исправление само; клавиши переключения, исправления и каждой раскладки; через какие раскладки идти; слова, которые не трогать; чему научился, с удалением и «Забыть всё»; программы-исключения. Снимки в двух темах на трёх языках. Старый Tyts исправляет сам (`autoFix` в его настройках) → напоминание.
 - [ ] **Шаг 3.** Вживую на Mac в своём окне, при простое: `ghbdtn ` → «привет », клавиша исправления туда и обратно, поле пароля, быстрый набор 20 знаков в секунду без потерь. Коммит `app: layouts`.
 
