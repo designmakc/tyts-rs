@@ -3,8 +3,6 @@
 //! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
 //! and Control is Super.
 
-// Its user on Windows is the hook that is not written yet.
-#[cfg_attr(all(windows, not(test)), expect(dead_code))]
 mod held;
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]

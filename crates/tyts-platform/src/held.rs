@@ -6,17 +6,34 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{HookEvent, Input, Verdict};
 
+/// A key held down repeats within a second at the slowest setting of Windows; twice that to be sure.
+const SILENCE_MS: u64 = 2000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     /// The system's own code, which tells apart keys with one `vk` (both Enters).
     pub code: u16,
     pub vk: u16,
+    /// Kept from the program: the handler answered `Take` to its press.
+    pub taken: bool,
+    /// When it was last told as down, a repeat included.
+    heard_ms: u64,
+    /// No other key went down since: only such a key repeats.
+    last: bool,
 }
 
+// For Windows, which does not mark a repeat and takes a kept key for one that is up.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 impl Key {
-    pub fn is_modifier(self) -> bool {
-        matches!(self.vk, 0xa0..=0xa5 | 0x5b | 0x5c)
+    /// Whether a kept key is held still. Its release may have gone to a program Tyts may not
+    /// hear (one run as administrator): held, the last key repeats, so its silence tells.
+    pub fn still_kept(self, at_ms: u64) -> bool {
+        self.taken && !(self.last && at_ms.saturating_sub(self.heard_ms) > SILENCE_MS)
     }
+}
+
+fn is_modifier(vk: u16) -> bool {
+    matches!(vk, 0xa0..=0xa5 | 0x5b | 0x5c)
 }
 
 pub struct Held<F> {
@@ -56,18 +73,45 @@ impl<F: FnMut(HookEvent) -> Verdict> Held<F> {
             }
         });
         let verdict = self.input(Input::Key { vk, down }, at_ms);
-        let key = Key { code, vk };
-        if !down {
+        if down {
+            let taken = verdict == Verdict::Take && !is_modifier(vk);
+            self.went_down(code, vk, taken, at_ms);
+        } else {
             self.keys.retain(|k| k.code != code);
-        } else if !self.keys.iter().any(|k| k.code == code) {
-            self.keys.push(key);
         }
         // Kept from the program, a modifier would stay held for it.
-        if key.is_modifier() && verdict == Verdict::Take {
+        if is_modifier(vk) && verdict == Verdict::Take {
             Verdict::Pass
         } else {
             verdict
         }
+    }
+
+    fn went_down(&mut self, code: u16, vk: u16, taken: bool, at_ms: u64) {
+        for k in &mut self.keys {
+            k.last = false;
+        }
+        match self.keys.iter_mut().find(|k| k.code == code) {
+            Some(k) => {
+                k.heard_ms = at_ms;
+                k.last = true;
+            }
+            None => self.keys.push(Key {
+                code,
+                vk,
+                taken,
+                heard_ms: at_ms,
+                last: true,
+            }),
+        }
+    }
+
+    /// Whether a press of a kept key is its repeat, not a new press after a release missed.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
+    pub fn repeats(&self, code: u16, at_ms: u64) -> bool {
+        self.keys
+            .iter()
+            .any(|k| k.code == code && k.last && k.still_kept(at_ms))
     }
 
     /// A mouse button or the wheel.
@@ -80,7 +124,7 @@ impl<F: FnMut(HookEvent) -> Verdict> Held<F> {
     /// forgotten, or it would pass for a tap.
     fn settle(&mut self, at_ms: u64, is_down: impl Fn(Key) -> bool) {
         let (down, lost): (Vec<Key>, Vec<Key>) = self.keys.iter().partition(|&&k| is_down(k));
-        if lost.iter().any(|k| k.is_modifier()) {
+        if lost.iter().any(|k| is_modifier(k.vk)) {
             return self.restarted();
         }
         self.keys = down;
@@ -236,6 +280,78 @@ mod tests {
         b.key(LCTRL, true, &[LCTRL]);
         assert_eq!(b.key(T, true, &[T]), Verdict::Pass);
         assert_eq!(b.acted(), []);
+    }
+
+    /// Windows as the hook sees it: `down` lists the keys it says are down, never a kept one.
+    fn windows(b: &mut Bench, vk: u16, went_down: bool, down: &[u16], at: u64) -> Verdict {
+        let repeat = b.held.repeats(vk, at) || down.contains(&vk);
+        b.held.key(vk, vk, went_down, repeat, at, |k| {
+            k.still_kept(at) || down.contains(&k.vk)
+        })
+    }
+
+    const F9: u16 = 0x78;
+    const PRESSED: (&str, Edge) = ("F9", Edge::Pressed);
+    const RELEASED: (&str, Edge) = ("F9", Edge::Released);
+
+    #[test]
+    fn a_kept_key_repeats_however_long_it_is_held() {
+        let mut b = Bench::new(&["F9"]);
+        // The longest wait before the first repeat, then half a minute.
+        for at in [0].into_iter().chain((1000..30_000).step_by(30)) {
+            assert_eq!(windows(&mut b, F9, true, &[], at), Verdict::Take);
+        }
+        assert_eq!(b.acted(), [PRESSED]);
+        assert_eq!(windows(&mut b, F9, false, &[], 30_010), Verdict::Take);
+        assert_eq!(b.acted(), [PRESSED, RELEASED]);
+    }
+
+    /// Ctrl+T is Tyts's, and brings a window of an administrator to the front: T is let go there.
+    #[test]
+    fn a_kept_key_let_go_unheard_spoils_no_tap_and_no_new_press() {
+        let lose_t = || {
+            let mut b = Bench::new(&["Control+T", "LeftControl"]);
+            windows(&mut b, LCTRL, true, &[], 0);
+            assert_eq!(windows(&mut b, T, true, &[LCTRL], 100), Verdict::Take);
+            windows(&mut b, LCTRL, false, &[LCTRL], 200);
+            b.acted.borrow_mut().clear();
+            b
+        };
+        let t_released = ("Control+T", Edge::Released);
+
+        let mut b = lose_t();
+        windows(&mut b, LCTRL, true, &[], 5000);
+        windows(&mut b, LCTRL, false, &[LCTRL], 5100);
+        assert_eq!(b.acted(), [t_released, ("LeftControl", Edge::Pressed)]);
+
+        let mut b = lose_t();
+        assert_eq!(windows(&mut b, T, true, &[], 5000), Verdict::Pass);
+        assert_eq!(b.acted(), [t_released]);
+    }
+
+    /// Another key, a modifier too, ends the repeats: silence means nothing then.
+    #[test]
+    fn a_kept_key_held_silent_under_another_key_stays_held() {
+        for other in [T, LCTRL] {
+            let mut b = Bench::new(&["F9"]);
+            windows(&mut b, F9, true, &[], 0);
+            windows(&mut b, other, true, &[], 500);
+            windows(&mut b, other, false, &[other], 600);
+            b.held
+                .mouse(Input::OtherMouse, 60_000, |k| k.still_kept(60_000));
+            assert_eq!(b.acted(), [PRESSED]);
+            windows(&mut b, F9, false, &[], 60_100);
+            assert_eq!(b.acted(), [PRESSED, RELEASED]);
+        }
+    }
+
+    #[test]
+    fn a_kept_key_pressed_after_another_key_is_a_new_press() {
+        let mut b = Bench::new(&["F9"]);
+        windows(&mut b, F9, true, &[], 0);
+        windows(&mut b, T, true, &[], 100);
+        windows(&mut b, F9, true, &[T], 300);
+        assert_eq!(b.acted(), [PRESSED, RELEASED, PRESSED]);
     }
 
     #[test]
