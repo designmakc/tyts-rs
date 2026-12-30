@@ -3,8 +3,12 @@
 //! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
 //! and Control is Super.
 
+// Windows (2.4) and copying a selection (a later stage) take the rest of it.
+#[allow(dead_code)]
+mod clipguard;
 mod held;
 mod microphone;
+mod paste;
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]
 mod sys;
@@ -13,6 +17,7 @@ mod sys;
 mod sys;
 
 pub use microphone::{MicEnd, MicError, Microphone};
+pub use paste::{Landed, PasteError, Paster, Rect, front_window};
 pub use tyts_core::{Input, Verdict};
 
 /// Every key and click of the person, heard before the program in front gets it.

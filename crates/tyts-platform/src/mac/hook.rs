@@ -20,7 +20,8 @@ use crate::held::{Held, Key};
 use crate::{Access, HookError, HookEvent, Input, Permission, Verdict};
 
 /// Marks of what Tyts itself types, as on Windows: its own keys, the person's pressed again, a paste.
-const OWN: [i64; 3] = [0x2a7a, 0x2a7b, 0x2a7c];
+const OWN: [i64; 3] = [0x2a7a, 0x2a7b, PASTE];
+pub const PASTE: i64 = 0x2a7c;
 /// A key with no Windows code. The matcher must hear of it (the modifier held with it was not
 /// tapped alone), and no hotkey can name it.
 const UNKNOWN: u16 = 0;
