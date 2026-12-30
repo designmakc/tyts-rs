@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use tyts_core::Lang;
-use tyts_speech::{LanguageGuess, RATE, Recognizer};
+use tyts_speech::{LanguageGuess, RATE, Recognizer, Speech, SpeechError};
 
 use crate::answers::{self, Answer};
 use crate::manifest::{Group, Recording};
@@ -14,14 +14,15 @@ use crate::manifest::{Group, Recording};
 /// The fast cores of an Apple M1.
 const THREADS: usize = 4;
 const TIMES: usize = 3;
+/// The owner's languages, the native one first.
+const LANGUAGES: [Lang; 3] = [Lang::Ru, Lang::Uk, Lang::En];
 /// tinyasr looks at this many of the person's words and drops the rest silently.
 const MOST_WORDS: usize = 64;
 
 pub struct Options<'a> {
     pub name: &'a str,
-    pub beam: usize,
-    /// The language comes from the set and is not guessed.
-    pub known_language: bool,
+    /// The language comes from the set and is not guessed; the number is the beam. None: as the program does it.
+    pub known_language: Option<usize>,
     /// A file with the person's own words, one per line.
     pub words: Option<&'a Path>,
 }
@@ -39,16 +40,11 @@ pub fn run(
     for recording in set {
         open(&samples.join(&recording.file))?; // a bad file is found before the long work
     }
-    let models = Loaded {
-        recognizer: Recognizer::load(models, THREADS).map_err(|e| e.to_string())?,
-        languages: LanguageGuess::load(models).map_err(|e| e.to_string())?,
-        words: own_words(&words)?,
-        beam: options.beam,
-        known_language: options.known_language,
-    };
+    let words = own_words(&words)?;
+    let models = Loaded::load(models, options.known_language).map_err(|e| e.to_string())?;
 
     let first = set.first().ok_or("manifest.tsv has no recordings")?;
-    models.hear(first, &sound(&samples.join(&first.file))?)?; // the first one is slower
+    models.hear(first, &sound(&samples.join(&first.file))?, &words)?; // the first one is slower
 
     let mut heard = Vec::new();
     for recording in set {
@@ -57,7 +53,7 @@ pub fn run(
         let mut last = Heard::default();
         for _ in 0..TIMES {
             let start = Instant::now();
-            last = models.hear(recording, &sound)?;
+            last = models.hear(recording, &sound, &words)?;
             times.push(start.elapsed().as_secs_f64());
         }
         let seconds = median(&mut times);
@@ -81,12 +77,14 @@ pub fn run(
     write(format!("{}.memory", options.name), format!("{memory:.1}\n"))
 }
 
-struct Loaded<'a> {
-    recognizer: Recognizer,
-    languages: LanguageGuess,
-    words: Vec<&'a str>,
-    beam: usize,
-    known_language: bool,
+/// Only what the run needs, so that its memory is the program's.
+enum Loaded {
+    Program(Speech),
+    KnownLanguage {
+        recognizer: Recognizer,
+        languages: LanguageGuess,
+        beam: usize,
+    },
 }
 
 #[derive(Default)]
@@ -95,31 +93,45 @@ struct Heard {
     texts: Vec<String>,
 }
 
-impl Loaded<'_> {
-    /// As the program does it: a phrase at once, a call piece by piece, each in its own language.
-    fn hear(&self, recording: &Recording, sound: &[f32]) -> Result<Heard, String> {
-        let pieces = if recording.group == Group::Call {
-            self.languages.pieces(sound)
-        } else {
-            std::iter::once(0..sound.len()).collect()
-        };
+impl Loaded {
+    fn load(models: &Path, known_language: Option<usize>) -> Result<Loaded, SpeechError> {
+        Ok(match known_language {
+            None => Loaded::Program(Speech::load(models, THREADS)?),
+            Some(beam) => Loaded::KnownLanguage {
+                recognizer: Recognizer::load(models, THREADS)?,
+                languages: LanguageGuess::load(models)?,
+                beam,
+            },
+        })
+    }
+
+    fn hear(&self, recording: &Recording, sound: &[f32], words: &[&str]) -> Result<Heard, String> {
+        let error = |e: SpeechError| format!("{}: {e}", recording.id);
         let mut heard = Heard::default();
-        for piece in pieces {
-            let sound = &sound[piece];
-            let lang = if self.known_language {
-                recording.lang
-            } else {
-                let Some((lang, _)) = self.languages.guess(sound, &Lang::ALL) else {
-                    continue; // no speech
+        match self {
+            Loaded::Program(speech) => {
+                for piece in speech.phrase(sound, &LANGUAGES, words).map_err(error)? {
+                    heard.guessed.push(piece.lang.code());
+                    heard.texts.push(tyts_speech::text(&piece.words));
+                }
+            }
+            Loaded::KnownLanguage {
+                recognizer,
+                languages,
+                beam,
+            } => {
+                let pieces = if recording.group == Group::Call {
+                    languages.pieces(sound)
+                } else {
+                    std::iter::once(0..sound.len()).collect()
                 };
-                heard.guessed.push(lang.code());
-                lang
-            };
-            let words = self
-                .recognizer
-                .recognize(sound, lang, &self.words, self.beam)
-                .map_err(|e| format!("{}: {e}", recording.id))?;
-            heard.texts.push(tyts_speech::text(&words));
+                for piece in pieces {
+                    let words = recognizer
+                        .recognize(&sound[piece], recording.lang, words, *beam)
+                        .map_err(error)?;
+                    heard.texts.push(tyts_speech::text(&words));
+                }
+            }
         }
         Ok(heard)
     }

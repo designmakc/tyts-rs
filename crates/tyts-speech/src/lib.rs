@@ -1,11 +1,13 @@
 //! Speech to text through tinyasr. The rest of Tyts never names tinyasr itself.
 
 mod language;
+mod phrase;
 mod recognizer;
 
 use std::fmt;
 
 pub use language::LanguageGuess;
+pub use phrase::{Piece, Speech};
 pub use recognizer::Recognizer;
 
 /// Samples per second of all sound here: mono, `f32` in [-1, 1].

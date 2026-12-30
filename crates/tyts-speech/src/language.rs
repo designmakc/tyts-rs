@@ -8,7 +8,7 @@ use crate::{RATE, SpeechError, VAD_FILE};
 const MODEL_FILE: &str = "tinylid.bin";
 
 /// The longest piece of speech recognized at once: 30 s.
-const LONGEST: usize = 30 * RATE as usize;
+pub(crate) const LONGEST: usize = 30 * RATE as usize;
 /// A longer one is cut in the quietest place of the last 5 s before that.
 const CUT_WITHIN: usize = 5 * RATE as usize;
 /// How much sound is weighed to find that place: 0.1 s, longer than the gaps inside a word.

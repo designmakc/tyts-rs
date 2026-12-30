@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tyts_core::Lang;
-use tyts_speech::{LanguageGuess, RATE, Recognizer, SpeechError};
+use tyts_speech::{LanguageGuess, RATE, Recognizer, Speech, SpeechError};
 
 fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
@@ -20,6 +20,11 @@ fn recognizer() -> &'static Recognizer {
 fn language_guess() -> &'static LanguageGuess {
     static G: OnceLock<LanguageGuess> = OnceLock::new();
     G.get_or_init(|| LanguageGuess::load(&models()).unwrap())
+}
+
+fn speech() -> &'static Speech {
+    static S: OnceLock<Speech> = OnceLock::new();
+    S.get_or_init(|| Speech::load(&models(), 4).unwrap())
 }
 
 fn seconds(s: usize) -> usize {
@@ -74,7 +79,7 @@ fn samples(wav: &[u8]) -> Vec<f32> {
 fn silence_gives_no_words() {
     let silence = vec![0.0; seconds(2)];
     let words = recognizer().recognize(&silence, Lang::Ru, &[], 4).unwrap();
-    assert_eq!(words, []);
+    assert!(words.is_empty());
     assert_eq!(language_guess().guess(&silence, &Lang::ALL), None);
 }
 
@@ -82,9 +87,9 @@ fn silence_gives_no_words() {
 #[ignore = "needs the downloaded models"]
 fn empty_sound_gives_no_words() {
     let words = recognizer().recognize(&[], Lang::Ru, &[], 4).unwrap();
-    assert_eq!(words, []);
+    assert!(words.is_empty());
     assert_eq!(language_guess().guess(&[], &Lang::ALL), None);
-    assert_eq!(language_guess().pieces(&[]), []);
+    assert!(language_guess().pieces(&[]).is_empty());
 }
 
 #[test]
@@ -138,7 +143,61 @@ fn pieces_stay_under_30_seconds() {
     );
     assert!(pieces.last().unwrap().end <= sound.len());
 
-    assert_eq!(language_guess().pieces(&vec![0.0; seconds(2)]), []);
+    assert!(language_guess().pieces(&vec![0.0; seconds(2)]).is_empty());
+}
+
+#[test]
+#[ignore = "needs the downloaded models"]
+#[cfg(target_os = "macos")]
+fn a_long_phrase_keeps_the_time_of_its_words() {
+    let phrase = spoken("long", "Сегодня хорошая погода, и мы идём гулять в парк");
+    let mut sound = Vec::new();
+    while sound.len() < seconds(35) {
+        sound.extend_from_slice(&phrase);
+        sound.extend(std::iter::repeat_n(0.0, seconds(1)));
+    }
+    let pieces = speech().phrase(&sound, &Lang::ALL, &[]).unwrap();
+    assert!(pieces.len() > 1, "{pieces:?}");
+    let words: Vec<_> = pieces.iter().flat_map(|p| &p.words).collect();
+    assert!(
+        words.windows(2).all(|w| w[0].start <= w[1].start),
+        "{words:?}"
+    );
+    let length = sound.len() as f32 / RATE as f32;
+    assert!(
+        words
+            .iter()
+            .all(|w| 0.0 <= w.start && w.start <= w.end && w.end <= length + 0.1),
+        "{words:?}"
+    );
+    // The last repetition is heard where it was said, not at the start of its piece.
+    assert!(words.last().unwrap().end > length - 5.0, "{words:?}");
+}
+
+#[test]
+#[ignore = "needs the downloaded models"]
+#[cfg(target_os = "macos")]
+fn a_phrase_is_only_in_a_language_of_the_person() {
+    let sound = spoken("among", "Сегодня хорошая погода");
+    for among in [&[Lang::En][..], &[Lang::Uk], &[Lang::En, Lang::Uk]] {
+        for piece in speech().phrase(&sound, among, &[]).unwrap() {
+            assert!(among.contains(&piece.lang), "{among:?}: {piece:?}");
+        }
+    }
+    let pieces = speech()
+        .phrase(&sound, &[Lang::Ru, Lang::Uk, Lang::En], &[])
+        .unwrap();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].lang, Lang::Ru);
+    assert!(speech().phrase(&sound, &[], &[]).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the downloaded models"]
+fn a_silent_phrase_has_no_pieces() {
+    for sound in [vec![], vec![0.0; seconds(2)], vec![0.0; seconds(31)]] {
+        assert!(speech().phrase(&sound, &Lang::ALL, &[]).unwrap().is_empty());
+    }
 }
 
 #[test]
