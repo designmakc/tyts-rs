@@ -102,13 +102,13 @@ impl Typist {
     pub fn field(&mut self, ask: u32, answer: Field, at_ms: u64) -> Vec<Do>;
     pub fn converted(&mut self, to: Option<u16>, selected: bool, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
     pub fn due(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;
-    pub fn pressed(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                  // Press целиком в потоке ввода: HookEvent::Typed
+    pub fn pressed(&mut self, at_ms: u64) -> Vec<Do>;                  // Press целиком в потоке ввода: HookEvent::Typed
     pub fn tick(&mut self, at_ms: u64, desk: &impl Desk) -> Vec<Do>;                      // раз в 100 мс
     pub fn forget(&mut self) -> Vec<Do>;       // перехват начат заново, Tyts на паузе: задержанное вернуть
 }
 ```
 
-`holding()` остаётся `true`, пока не пришёл `pressed()`: иначе нажатие человека обгонит стирание. Нет `pressed()` или `due()` — клавиши отпускаются, в сумме не позже 500 мс. `at_ms` — часы перехвата. У `Do`, `Press`, `Told`, `Learned`, `Known` нет `Debug`: там слова человека. О поле пароля спрашиваем, пока слово набирается; нет ответа «обычное» — не запоминается ничего, даже отпечаток. В программе из `left_out` нет исправления само, переключения и обучения; клавиша исправления работает.
+`holding()` остаётся `true`, пока не пришёл `pressed()`: иначе нажатие человека обгонит стирание. Нет `pressed()` или `due()` — клавиши отпускаются, в сумме не позже 500 мс. Пока отданное раньше не напечатано, новое исправление не решается; метка потеряна — через 5 с. `at_ms` — часы перехвата. У `Do`, `Press`, `Told`, `Learned`, `Known` нет `Debug`: там слова человека. О поле пароля спрашиваем, пока слово набирается; нет ответа «обычное» — не запоминается ничего, даже отпечаток. В программе из `left_out` нет исправления само, переключения и обучения; клавиша исправления работает.
 
 Клавиши самого Tyts распознаёт `Matcher` из `tyts-core`: `Typist` получает только то, что он пропустил, и действия `switch`, `fix`.
 
