@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod badge;
 mod dictation;
 mod keys;
 mod models;
@@ -14,19 +15,22 @@ use std::cell::RefCell;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::winit_030::winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use slint::winit_030::{CustomApplicationHandler, EventResult};
 use slint::{Timer, TimerMode};
 use tyts_core::{PhraseLog, hints, word_entries};
-use tyts_platform::{Access, Permission, access, ask_for_microphone, open_access_settings};
+use tyts_platform::{
+    Access, Permission, access, ask_for_microphone, front_window, open_access_settings,
+};
 
+use badge::{Badge, Seen, Strip};
 use dictation::{Do, Phase, Trouble, keep, keep_and_type};
 use keys::{Action, Heard, Hearing, Keys};
 use single::Start;
 use state::{RECORDING, State};
-use tray::{Pick, Tray};
+use tray::{Look, Pick, Tray};
 use window::{Asked, View, say};
 use worker::{Wanted, Worker};
 
@@ -55,11 +59,16 @@ struct App {
     /// None: the system gave no place for the icon.
     tray: Option<Tray>,
     window: Option<AppWindow>,
+    badge: Badge,
+    strip: Option<Strip>,
+    seen: Seen,
     old_tyts: bool,
     recording: Timer,
     second_tap: Timer,
     second_copy: Timer,
     leaving: Timer,
+    /// Runs while the badge has something to say.
+    looks: Timer,
     _check: Timer,
 }
 
@@ -135,7 +144,8 @@ impl CustomApplicationHandler for KeysAreForTheHook {
 fn select_backend() -> Result<(), slint::PlatformError> {
     let backend = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .with_winit_custom_application_handler(KeysAreForTheHook);
+        .with_winit_custom_application_handler(KeysAreForTheHook)
+        .with_winit_window_attributes_hook(badge::attributes);
     #[cfg(target_os = "macos")]
     let backend = {
         use slint::winit_030::winit::platform::macos::{
@@ -176,11 +186,15 @@ impl App {
             keys: Keys::new(heard),
             tray,
             window: None,
+            badge: Badge::default(),
+            strip: None,
+            seen: Seen::default(),
             old_tyts: false,
             recording: Timer::default(),
             second_tap: Timer::default(),
             second_copy: Timer::default(),
             leaving: Timer::default(),
+            looks: Timer::default(),
             _check: check,
         }
     }
@@ -218,10 +232,56 @@ impl App {
     /// The keys, the tray and the window after any change.
     fn update(&mut self) {
         self.keys.order(self.state.order());
-        if let Some(tray) = &self.tray {
-            tray.show(self.state.paused, self.state.settings.ui_language);
-        }
+        self.look();
+        self.show_tray();
         self.show();
+    }
+
+    fn show_tray(&self) {
+        let look = match (self.seen.recording, self.state.paused) {
+            (true, _) => Look::Recording,
+            (false, true) => Look::Paused,
+            (false, false) => Look::Usual,
+        };
+        if let Some(tray) = &self.tray {
+            tray.show(look, self.state.settings.ui_language);
+        }
+    }
+
+    fn look_again(&mut self) {
+        let phase = self.state.dictation.phase();
+        self.badge.hear(phase, self.worker.level());
+        let recorded = self.seen.recording;
+        self.look();
+        if self.seen.recording != recorded {
+            self.show_tray();
+        }
+    }
+
+    /// The badge, as it should be now.
+    fn look(&mut self) {
+        let phase = self.state.dictation.phase();
+        let now = Instant::now();
+        let wanted = self.state.settings.dictation_badge;
+        self.seen = self.badge.look(phase, wanted, now);
+        if self.state.dictation.leaving() || !self.badge.busy(phase) {
+            self.strip = None;
+            return self.looks.stop();
+        }
+        if !self.looks.running() {
+            self.looks
+                .start(TimerMode::Repeated, badge::TICK, || later(App::look_again));
+        }
+        Strip::ready(&mut self.strip, self.seen.face, wanted);
+        let (Some(strip), Some(face)) = (&mut self.strip, self.seen.face) else {
+            return;
+        };
+        strip.say(&self.badge, face, &self.state.settings, now);
+        let settings = self.window.as_ref().filter(|ui| window::has_keyboard(ui));
+        if strip.show(front_window) {
+            // A Mac gives the keyboard to a window that is shown, if Tyts is in front.
+            settings.inspect(|ui| window::take_keyboard(ui));
+        }
     }
 
     fn show(&self) {
@@ -321,7 +381,10 @@ impl App {
         if ask {
             ask_for_microphone(|allowed| {
                 if !allowed {
-                    later(|app| app.perform(vec![Do::Say(Trouble::MicrophoneDenied)]));
+                    later(|app| {
+                        app.perform(vec![Do::Say(Trouble::MicrophoneDenied)]);
+                        app.update();
+                    });
                 }
             });
         }
@@ -353,7 +416,10 @@ impl App {
                         eprintln!("tyts: {:?}", Trouble::NotKept);
                     }
                 }
-                Do::Say(trouble) => eprintln!("tyts: {trouble:?}"),
+                Do::Say(trouble) => {
+                    eprintln!("tyts: {trouble:?}");
+                    self.badge.tell(trouble);
+                }
                 Do::Quit => {
                     let _ = slint::quit_event_loop();
                 }

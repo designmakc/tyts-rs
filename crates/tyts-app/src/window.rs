@@ -88,6 +88,14 @@ pub fn bring_forward(ui: &AppWindow, theme: Theme) {
         #[allow(deprecated)]
         objc2_app_kit::NSApplication::sharedApplication(main).activateIgnoringOtherApps(true);
     }
+    take_keyboard(ui);
+}
+
+pub fn has_keyboard(ui: &AppWindow) -> bool {
+    ui.window().with_winit_window(|w| w.has_focus()) == Some(true)
+}
+
+pub fn take_keyboard(ui: &AppWindow) {
     ui.window().with_winit_window(|w| w.focus_window());
 }
 
@@ -118,9 +126,8 @@ pub fn show(ui: &AppWindow, view: &View) {
         .position(|l| *l == lang)
         .unwrap_or_default();
     ui.global::<T>().set_lang(index as i32);
-    let choice = THEMES.iter().find(|t| t.0 == settings.theme);
     ui.global::<crate::Theme>()
-        .set_choice(choice.map_or(ThemeChoice::System, |t| t.1));
+        .set_choice(theme_choice(settings.theme));
     ui.set_native_names(model(
         native_codes().map(|code| SharedString::from(say(&format!("{NATIVE}{code}"), lang))),
     ));
@@ -144,6 +151,11 @@ const THEMES: [(Theme, ThemeChoice); 3] = [
     (Theme::Light, ThemeChoice::Light),
     (Theme::Dark, ThemeChoice::Dark),
 ];
+
+pub fn theme_choice(theme: Theme) -> ThemeChoice {
+    let choice = THEMES.iter().find(|t| t.0 == theme);
+    choice.map_or(ThemeChoice::System, |t| t.1)
+}
 
 const NATIVE: &str = "lang.";
 
@@ -234,6 +246,9 @@ fn notices(view: &View) -> Vec<NoticeLine> {
 }
 
 #[cfg(test)]
+pub use tests::{draw_to_memory, save as save_picture, size_in_memory};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -255,6 +270,19 @@ mod tests {
         }
     }
 
+    /// For the one window of a test.
+    pub fn draw_to_memory() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(NoScreen(window))).unwrap();
+    }
+
+    pub fn size_in_memory(window: &slint::Window, width: u32, height: u32) {
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        window.set_size(PhysicalSize::new(width * 2, height * 2));
+        let size = LogicalSize::new(width as f32, height as f32);
+        window.dispatch_event(WindowEvent::Resized { size });
+    }
+
     struct Desk {
         ui: AppWindow,
         state: State,
@@ -265,17 +293,11 @@ mod tests {
 
     impl Desk {
         fn new(width: u32, height: u32) -> Desk {
-            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-            slint::platform::set_platform(Box::new(NoScreen(window))).unwrap();
+            draw_to_memory();
             let asked = Rc::new(RefCell::new(Vec::new()));
             let asks = asked.clone();
             let ui = create(move |a| asks.borrow_mut().push(a)).unwrap();
-            ui.window()
-                .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
-            ui.window()
-                .set_size(PhysicalSize::new(width * 2, height * 2));
-            let size = LogicalSize::new(width as f32, height as f32);
-            ui.window().dispatch_event(WindowEvent::Resized { size });
+            size_in_memory(ui.window(), width, height);
             ui.window()
                 .dispatch_event(WindowEvent::WindowActiveChanged(true));
             ui.show().unwrap();
@@ -364,7 +386,7 @@ mod tests {
             .flat_map(|y| (5..860).step_by(20).map(move |x| (x, y)))
     }
 
-    fn save(picture: &SharedPixelBuffer<Rgba8Pixel>, file: &Path) {
+    pub fn save(picture: &SharedPixelBuffer<Rgba8Pixel>, file: &Path) {
         let out = fs::File::create(file).unwrap();
         let mut png = png::Encoder::new(out, picture.width(), picture.height());
         png.set_color(png::ColorType::Rgba);

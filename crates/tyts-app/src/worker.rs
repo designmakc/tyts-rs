@@ -2,7 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,7 @@ type Recognize<S> = Box<dyn FnMut(&S, &[f32], &Wanted) -> Result<String, Trouble
 struct Parts<M, S> {
     open: Box<dyn FnMut() -> Result<M, Trouble> + Send>,
     ended: fn(&M) -> bool,
+    level: fn(&M) -> f32,
     finish: fn(M) -> Vec<f32>,
     load: fn() -> Result<S, Trouble>,
     recognize: Recognize<S>,
@@ -66,6 +67,8 @@ pub struct Worker {
     orders: Option<Sender<Order>>,
     /// The phrase the person is waiting for. What concerns another is thrown away.
     current: Arc<AtomicU64>,
+    /// The bits of an f32: how loud it is now, 0 when nothing is recorded.
+    level: Arc<AtomicU32>,
     /// Ends with the thread.
     alive: Receiver<()>,
 }
@@ -76,11 +79,15 @@ impl Worker {
         #[cfg(debug_assertions)]
         if let Some(file) = std::env::var_os("TYTS_RS_SOUND") {
             let open = move || sound_of(&file).ok_or(Trouble::NoMicrophone);
-            return Worker::with(parts(open, |_| false, |sound| sound), REST, tell);
+            return Worker::with(parts(open, |_| false, |_| 0.3, |sound| sound), REST, tell);
         }
         let open = || Microphone::start(LIMIT).map_err(no_microphone);
         let ended = |m: &Microphone| m.ended().is_some();
-        Worker::with(parts(open, ended, Microphone::finish), REST, tell)
+        Worker::with(
+            parts(open, ended, Microphone::level, Microphone::finish),
+            REST,
+            tell,
+        )
     }
 
     /// `rest`: how long the models stay without a phrase.
@@ -93,6 +100,8 @@ impl Worker {
         let (living, alive) = channel();
         let current = Arc::<AtomicU64>::default();
         let phrase = Arc::clone(&current);
+        let level = Arc::<AtomicU32>::default();
+        let loud = Arc::clone(&level);
         thread::spawn(move || {
             // Declared first, dropped last: after the clipboard is given back.
             let _living: Sender<()> = living;
@@ -102,6 +111,7 @@ impl Worker {
                 used: Instant::now(),
                 microphone: None,
                 current: phrase,
+                level: loud,
                 tell,
             }
             .work(&receiver, rest);
@@ -109,8 +119,14 @@ impl Worker {
         Worker {
             orders: Some(orders),
             current,
+            level,
             alive,
         }
+    }
+
+    /// How loud the microphone hears now, 0 to 1.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// Starts a phrase.
@@ -200,6 +216,7 @@ struct Desk<M, S, T> {
     used: Instant,
     microphone: Option<Open<M>>,
     current: Arc<AtomicU64>,
+    level: Arc<AtomicU32>,
     tell: T,
 }
 
@@ -213,6 +230,10 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
             } else {
                 orders.recv_timeout(rest.saturating_sub(self.used.elapsed()))
             };
+            if order.is_ok() {
+                // No order leaves the recording going on.
+                self.hears(0.0);
+            }
             match order {
                 Ok(Order::Open(phrase)) => self.open(phrase),
                 Ok(Order::Finish(phrase, wanted)) => self.finish(phrase, &wanted),
@@ -226,6 +247,10 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    fn hears(&self, level: f32) {
+        self.level.store(level.to_bits(), Ordering::Relaxed);
     }
 
     fn gone(&self, phrase: u64) -> bool {
@@ -274,6 +299,8 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
             open.ended = true;
             (self.tell)(open.phrase, Told::Ended);
         }
+        let level = self.microphone.as_ref();
+        self.hears(level.map_or(0.0, |open| (self.parts.level)(&open.microphone)));
     }
 
     fn finish(&mut self, phrase: u64, wanted: &Wanted) {
@@ -310,12 +337,14 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
 fn parts<M>(
     open: impl FnMut() -> Result<M, Trouble> + Send + 'static,
     ended: fn(&M) -> bool,
+    level: fn(&M) -> f32,
     finish: fn(M) -> Vec<f32>,
 ) -> Parts<M, Speech> {
     let mut paster = None;
     Parts {
         open: Box::new(open),
         ended,
+        level,
         finish,
         load,
         recognize: Box::new(recognize),
@@ -423,6 +452,7 @@ mod tests {
             let parts = Parts {
                 open: Box::new(move || opened.recv().unwrap()),
                 ended: |m: &Mic| m.ended.load(Ordering::SeqCst),
+                level: |_| 0.5,
                 finish: |mut m| std::mem::take(&mut m.sound),
                 load,
                 recognize: Box::new(move |_, sound, _| Ok(recognize(sound))),
@@ -545,6 +575,28 @@ mod tests {
     }
 
     #[test]
+    fn the_level_is_told_while_recording_only() {
+        let (go, wait) = channel();
+        let d = Bench::new(LONG, || Ok(()), move |_| wait.recv().unwrap());
+        d.opens.send(Ok(d.mic(&Arc::default()))).unwrap();
+        assert_eq!(d.worker.level(), 0.0);
+        d.worker.open();
+        assert_eq!(d.hear(), Told::Opened);
+        let becomes = |level: f32| {
+            let by = Instant::now() + WAIT;
+            while d.worker.level() != level {
+                assert!(Instant::now() < by, "it never becomes {level}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        becomes(0.5);
+        d.worker.finish(wanted());
+        // Already while the words are looked for.
+        becomes(0.0);
+        go.send(String::new()).unwrap();
+    }
+
+    #[test]
     fn a_microphone_that_does_not_open_is_told() {
         let d = Bench::new(LONG, || Ok(()), |_| String::new());
         d.opens.send(Err(Trouble::MicrophoneSilent)).unwrap();
@@ -640,6 +692,7 @@ mod tests {
         let parts = Parts {
             open: Box::new(|| Ok(())),
             ended: |_| false,
+            level: |_| 0.0,
             finish: |_| vec![],
             load: || Ok(()),
             recognize: Box::new(|_, _, _| Ok(String::new())),
@@ -668,9 +721,13 @@ mod tests {
         // The header of the file is a click too short to matter.
         let open = move || sound_of(file.as_os_str()).ok_or(Trouble::NoMicrophone);
         let (tell, told) = channel();
-        let worker = Worker::with(parts(open, |_| false, |s| s), LONG, move |_, what| {
-            tell.send(what).unwrap();
-        });
+        let worker = Worker::with(
+            parts(open, |_| false, |_| 0.0, |s| s),
+            LONG,
+            move |_, what| {
+                tell.send(what).unwrap();
+            },
+        );
         for _ in 0..2 {
             worker.open();
             assert_eq!(told.recv_timeout(WAIT).unwrap(), Told::Opened);

@@ -31,6 +31,21 @@ impl Pick {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Usual,
+    Paused,
+    /// A red dot.
+    Recording,
+}
+
+impl Look {
+    #[cfg(target_os = "macos")]
+    fn is_template(self) -> bool {
+        self != Look::Recording
+    }
+}
+
 pub struct Tray {
     icon: TrayIcon,
     open: MenuItem,
@@ -60,7 +75,8 @@ impl Tray {
         })
     }
 
-    pub fn show(&self, paused: bool, lang: Lang) {
+    pub fn show(&self, look: Look, lang: Lang) {
+        let paused = look == Look::Paused;
         self.open.set_text(say("tray.open", lang));
         self.pause.set_text(if paused {
             say("tray.resume", lang)
@@ -68,29 +84,32 @@ impl Tray {
             say("tray.pause", lang)
         });
         self.quit.set_text(say("tray.quit", lang));
-        let tip = if paused {
-            say("tray.tipPaused", lang)
-        } else {
-            say("app.name", lang)
+        let tip = match look {
+            Look::Usual => say("app.name", lang),
+            Look::Paused => say("tray.tipPaused", lang),
+            Look::Recording => say("tray.tipRecording", lang),
         };
         // Without its picture or its tip the menu still works.
         let _ = self.icon.set_tooltip(Some(tip));
-        if let Some(picture) = picture(paused, dark_taskbar()) {
+        if let Some(picture) = picture(look, dark_taskbar()) {
             // A Mac paints a template itself, to suit the menu bar over any wallpaper.
             #[cfg(target_os = "macos")]
-            let _ = self.icon.set_icon_templated(Some(picture));
-            #[cfg(not(target_os = "macos"))]
+            if look.is_template() {
+                let _ = self.icon.set_icon_templated(Some(picture));
+                return;
+            }
             let _ = self.icon.set_icon(Some(picture));
         }
     }
 }
 
-fn picture(paused: bool, dark: bool) -> Option<Icon> {
-    let png: &[u8] = match (dark, paused) {
-        (true, false) => include_bytes!("../assets/tray/tray-dark.png"),
-        (true, true) => include_bytes!("../assets/tray/tray-dark-paused.png"),
-        (false, false) => include_bytes!("../assets/tray/tray-light.png"),
-        (false, true) => include_bytes!("../assets/tray/tray-light-paused.png"),
+fn picture(look: Look, dark: bool) -> Option<Icon> {
+    let png: &[u8] = match (look, dark) {
+        (Look::Usual, true) => include_bytes!("../assets/tray/tray-dark.png"),
+        (Look::Paused, true) => include_bytes!("../assets/tray/tray-dark-paused.png"),
+        (Look::Usual, false) => include_bytes!("../assets/tray/tray-light.png"),
+        (Look::Paused, false) => include_bytes!("../assets/tray/tray-light-paused.png"),
+        (Look::Recording, _) => include_bytes!("../assets/tray/tray-recording.png"),
     };
     let mut reader = png::Decoder::new(std::io::Cursor::new(png))
         .read_info()
@@ -123,11 +142,18 @@ mod tests {
 
     #[test]
     fn every_picture_can_be_drawn() {
-        for paused in [false, true] {
+        for look in [Look::Usual, Look::Paused, Look::Recording] {
             for dark in [false, true] {
-                assert!(picture(paused, dark).is_some());
+                assert!(picture(look, dark).is_some());
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_red_dot_keeps_its_color_on_a_mac() {
+        assert!(Look::Usual.is_template() && Look::Paused.is_template());
+        assert!(!Look::Recording.is_template());
     }
 
     #[test]
