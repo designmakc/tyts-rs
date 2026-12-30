@@ -89,6 +89,7 @@ pub struct Draft { pub words: [Vec<Said>; 2], pub done: [f64; 2], pub skipped: u
 pub struct Said { pub word: String, pub start: f64, pub end: f64 }
 pub struct Line { pub who: Track, pub start: f64, pub end: f64, pub text: String, pub edited: bool }
 pub fn meeting(mine: Vec<Said>, theirs: Vec<Said>) -> Vec<Line>;                           // drop_echo, group, по времени
+pub fn solo(words: Vec<Said>) -> Vec<Line>;                                                // файл и заметка: одна дорожка, без drop_echo
 // export.rs
 pub enum Format { Txt, Md, Srt, Vtt, Docx, Json }
 pub fn render(call: &Call, lines: &[Line], notes: &str, format: Format, lang: Lang) -> Vec<u8>;
