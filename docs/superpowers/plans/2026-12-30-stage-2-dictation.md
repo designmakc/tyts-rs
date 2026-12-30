@@ -47,7 +47,7 @@
 
 ### Задача 2.1. Слова, исправления, журнал фраз (logic)
 
-**Файлы:** создать `crates/tyts-core/src/{words,corrections,worddiff,phraselog,oldtyts}.rs`; изменить `settings.rs`, `lib.rs`, `phrases.rs`, `Cargo.toml` (jiff, regex).
+**Файлы:** создать `crates/tyts-core/src/{words,corrections,worddiff,phraselog,oldtyts,files}.rs`; изменить `settings.rs`, `lib.rs`, `phrases.rs`, `Cargo.toml` (jiff, regex).
 
 **Interfaces — даёт:**
 
@@ -61,6 +61,7 @@ pub corrections: Vec<Correction>,
 
 pub struct WordEntry { pub word: String, pub heard: Vec<String> }
 pub fn word_entries(s: &Settings) -> Vec<WordEntry>;           // свои, затем имена из исправлений
+pub fn add_word(list: &mut Vec<String>, word: &str, heard: &str) -> bool; // прежняя строка с этим словом заменяется; false: слова нет или список полон
 pub fn hints(entries: &[WordEntry]) -> Vec<&str>;              // не больше 64, свои первыми
 pub fn spell(text: &str, entries: &[WordEntry]) -> String;     // «тиц» → «Tyts», «TYTS» → «Tyts»
 
@@ -87,7 +88,7 @@ pub fn take_over(s: &mut Settings, old: OldWords) -> usize;    // сколько
 ```
 
 - [ ] **Шаг 1.** Перенести все случаи `vocabulary.test.ts`, `corrections.test.ts`, `worddiff.test.ts`, `dictationlog.test.ts`, из `engine/tests/test_vocab.py` — случаи `correct` с написанием и услышанным, без похожих по буквам.
-- [ ] **Шаг 2.** Свои тесты: `add` при ошибке записи возвращает ошибку, а фраза остаётся в `list`; испорченный `dictation.json` сохраняется рядом как `.broken`; запись через `.new` и переименование; 201-я фраза и фраза старше 30 дней уходят; `take_over` дважды добавляет один раз; `old_words` не меняет ни одного байта и времени в папке старого Tyts; `{"vocabulary": 5}` портит только это поле.
+- [ ] **Шаг 2.** Свои тесты: `add` при ошибке записи возвращает ошибку, а фраза остаётся в `list`; испорченный `dictation.json` сохраняется рядом как `.broken`; «Очистить» удаляет и `.broken`, сам он живёт не дольше 30 дней; журнал, который не прочитался, но цел, не затирается; запись через `.new` и переименование; 201-я фраза и фраза старше 30 дней уходят; `take_over` дважды добавляет один раз; `old_words` не меняет ни одного байта и времени в папке старого Tyts; `{"vocabulary": 5}` портит только это поле.
 - [ ] **Шаг 3.** Фразы страницы «Диктовка», значка и ошибок на трёх языках — из `dict.*` и `dictate.*` старого Tyts, без движка и загрузки модели.
 - [ ] **Шаг 4.** Падают → написать → `cargo test -p tyts-core` проходит. Коммит `core: words, corrections and the phrase log`.
 
