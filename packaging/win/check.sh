@@ -1,0 +1,49 @@
+#!/bin/sh
+# Installs, starts and uninstalls Tyts: ./packaging/win/check.sh release/Tyts-RS-….exe
+# For CI: it refuses to run where Tyts RS is installed or has data.
+set -eu
+cd "$(dirname "$0")/../.."
+fail() { echo "check: $1" >&2; exit 1; }
+[ -f "${1:-}" ] || fail "no installer: ${1:-name one}"
+# Git Bash would take /S and /v for paths.
+export MSYS_NO_PATHCONV=1
+folder="$(cygpath "$LOCALAPPDATA")/Programs/Tyts RS"
+data="$(cygpath "$APPDATA")/Tyts RS"
+shortcut="$(cygpath "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Tyts RS.lnk"
+listed='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tyts.rs'
+[ ! -e "$folder" ] && [ ! -e "$data" ] || fail "Tyts RS is on this computer already"
+
+"$1" /S || fail "the installer failed"
+for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
+  cmp -s "models/$model" "$folder/models/$model" || fail "$model differs or is missing"
+done
+for file in tyts.exe tyts.ico LICENSE NOTICE Inter-OFL.txt JetBrainsMono-OFL.txt uninstall.exe; do
+  [ -s "$folder/$file" ] || fail "no $file"
+done
+[ -e "$shortcut" ] || fail "no shortcut in the Start menu"
+reg query "$listed" /v DisplayVersion >/dev/null || fail "not listed among the installed apps"
+if grep -aqi 'vcruntime140\|msvcp140' "$folder/tyts.exe"; then fail "needs the Visual C++ Runtime"; fi
+
+mkdir "$data"
+echo '{}' > "$data/settings.json"
+"$folder/tyts.exe" & pid=$!
+sleep 5
+kill -0 "$pid" 2>/dev/null || fail "Tyts did not stay running"
+[ -e "$data/tyts.lock" ] || fail "Tyts did not take its data folder"
+if "$1" /S; then fail "installed over a running Tyts"; fi
+taskkill /F /IM tyts.exe >/dev/null
+wait "$pid" || true
+sleep 1
+"$1" /S || fail "did not install over itself"
+
+echo mine > "$folder/mine.txt"
+# "_?=" keeps the uninstaller in place, so that it can be waited for; then it cannot delete itself.
+"$folder/uninstall.exe" /S "_?=$(cygpath -w "$folder")" || fail "the uninstaller failed"
+rm -f "$folder/uninstall.exe"
+[ "$(ls -A "$folder")" = mine.txt ] || fail "left behind: $(ls -A "$folder")"
+[ ! -e "$shortcut" ] || fail "the shortcut is left"
+if reg query "$listed" >/dev/null 2>&1; then fail "still listed among the installed apps"; fi
+[ -s "$data/settings.json" ] || fail "the data folder is gone"
+rm -r "$folder" "$data"
+
+echo "ok: $1, $(($(stat -c %s "$1") / 1000000)) MB"

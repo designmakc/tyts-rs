@@ -1,0 +1,22 @@
+#!/bin/sh
+# Builds release/Tyts-RS-<version>-x64-setup.exe, in Git Bash on Windows with NSIS 3.
+# The models must be there: ./scripts/fetch-models.sh
+set -eu
+cd "$(dirname "$0")/../.."
+for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
+  [ -s "models/$model" ] || { echo "no models/$model: run ./scripts/fetch-models.sh" >&2; exit 1; }
+done
+makensis=$(command -v makensis || echo "/c/Program Files (x86)/NSIS/makensis.exe")
+
+# The C library goes inside: a clean Windows has no Visual C++ Runtime, and Tyts would not start.
+export RUSTFLAGS="-C target-feature=+crt-static"
+target=x86_64-pc-windows-msvc
+cargo build --release --locked -p tyts-app --target "$target"
+version=$(cargo pkgid -p tyts-app | sed 's/.*[#@]//')
+
+mkdir -p release
+# The script finds its files from its own folder; "-D" and not "/D", which Git Bash takes for a path.
+cd packaging/win
+program="${CARGO_TARGET_DIR:-../../target}/$target/release/tyts.exe"
+"$makensis" -V2 -WX -INPUTCHARSET UTF8 "-DVERSION=$version" "-DPROGRAM=$program" "-DOUTPUT=../../release/Tyts-RS-$version-x64-setup.exe" installer.nsi
+echo "release/Tyts-RS-$version-x64-setup.exe"
