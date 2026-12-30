@@ -849,11 +849,42 @@ mod tests {
         }
     }
 
-    /// Whether a hook heard F24 and the side button, each let go too.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    /// What a hook heard of F24 and of the side button.
+    #[derive(Clone, Copy, Debug, Default)]
     struct Told {
-        key: bool,
-        button: bool,
+        key_down: bool,
+        key_up: bool,
+        button_down: bool,
+        button_up: bool,
+    }
+
+    impl Told {
+        fn hear(&mut self, event: HookEvent) {
+            let HookEvent::Input { input, .. } = event else {
+                return;
+            };
+            match input {
+                Input::Key {
+                    vk: F24,
+                    down: true,
+                } => self.key_down = true,
+                Input::Key {
+                    vk: F24,
+                    down: false,
+                } => self.key_up = true,
+                Input::Mouse { down: true, .. } => self.button_down = true,
+                Input::Mouse { down: false, .. } => self.button_up = true,
+                _ => {}
+            }
+        }
+
+        fn key(self) -> (bool, bool) {
+            (self.key_down, self.key_up)
+        }
+
+        fn all(self) -> bool {
+            self.key_down && self.key_up && self.button_down && self.button_up
+        }
     }
 
     /// Presses both once and tells what each hook heard of them.
@@ -868,18 +899,9 @@ mod tests {
         let mut told = [Told::default(); N];
         pump(Duration::from_secs(1), || {
             for (told, hears) in told.iter_mut().zip(hooks) {
-                for event in hears.try_iter() {
-                    told.key |= is_f24(event, false);
-                    told.button |= matches!(
-                        event,
-                        HookEvent::Input {
-                            input: Input::Mouse { down: false, .. },
-                            ..
-                        }
-                    );
-                }
+                hears.try_iter().for_each(|e| told.hear(e));
             }
-            told.iter().all(|t| t.key && t.button)
+            told.iter().all(|t| t.all())
         });
         assert!(front.is_in_front(), "the test's window lost its place");
         told
@@ -921,10 +943,11 @@ mod tests {
             "RAW INPUT, the hook set before it and the one set during it:\n\
              \x20 before: {before:?}\n  during: {during:?}\n  after:  {after:?}"
         );
-        let keys = |told: [Told; 2]| told.map(|t| t.key);
+        let keys = |told: [Told; 2]| told.map(Told::key);
+        let (heard, silent) = ((true, true), (false, false));
         assert_eq!(
-            (before.key, keys(during), keys(after)),
-            (true, [false; 2], [true; 2])
+            (before.key(), keys(during), keys(after)),
+            (heard, [silent; 2], [heard; 2])
         );
     }
 }
