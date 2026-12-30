@@ -165,7 +165,7 @@ impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub
 
 ```rust
 pub struct Learning { /* learning.json: salt, fixedOnce, alwaysFix, myWords, tally — вид файла как в старом Tyts */ }
-impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<LoadProblem>); pub fn hear(&mut self, told: &Told) -> bool; /* true: слова для Typist изменились */ pub fn known(&self) -> Known; pub fn remove(..); pub fn forget_all(&mut self); pub fn save(&mut self) -> io::Result<()>; }
+impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<LoadProblem>); pub fn hear(&mut self, told: &Told, keep: &mut Vec<String>, today: i64) -> bool; /* true: изменились слова для Typist или keep */ pub fn known(&self) -> Known; pub fn remove(..); pub fn forget_all(&mut self); pub fn save(&mut self) -> io::Result<()>; }
 // settings.rs: switchKey, fixKey, layoutKeys, layouts, autoFix (false), fixTwoCaps, fixCapsLock (true), keepCaps (false), fixOnPause (false), learn (true), keepWords, leftOut, quietFullScreen (true)
 ```
 
@@ -177,7 +177,9 @@ impl Learning { pub fn load(file: PathBuf, today: i64) -> (Learning, Option<Load
 **Файлы:** создать `crates/tyts-app/src/layout.rs`, `ui/layout.slint`; изменить `keys.rs`, `state.rs`, `main.rs`, `window.rs`, `ui/app.slint`, `Cargo.toml`; списки слов в пакетах — `packaging/` (platform, вместе с 3.7).
 
 - В потоке перехвата: `holding(replayed)` → сразу `key()`; иначе `Matcher`; он не ответил `Take` → сначала `key()`, потом действия `Matcher`. На отпускание `key()` может ответить `Take` и вернуть его через `Press`: выполнить.
-- Исправление выдаёт только `due()`, который исполнитель зовёт прямо перед печатью; срок вышел — вместо исправления возвращаются клавиши. Что вернул `due()`, исполнитель делает сразу, раньше остального в очереди. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
+- Исправление выдаёт только `due()`, который исполнитель зовёт прямо перед печатью; срок вышел — вместо исправления возвращаются клавиши. Что вернул `due()`, исполнитель делает сразу, раньше остального в очереди.
+- Печать не вернулась за 2 с: приложение выключает исправление до её возврата и зовёт `forget()`; клавиши идут мимо `Typist`. Тест с замершим исполнителем.
+- `save()` обученного — сразу после `true` от `hear`, иначе раз в 5 с и при выходе. Перенос слов и программ из старого Tyts — по кнопке, с количеством. `Do` исполняет другой поток: печать не должна ждать ответа перехвата, на который сама приходит.
 - Пауза, запись клавиши в окне, `Restarted` → `forget()`: клавиши человека возвращаются.
 - Shift+клавиша исправления сразу после выделения с Shift работает, как в старом Tyts: `Matcher` сверяет модификаторы точно, поэтому привязать и этот вариант. Второе нажатие двойного Ctrl зовёт `unswitch`.
 - Паника в `Typist` не отключает клавиатуру: ввод идёт мимо, исправление выключается до перезапуска, об этом видно в настройках.
