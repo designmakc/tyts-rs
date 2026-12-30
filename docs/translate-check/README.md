@@ -82,11 +82,29 @@ Mac M1, 8 ГБ, macOS 27.3, от сети, энергосбережение вы
 
 ## Как повторить
 
+Подготовка: Node 24, модели старого Tyts в `~/Library/Local/Tyts/models/ru` (только читаются), движок из `./scripts/old-tyts.sh`. Во время замера рядом не должно быть `cargo` и `rustc`: проверяется `pgrep -x cargo` и `pgrep -x rustc` до и после, испорченный прогон повторяется.
+
 ```
-./scripts/old-tyts.sh
+# ответы и плохие файлы
 cargo test -p tyts-translate -- --include-ignored
+
+# время и память, Rust: путь к кэшу абсолютный, «-» — без кэша, both — обе пары
 cargo build --release -p tyts-translate --example probe
-$CARGO_TARGET_DIR/release/examples/probe reference/vendor/bergamot/bergamot.wasm ~/Library/Local/Tyts/models/ru <папка кэша или -> one   # или both
+$CARGO_TARGET_DIR/release/examples/probe reference/vendor/bergamot/bergamot.wasm ~/Library/Local/Tyts/models/ru <кэш> one
+
+# то же для старого движка под Node и его ответы на 40 предложений
+node docs/translate-check/node-probe.mjs one
+node docs/translate-check/node-probe.mjs answers <папка>
+
+# размер программы и память модуля: временная копия крейта, около 3 минут
+./docs/translate-check/variants.sh <новая папка>
+ls -l <новая папка>/bins
+<новая папка>/bins/probe-trace reference/vendor/bergamot/bergamot.wasm ~/Library/Local/Tyts/models/ru <кэш> one
+SPACE=8 <новая папка>/bins/probe-trace ...   # другая настройка workspace
 ```
+
+- Прибавка к размеру — `engine` минус `empty`; доля `icu` и `threads` — `engine` минус `engine-without-…`. Программа `engine-without-threads` нужна только для размера: движок в ней не запустится.
+- `probe-trace` печатает размер памяти модуля и сколько в ней страниц по 16 КБ с данными: после чтения файлов, после создания модели и после первого перевода. Сам подсчёт читает всю память модуля, поэтому общий пик у этой программы выше, 236 МБ; для пика годится только `probe`.
+- Что меняет временная копия, видно в `variants.sh`.
 
 Предложения и ответы старого движка лежат в `crates/tyts-translate/tests/data/`. Предложения сочинены для пробы, текстов человека там нет.
