@@ -37,9 +37,12 @@ sleep 1
 "$1" /S || fail "did not install over itself"
 
 echo mine > "$folder/mine.txt"
-# "_?=" keeps the uninstaller in place, so that it can be waited for; then it cannot delete itself.
-"$folder/uninstall.exe" /S "_?=$(cygpath -w "$folder")" || fail "the uninstaller failed"
-rm -f "$folder/uninstall.exe"
+# The uninstaller goes on from a copy of itself, and the one started here ends at once.
+"$folder/uninstall.exe" /S || fail "the uninstaller failed"
+for _ in $(seq 30); do
+  reg query "$listed" >/dev/null 2>&1 || break
+  sleep 1
+done
 [ "$(ls -A "$folder")" = mine.txt ] || fail "left behind: $(ls -A "$folder")"
 [ ! -e "$shortcut" ] || fail "the shortcut is left"
 if reg query "$listed" >/dev/null 2>&1; then fail "still listed among the installed apps"; fi

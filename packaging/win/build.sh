@@ -17,7 +17,8 @@ version=$(cargo pkgid -p tyts-app | sed 's/.*[#@]//')
 
 mkdir -p release
 # The script finds its files from its own folder; "-D" and not "/D", which Git Bash takes for a path.
+# NSIS on Windows finds no file by a path with "/".
 cd packaging/win
-program="${CARGO_TARGET_DIR:-../../target}/$target/release/tyts.exe"
+program=$(cygpath -w "${CARGO_TARGET_DIR:-../../target}/$target/release/tyts.exe")
 "$makensis" -V2 -WX -INPUTCHARSET UTF8 "-DVERSION=$version" "-DPROGRAM=$program" "-DOUTPUT=../../release/Tyts-RS-$version-x64-setup.exe" installer.nsi
 echo "release/Tyts-RS-$version-x64-setup.exe"
