@@ -23,6 +23,7 @@ use objc2_foundation::{
 
 use super::keycodes::vk_of;
 use super::paste::{Seen, screens, windows};
+use super::screens::below_the_cameras;
 use crate::SystemKeyboard;
 use crate::keyboards::{Latest, language, typed};
 
@@ -180,6 +181,8 @@ pub fn keyboards() -> Vec<SystemKeyboard> {
 struct Known {
     front: Latest<(i32, String)>,
     keyboard: Latest<Option<String>>,
+    /// Asked again with each program that comes to the front: a screen may have been plugged in.
+    below_the_cameras: Latest<Vec<CGRect>>,
     full_screen: AtomicBool,
 }
 
@@ -192,6 +195,9 @@ impl Known {
             let name = name.map_or(String::new(), |name| name.to_string().to_lowercase());
             (app.processIdentifier(), name)
         }));
+        if let Some(main) = MainThreadMarker::new() {
+            self.below_the_cameras.set(below_the_cameras(main));
+        }
     }
 
     fn look_at_keyboard(&self, main: MainThreadMarker) {
@@ -210,6 +216,7 @@ impl Desktop {
         let known = Arc::new(Known {
             front: Latest::new((0, String::new())),
             keyboard: Latest::new(None),
+            below_the_cameras: Latest::new(vec![]),
             full_screen: AtomicBool::new(false),
         });
         let watching = MainThreadMarker::new().map(|main| {
@@ -273,7 +280,8 @@ impl Desktop {
 /// Until the `Desktop` is gone.
 fn watch_the_screen(known: &Known, looks: &Receiver<()>) {
     loop {
-        let screens: Vec<_> = screens().into_iter().map(|(bounds, _)| bounds).collect();
+        let mut screens = screens();
+        screens.extend(known.below_the_cameras.get());
         let pid = known.front.get().0.into();
         let fills = fills_a_screen(&windows(), &screens, pid);
         known.full_screen.store(fills, Ordering::Relaxed);
@@ -283,7 +291,8 @@ fn watch_the_screen(known: &Known, looks: &Receiver<()>) {
     }
 }
 
-/// Whether the program has a window as large as a whole screen, the menu bar's place too.
+/// Whether the program has a window as large as a whole screen, the menu bar's place too; on one
+/// with a camera, as large as the part below it.
 fn fills_a_screen(windows: &[Seen], screens: &[CGRect], pid: i64) -> bool {
     let mut own = windows.iter().filter(|w| w.pid == pid && w.layer == 0);
     own.any(|w| screens.contains(&w.bounds))
@@ -422,6 +431,13 @@ mod tests {
         assert!(!fills(window(7, 0, rect(0., 25., 1440., 875.))));
         assert!(!fills(window(8, 0, screens[0])));
         assert!(!fills(window(7, 20, screens[0])));
+        // A screen with a camera: the part below it comes beside the whole one. Under a menu bar
+        // that is taller than the camera is no full screen.
+        let below = rect(0., 32., 1512., 950.);
+        let screens = [rect(0., 0., 1512., 982.), below];
+        let fills = |bounds| fills_a_screen(&[window(7, 0, bounds)], &screens, 7);
+        assert!(fills(screens[0]) && fills(below));
+        assert!(!fills(rect(0., 37., 1512., 945.)));
     }
 
     /// The system would end the program.

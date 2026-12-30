@@ -128,12 +128,10 @@ mod front {
         let mut b = CGRect::default();
         // SAFETY: the dictionary is the one the system made of a CGRect; `b` outlives the call.
         unsafe { CGRectMakeWithDictionaryRepresentation(Some(&place), &mut b) }.then_some(())?;
-        // The scale of the screen is not known here: it is the same for all four.
-        let scale = f64::from(rect.width) / b.size.width;
-        let same = |points: f64, pixels: i32| (points * scale - f64::from(pixels)).abs() <= 1.0;
-        let there = [1.0, 1.5, 2.0, 3.0].contains(&scale)
-            && same(b.origin.x, rect.x)
+        let same = |points: f64, told: i32| (points - f64::from(told)).abs() <= 1.0;
+        let there = same(b.origin.x, rect.x)
             && same(b.origin.y, rect.y)
+            && same(b.size.width, rect.width)
             && same(b.size.height, rect.height);
         let name: CFRetained<CFString> = window.get(name)?.downcast().ok()?;
         (layer == 0 && there).then(|| name.to_string())

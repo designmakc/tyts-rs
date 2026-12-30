@@ -8,6 +8,21 @@ fn main() {}
 fn main() {
     each_layout_types_its_own_characters();
     a_look_takes_no_time_from_the_hook();
+    the_menu_bar_is_no_free_part();
+}
+
+/// On another thread nothing is known of it.
+#[cfg(target_os = "macos")]
+fn the_menu_bar_is_no_free_part() {
+    let screens = tyts_platform::screens();
+    let main = screens[0];
+    assert_eq!((main.bounds.x, main.bounds.y), (0, 0));
+    assert!(main.work.y > 0 && main.work.height < main.bounds.height);
+    for screen in screens {
+        let (all, work) = (screen.bounds, screen.work);
+        assert!(work.x >= all.x && work.x + work.width <= all.x + all.width);
+        assert!(work.y >= all.y && work.y + work.height <= all.y + all.height);
+    }
 }
 
 /// A key without Shift and with it.

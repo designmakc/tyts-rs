@@ -188,7 +188,7 @@ impl Desktop {
             return (number as u64, name);
         }
         let name = file_of(process).unwrap_or_default();
-        self.program.set((number, process, name.clone()));
+        self.program.offer((number, process, name.clone()));
         (number as u64, name)
     }
 

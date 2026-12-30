@@ -1,7 +1,7 @@
 //! The keyboard layouts of the system, the window in front and the layout it types in.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock, TryLockError};
+use std::sync::{Mutex, RwLock, TryLockError};
 
 use crate::sys;
 
@@ -62,6 +62,9 @@ impl Desktop {
 
     /// Whether the program in front fills a screen: a game, a video, a presentation. Known with a
     /// delay of about a second.
+    ///
+    /// On a Mac that keeps the menu bar in full screen, a program in a full-screen Space stands
+    /// under the bar and does not count, as in the old Tyts.
     pub fn full_screen(&self) -> bool {
         self.0.full_screen()
     }
@@ -101,12 +104,32 @@ impl<T: Clone> Latest<T> {
         }
     }
 
+    /// As `set`, for the hook's thread: it does not wait, and the value is not kept while another
+    /// thread sets one or reads the place for it.
+    #[cfg(any(windows, test))]
+    pub fn offer(&self, value: T) {
+        // A lock poisoned by a panic is refused too: then the name is only asked for each time.
+        let Ok(_setting) = self.setting.try_lock() else {
+            return;
+        };
+        let other = 1 - self.now.load(Ordering::Acquire);
+        if let Ok(mut place) = self.places[other].try_write() {
+            *place = value;
+            // Before it is told of: were this thread stopped in between, `get` would go round
+            // and round in the hook. No test can stop it there. In `set` the lock is gone by the
+            // end of the line that writes.
+            drop(place);
+            self.now.store(other, Ordering::Release);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub fn set(&self, value: T) {
-        let _setting = self.setting.lock().unwrap_or_else(PoisonError::into_inner);
+        let _setting = self.setting.lock().unwrap_or_else(|e| e.into_inner());
         let other = 1 - self.now.load(Ordering::Acquire);
         *self.places[other]
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = value;
+            .unwrap_or_else(|e| e.into_inner()) = value;
         self.now.store(other, Ordering::Release);
     }
 }
@@ -130,7 +153,9 @@ pub(crate) fn language(tag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
 
@@ -154,6 +179,30 @@ mod tests {
         assert_eq!(language("zh_Hans"), "zh");
         assert_eq!(language("RU-ru"), "ru");
         assert_eq!(language(""), "");
+    }
+
+    /// What `get` gives after an offer of 2 on another thread; None: the offer waited.
+    fn offered(latest: &Latest<i32>, held: impl Sized) -> Option<i32> {
+        thread::scope(|scope| {
+            let (tell, told) = channel();
+            scope.spawn(move || {
+                latest.offer(2);
+                let _ = tell.send(latest.get());
+            });
+            let known = told.recv_timeout(Duration::from_secs(1)).ok();
+            drop(held); // or a waiting one would never end
+            known
+        })
+    }
+
+    #[test]
+    fn an_offer_does_not_wait_for_a_held_lock() {
+        let latest = Latest::new(1);
+        assert_eq!(offered(&latest, latest.setting.lock().unwrap()), Some(1));
+        let latest = Latest::new(1);
+        assert_eq!(offered(&latest, latest.places[1].read().unwrap()), Some(1));
+        let latest = Latest::new(1);
+        assert_eq!(offered(&latest, ()), Some(2));
     }
 
     #[test]

@@ -19,8 +19,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect};
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent, CGEventField,
-    CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGGetActiveDisplayList,
+    CGDisplayBounds, CGError, CGEvent, CGEventField, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGGetActiveDisplayList,
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
     kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
 };
@@ -625,8 +625,7 @@ pub struct Seen {
 }
 
 pub fn front_window() -> Option<Rect> {
-    let bounds = in_front(&windows(), std::process::id().into())?;
-    Some(pixels(bounds, scale_of(bounds, &screens())))
+    in_front(&windows(), std::process::id().into()).map(whole)
 }
 
 /// The windows on the screen, the front ones first. Their names are not asked for: that takes
@@ -675,8 +674,8 @@ fn in_front(windows: &[Seen], own: i64) -> Option<CGRect> {
     windows.iter().find(plain).map(|w| w.bounds)
 }
 
-/// The screens, the main one first: their places in points, and the pixels in a point.
-pub fn screens() -> Vec<(CGRect, f64)> {
+/// The screens, the main one first, in points.
+pub fn screens() -> Vec<CGRect> {
     let mut ids = [0; 16];
     let mut found = 0;
     // SAFETY: room for as many screens as said, and for the count; both outlive the call.
@@ -684,41 +683,12 @@ pub fn screens() -> Vec<(CGRect, f64)> {
     if error != CGError::Success {
         return vec![];
     }
-    let screen = |&id: &u32| {
-        let mode = CGDisplayCopyDisplayMode(id);
-        let points = CGDisplayMode::width(mode.as_deref());
-        let pixels = CGDisplayMode::pixel_width(mode.as_deref());
-        let scale = if points == 0 {
-            1.0
-        } else {
-            pixels as f64 / points as f64
-        };
-        (CGDisplayBounds(id), scale)
-    };
-    ids.iter().take(found as usize).map(screen).collect()
+    let found = ids.iter().take(found as usize);
+    found.map(|id| CGDisplayBounds(*id)).collect()
 }
 
-/// That of the screen that shows most of the window; of the main one when none shows it.
-fn scale_of(window: CGRect, screens: &[(CGRect, f64)]) -> f64 {
-    let shared = |from: f64, size: f64, other: f64, other_size: f64| {
-        ((from + size).min(other + other_size) - from.max(other)).max(0.0)
-    };
-    let shown = |screen: &CGRect| {
-        let (w, s) = (window, screen);
-        shared(w.origin.x, w.size.width, s.origin.x, s.size.width)
-            * shared(w.origin.y, w.size.height, s.origin.y, s.size.height)
-    };
-    let mut best = (0.0, screens.first().map_or(1.0, |s| s.1));
-    for (screen, scale) in screens {
-        if shown(screen) > best.0 {
-            best = (shown(screen), *scale);
-        }
-    }
-    best.1
-}
-
-fn pixels(bounds: CGRect, scale: f64) -> Rect {
-    let whole = |x: f64| (x * scale).round() as i32;
+pub fn whole(bounds: CGRect) -> Rect {
+    let whole = |points: f64| points.round() as i32;
     Rect {
         x: whole(bounds.origin.x),
         y: whole(bounds.origin.y),
@@ -1619,11 +1589,9 @@ mod tests {
     }
 
     #[test]
-    fn a_place_is_told_in_pixels_of_its_screen() {
-        let window = seen(1, 0, -1440.5, 800.0).bounds;
-        let place = |scale| pixels(window, scale);
+    fn a_place_is_told_in_whole_points() {
         assert_eq!(
-            place(1.0),
+            whole(seen(1, 0, -1440.5, 800.0).bounds),
             Rect {
                 x: -1441,
                 y: 25,
@@ -1631,39 +1599,6 @@ mod tests {
                 height: 400
             }
         );
-        assert_eq!(
-            place(2.0),
-            Rect {
-                x: -2881,
-                y: 50,
-                width: 1600,
-                height: 800
-            }
-        );
-    }
-
-    #[test]
-    fn the_screen_of_a_window_is_the_one_that_shows_most_of_it() {
-        let rect = |x, y, width, height| CGRect {
-            origin: CGPoint { x, y },
-            size: CGSize { width, height },
-        };
-        let main = (rect(0.0, 0.0, 1280.0, 800.0), 2.0);
-        let left = (rect(-1920.0, 0.0, 1920.0, 1080.0), 1.0);
-        // A click on the desktop moves windows aside: 12 points of this one are left.
-        let aside = rect(-1183.0, 42.0, 1195.0, 778.0);
-        assert_eq!(scale_of(aside, &[main]), 2.0);
-        assert_eq!(scale_of(aside, &[main, left]), 1.0);
-        assert_eq!(
-            scale_of(rect(-100.0, 0.0, 500.0, 400.0), &[main, left]),
-            2.0
-        );
-        // On none of them: the main one's.
-        assert_eq!(
-            scale_of(rect(5000.0, 0.0, 500.0, 400.0), &[main, left]),
-            2.0
-        );
-        assert_eq!(scale_of(aside, &[]), 1.0);
     }
 
     #[test]

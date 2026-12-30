@@ -125,7 +125,8 @@ impl From<Trouble> for PasteError {
     }
 }
 
-/// In pixels, from the top left of the main screen, as winit counts them.
+/// From the top left of the main screen, in the units the system places windows by: points on a Mac,
+/// where screens of different scales have no common pixels, and pixels on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
