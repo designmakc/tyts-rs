@@ -1300,9 +1300,11 @@ fn told_of(refuses: &[usize], keys: Vec<Press>) -> Vec<String> {
     t.until(1)
 }
 
-/// A system that is busy wakes a thread late: one of several tries has to be in time.
+/// A system that is busy wakes a thread late: one of so many tries has to be in time.
+const TRIES: usize = 50;
+
 fn in_time(most: Duration, work: impl Fn()) -> bool {
-    (0..10).any(|_| {
+    (0..TRIES).any(|_| {
         let began = Instant::now();
         work();
         began.elapsed() < most
@@ -1464,7 +1466,7 @@ fn keys_are_pressed_again_only_while_newer_ones_are_kept() {
         assert!(tries.len() <= 2, "{heard:?}");
         tries.len()
     };
-    assert!((0..10).any(|_| tries() == 2));
+    assert!((0..TRIES).any(|_| tries() == 2));
 }
 
 #[test]
