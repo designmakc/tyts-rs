@@ -121,6 +121,12 @@ phrases! {
         uk: "Тиць не може користуватися мікрофоном, доки система цього не дозволить. Відкрийте параметри й увімкніть там Тиць.",
         ru: "Тиць не может пользоваться микрофоном, пока система это не разрешит. Откройте настройки и включите там Тиць."
     }
+    "access.askMicrophone" {
+        en: "Typing by voice needs the microphone. The system will ask you once.",
+        uk: "Щоб друкувати голосом, потрібен доступ до мікрофона. Система запитає про це один раз.",
+        ru: "Чтобы печатать голосом, нужен доступ к микрофону. Система спросит об этом один раз."
+    }
+    "access.allow" { en: "Allow", uk: "Дозволити", ru: "Разрешить" }
 
     // The recording badge, and what it says when something went wrong.
     "badge.opening" { en: "One moment…", uk: "Хвилинку…", ru: "Минутку…" }
@@ -198,6 +204,11 @@ phrases! {
     "dictate.yesterdayAt" { en: "yesterday {time}", uk: "учора {time}", ru: "вчера {time}" }
     "dictate.copy" { en: "Copy", uk: "Копіювати", ru: "Копировать" }
     "dictate.copied" { en: "Copied", uk: "Скопійовано", ru: "Скопировано" }
+    "dictate.notCopied" {
+        en: "Not copied: another program is using the clipboard.",
+        uk: "Не скопійовано: буфер обміну зайнятий іншою програмою.",
+        ru: "Не скопировано: буфер обмена занят другой программой."
+    }
     "dictate.delete" { en: "Delete", uk: "Видалити", ru: "Удалить" }
     "dictate.clearAll" { en: "Clear all", uk: "Очистити все", ru: "Очистить всё" }
     "dictate.saveFailed" {
@@ -784,6 +795,214 @@ phrases! {
     "lang.vi" { en: "Vietnamese", uk: "В’єтнамська", ru: "Вьетнамский" }
     "lang.th" { en: "Thai", uk: "Тайська", ru: "Тайский" }
     "lang.id" { en: "Indonesian", uk: "Індонезійська", ru: "Индонезийский" }
+
+    "nav.calls" { en: "Calls", uk: "Дзвінки", ru: "Созвоны" }
+    "keys.useCall" { en: "recording a call", uk: "запис дзвінка", ru: "запись созвона" }
+    "call.title" { en: "Call {when}", uk: "Дзвінок {when}", ru: "Созвон {when}" }
+    "call.record" { en: "Record a call", uk: "Записати дзвінок", ru: "Записать созвон" }
+    "call.stop" { en: "Stop recording the call", uk: "Зупинити запис дзвінка", ru: "Остановить запись созвона" }
+    "call.recordNote" {
+        en: "Your microphone and all of the computer’s sound, until you stop; then it is transcribed",
+        uk: "Ваш мікрофон і весь звук комп’ютера, доки не зупините; потім розшифровується",
+        ru: "Ваш микрофон и весь звук компьютера, пока не остановите; потом расшифровывается"
+    }
+    "call.keyNote" {
+        en: "Starts and stops a call recording",
+        uk: "Починає і зупиняє запис дзвінка",
+        ru: "Начинает и останавливает запись созвона"
+    }
+    "call.panel" { en: "Call", uk: "Дзвінок", ru: "Созвон" }
+    "call.pause" { en: "Pause", uk: "Пауза", ru: "Пауза" }
+    "call.resume" { en: "Resume", uk: "Продовжити", ru: "Продолжить" }
+    "call.stopShort" { en: "Stop", uk: "Стоп", ru: "Стоп" }
+    "call.paused" { en: "Paused", uk: "Пауза", ru: "Пауза" }
+    "call.hide" { en: "Hide: the recording goes on", uk: "Сховати: запис триває", ru: "Скрыть: запись продолжается" }
+    "call.starting" { en: "Starting…", uk: "Починаю…", ru: "Начинаю…" }
+    "call.saving" { en: "Saving…", uk: "Зберігаю…", ru: "Сохраняю…" }
+    "call.noSystem" {
+        en: "The computer’s sound is unavailable: recording only you. Stop and start again to record the others.",
+        uk: "Звук комп’ютера недоступний — пишу тільки вас. Зупиніть і почніть запис знову, щоб записати співрозмовників.",
+        ru: "Звук компьютера недоступен — пишу только вас. Остановите и начните запись заново, чтобы записать собеседников."
+    }
+    "call.noMic" {
+        en: "Microphone unavailable: recording the others only",
+        uk: "Мікрофон недоступний — пишу тільки співрозмовників",
+        ru: "Микрофон недоступен — пишу только собеседников"
+    }
+    "call.noSources" {
+        en: "Neither the microphone nor the computer’s sound is available",
+        uk: "Недоступні ні мікрофон, ні звук комп’ютера",
+        ru: "Недоступны ни микрофон, ни звук компьютера"
+    }
+    "call.needsNewer" {
+        en: "The others are recorded only from macOS 14.6 on: recording only you",
+        uk: "Співрозмовників можна записати лише з macOS 14.6 — пишу тільки вас",
+        ru: "Собеседников можно записать только с macOS 14.6 — пишу только вас"
+    }
+    "call.silent" {
+        en: "I don’t hear the others: check the sound source",
+        uk: "Не чую співрозмовників: перевірте джерело звуку",
+        ru: "Не слышу собеседников: проверьте источник звука"
+    }
+    "call.stillAsk" {
+        en: "Quiet for {minutes} min. The recording stops in {time}",
+        uk: "Тихо вже {minutes} хв. Запис зупиниться через {time}",
+        ru: "Тихо уже {minutes} мин. Запись остановится через {time}"
+    }
+    "call.stillGoOn" { en: "Keep recording", uk: "Записувати далі", ru: "Записывать дальше" }
+    "call.noSpace" {
+        en: "Not enough space for a recording: {size} must be free",
+        uk: "Замало місця для запису: має бути вільно {size}",
+        ru: "Мало места для записи: должно быть свободно {size}"
+    }
+    "call.spaceOver" {
+        en: "The disk is full. The recording is stopped and saved.",
+        uk: "На диску скінчилося місце. Запис зупинено і збережено.",
+        ru: "На диске кончилось место. Запись остановлена и сохранена."
+    }
+    "call.consentAsk" {
+        en: "Many countries require the other people’s consent to record a call",
+        uk: "У багатьох країнах на запис потрібна згода співрозмовників",
+        ru: "Во многих странах нужно согласие собеседников на запись"
+    }
+    "call.consentDetail" {
+        en: "Tell them you are recording. Tyts says this once.",
+        uk: "Скажіть їм, що записуєте. Тиць нагадує про це один раз.",
+        ru: "Скажите им, что записываете. Тиць напоминает об этом один раз."
+    }
+    "call.consentRecord" { en: "Record", uk: "Записати", ru: "Записать" }
+    "call.copyPhrase" { en: "Copy a phrase for the chat", uk: "Скопіювати фразу для чату", ru: "Скопировать фразу для чата" }
+    "call.phrase" {
+        en: "I’m recording this call to make notes afterwards. The recording stays on my computer. Tell me if you’d rather I didn’t.",
+        uk: "Я записую цей дзвінок, щоб потім зробити нотатки. Запис лишається на моєму комп’ютері. Скажіть, якщо ви проти.",
+        ru: "Я записываю этот звонок, чтобы потом сделать заметки. Запись остаётся на моём компьютере. Скажите, если вы против."
+    }
+    "call.quitAsk" {
+        en: "A call is being recorded. Stop and save it?",
+        uk: "Іде запис дзвінка. Зупинити і зберегти?",
+        ru: "Идёт запись созвона. Остановить и сохранить?"
+    }
+    "call.quitStop" { en: "Stop and save", uk: "Зупинити і зберегти", ru: "Остановить и сохранить" }
+    "call.screenAsk" {
+        en: "Tyts needs permission to record the computer’s sound",
+        uk: "Потрібен дозвіл записувати звук комп’ютера",
+        ru: "Нужно разрешение записывать звук компьютера"
+    }
+    "call.screenDetail" {
+        en: "Open “Screen & System Audio Recording” in the settings and turn Tyts on under “System Audio Recording Only”. Tyts does not record the screen. Then start the recording again.",
+        uk: "Відкрийте в параметрах «Записування системного звуку й екрана» й увімкніть Тиць у списку «Тільки записування системного звуку». Екран Тиць не записує. Потім почніть запис знову.",
+        ru: "Откройте в настройках «Запись экрана и системного звука» и включите Тиць в списке «Только запись системного звука». Экран Тиць не записывает. Потом начните запись снова."
+    }
+    "call.auto" {
+        en: "When a call takes the microphone",
+        uk: "Коли дзвінок займає мікрофон",
+        ru: "Когда созвон занимает микрофон"
+    }
+    "call.autoNote" {
+        en: "Zoom, Teams, Slack, Telegram, Discord, FaceTime, Webex, or Google Meet in a browser, on the microphone for 10 s. The recording stops 20 s after the call; one shorter than a minute is deleted.",
+        uk: "Zoom, Teams, Slack, Telegram, Discord, FaceTime, Webex або Google Meet у браузері тримає мікрофон 10 с. Запис зупиняється через 20 с після дзвінка; коротший за хвилину видаляється.",
+        ru: "Zoom, Teams, Slack, Telegram, Discord, FaceTime, Webex или Google Meet в браузере держит микрофон 10 с. Запись останавливается через 20 с после созвона; короче минуты удаляется."
+    }
+    "call.browserNote" {
+        en: "A call in a browser is noticed only when Tyts is allowed to record the screen: it is known by the window’s title.",
+        uk: "Дзвінок у браузері Тиць помічає, лише коли має дозвіл на запис екрана: його видно за назвою вікна.",
+        ru: "Созвон в браузере Тиць замечает, только когда ему разрешена запись экрана: он виден по названию окна."
+    }
+    "call.programs" { en: "In these programs", uk: "У цих програмах", ru: "В этих программах" }
+    "call.autoOff" { en: "Do nothing", uk: "Нічого не робити", ru: "Ничего не делать" }
+    "call.autoAsk" { en: "Ask", uk: "Питати", ru: "Спрашивать" }
+    "call.autoRecord" { en: "Record", uk: "Записувати", ru: "Записывать" }
+    "call.askTitle" { en: "Record the call?", uk: "Записати дзвінок?", ru: "Записать созвон?" }
+    "call.askNote" { en: "{app} is using the microphone", uk: "{app} використовує мікрофон", ru: "{app} использует микрофон" }
+    "call.askRecord" { en: "Record", uk: "Записати", ru: "Записать" }
+    "call.askLater" { en: "Not now", uk: "Не зараз", ru: "Не сейчас" }
+    "call.autoStarted" { en: "Started by itself", uk: "Запис почався сам", ru: "Запись началась сама" }
+    "call.dontRecord" { en: "Don’t record", uk: "Не записувати", ru: "Не записывать" }
+    "calls.title" { en: "Calls", uk: "Дзвінки", ru: "Созвоны" }
+    "calls.search" { en: "Search the calls", uk: "Пошук у дзвінках", ru: "Поиск по созвонам" }
+    "calls.nothing" { en: "Nothing found.", uk: "Нічого не знайдено.", ru: "Ничего не найдено." }
+    "calls.empty" { en: "Your calls will be here", uk: "Тут будуть ваші дзвінки", ru: "Здесь будут ваши созвоны" }
+    "calls.emptyNote" {
+        en: "Record a call, and its text comes when it ends.",
+        uk: "Запишіть дзвінок, і після нього з’явиться текст.",
+        ru: "Запишите созвон, и после него появится текст."
+    }
+    "calls.recording" { en: "Recording", uk: "Запис", ru: "Запись" }
+    "calls.waiting" { en: "Waiting its turn", uk: "Чекає черги", ru: "Ждёт очереди" }
+    "calls.transcribing" { en: "Transcribing: {percent}%", uk: "Розшифровую: {percent}%", ru: "Расшифровываю: {percent}%" }
+    "calls.failed" { en: "Could not transcribe it", uk: "Не вдалося розшифрувати", ru: "Не удалось расшифровать" }
+    "calls.noWords" { en: "No words heard in the recording", uk: "У записі не почуто слів", ru: "В записи не слышно слов" }
+    "calls.skipped" {
+        en: "Pieces that could not be transcribed: {count}",
+        uk: "Не вдалося розшифрувати частин: {count}",
+        ru: "Не удалось расшифровать частей: {count}"
+    }
+    "calls.newer" {
+        en: "Made by a newer Tyts. Update Tyts to change or delete it.",
+        uk: "Створено новішою версією Тиць. Щоб змінити чи видалити, оновіть Тиць.",
+        ru: "Создано более новой версией Тиць. Чтобы изменить или удалить, обновите Тиць."
+    }
+    "calls.me" { en: "Me", uk: "Я", ru: "Я" }
+    "calls.others" { en: "Others", uk: "Співрозмовники", ru: "Собеседники" }
+    "calls.name" { en: "Name", uk: "Ім’я", ru: "Имя" }
+    "calls.titlePlaceholder" { en: "Title", uk: "Назва", ru: "Название" }
+    "calls.tabText" { en: "Transcript", uk: "Розшифровка", ru: "Расшифровка" }
+    "calls.tabNotes" { en: "Notes", uk: "Нотатки", ru: "Заметки" }
+    "calls.notesPlaceholder" {
+        en: "Your notes on this recording: what matters, what to do next",
+        uk: "Ваші нотатки до запису: що важливо, що робити далі",
+        ru: "Ваши заметки к записи: что важно, что делать дальше"
+    }
+    "calls.notesSaved" { en: "Notes saved", uk: "Нотатки збережено", ru: "Заметки сохранены" }
+    "calls.play" { en: "Play or pause", uk: "Відтворити або пауза", ru: "Воспроизвести или пауза" }
+    "calls.listenFrom" { en: "Listen from here", uk: "Слухати звідси", ru: "Слушать отсюда" }
+    "calls.noSound" { en: "The sound was deleted", uk: "Звук видалено", ru: "Звук удалён" }
+    "calls.copied" { en: "The text is copied", uk: "Текст скопійовано", ru: "Текст скопирован" }
+    "calls.export" { en: "Export", uk: "Експорт", ru: "Экспорт" }
+    "calls.formatTxt" { en: "Text (TXT)", uk: "Текст (TXT)", ru: "Текст (TXT)" }
+    "calls.formatMd" { en: "Markdown (MD)", uk: "Markdown (MD)", ru: "Markdown (MD)" }
+    "calls.formatDocx" { en: "Word (DOCX)", uk: "Word (DOCX)", ru: "Word (DOCX)" }
+    "calls.formatSrt" { en: "Subtitles (SRT)", uk: "Субтитри (SRT)", ru: "Субтитры (SRT)" }
+    "calls.formatVtt" { en: "Subtitles (VTT)", uk: "Субтитри (VTT)", ru: "Субтитры (VTT)" }
+    "calls.formatJson" { en: "Data (JSON)", uk: "Дані (JSON)", ru: "Данные (JSON)" }
+    "calls.saved" { en: "Saved: {file}", uk: "Збережено: {file}", ru: "Сохранено: {file}" }
+    "calls.notSaved" {
+        en: "The changes could not be saved",
+        uk: "Не вдалося зберегти зміни",
+        ru: "Не удалось сохранить изменения"
+    }
+    "calls.notExported" { en: "The file could not be saved", uk: "Не вдалося зберегти файл", ru: "Не удалось сохранить файл" }
+    "calls.notOpened" {
+        en: "The recording could not be opened",
+        uk: "Не вдалося відкрити запис",
+        ru: "Не удалось открыть запись"
+    }
+    "calls.again" { en: "Transcribe again", uk: "Розшифрувати знову", ru: "Расшифровать заново" }
+    "calls.againAsk" {
+        en: "Edits to the text will be lost. Go on?",
+        uk: "Правки в тексті буде втрачено. Продовжити?",
+        ru: "Правки в тексте будут потеряны. Продолжить?"
+    }
+    "calls.showInFolder" { en: "Show in the folder", uk: "Показати в папці", ru: "Показать в папке" }
+    "calls.delete" { en: "Delete", uk: "Видалити", ru: "Удалить" }
+    "calls.deleteAsk" {
+        en: "Delete the sound, the text and the notes for good?",
+        uk: "Видалити звук, текст і нотатки назавжди?",
+        ru: "Удалить звук, текст и заметки навсегда?"
+    }
+    "calls.deleteSound" { en: "Delete only the sound", uk: "Видалити лише звук", ru: "Удалить только звук" }
+    "calls.deleteSoundAsk" {
+        en: "Delete the sound for good? The text stays, but it cannot be transcribed again.",
+        uk: "Видалити звук назавжди? Текст залишиться, але розшифрувати знову буде не можна.",
+        ru: "Удалить звук навсегда? Текст останется, но расшифровать заново будет нельзя."
+    }
+    "calls.soundDeleted" {
+        en: "The sound is deleted: {size} freed",
+        uk: "Звук видалено, звільнено {size}",
+        ru: "Звук удалён, освобождено {size}"
+    }
+    "calls.notDeleted" { en: "Could not delete it", uk: "Не вдалося видалити", ru: "Не удалось удалить" }
+    "calls.keep" { en: "Keep", uk: "Залишити", ru: "Оставить" }
 }
 
 #[cfg(test)]
@@ -877,6 +1096,9 @@ mod tests {
             "keys.useDictate",
             "keys.useAgain",
             "access.microphone",
+            "access.askMicrophone",
+            "access.allow",
+            "dictate.notCopied",
             "badge.opening",
             "badge.typing",
             "trouble.noMicrophone",
@@ -1087,5 +1309,108 @@ mod tests {
             slots(phrase("download.progress", Lang::En).unwrap()),
             ["got", "size"]
         );
+    }
+
+    #[test]
+    fn calls_have_their_words() {
+        for key in [
+            "nav.calls",
+            "keys.useCall",
+            "call.record",
+            "call.stop",
+            "call.recordNote",
+            "call.keyNote",
+            "call.panel",
+            "call.pause",
+            "call.resume",
+            "call.stopShort",
+            "call.paused",
+            "call.hide",
+            "call.starting",
+            "call.saving",
+            "call.noSystem",
+            "call.noMic",
+            "call.noSources",
+            "call.needsNewer",
+            "call.silent",
+            "call.stillGoOn",
+            "call.spaceOver",
+            "call.consentAsk",
+            "call.consentDetail",
+            "call.consentRecord",
+            "call.copyPhrase",
+            "call.phrase",
+            "call.quitAsk",
+            "call.quitStop",
+            "call.screenAsk",
+            "call.screenDetail",
+            "call.auto",
+            "call.autoNote",
+            "call.browserNote",
+            "call.programs",
+            "call.autoOff",
+            "call.autoAsk",
+            "call.autoRecord",
+            "call.askTitle",
+            "call.askRecord",
+            "call.askLater",
+            "call.autoStarted",
+            "call.dontRecord",
+            "calls.title",
+            "calls.search",
+            "calls.nothing",
+            "calls.empty",
+            "calls.emptyNote",
+            "calls.recording",
+            "calls.waiting",
+            "calls.failed",
+            "calls.noWords",
+            "calls.newer",
+            "calls.me",
+            "calls.others",
+            "calls.name",
+            "calls.titlePlaceholder",
+            "calls.tabText",
+            "calls.tabNotes",
+            "calls.notesPlaceholder",
+            "calls.notesSaved",
+            "calls.play",
+            "calls.listenFrom",
+            "calls.noSound",
+            "calls.copied",
+            "calls.export",
+            "calls.formatTxt",
+            "calls.formatMd",
+            "calls.formatDocx",
+            "calls.formatSrt",
+            "calls.formatVtt",
+            "calls.formatJson",
+            "calls.notSaved",
+            "calls.notExported",
+            "calls.notOpened",
+            "calls.again",
+            "calls.againAsk",
+            "calls.showInFolder",
+            "calls.delete",
+            "calls.deleteAsk",
+            "calls.deleteSound",
+            "calls.deleteSoundAsk",
+            "calls.notDeleted",
+            "calls.keep",
+        ] {
+            assert_eq!(slots(phrase(key, Lang::En).expect(key)), [""; 0], "{key}");
+        }
+        for (key, filled) in [
+            ("call.title", &["when"][..]),
+            ("call.stillAsk", &["minutes", "time"][..]),
+            ("call.noSpace", &["size"][..]),
+            ("call.askNote", &["app"][..]),
+            ("calls.transcribing", &["percent"][..]),
+            ("calls.skipped", &["count"][..]),
+            ("calls.saved", &["file"][..]),
+            ("calls.soundDeleted", &["size"][..]),
+        ] {
+            assert_eq!(slots(phrase(key, Lang::En).expect(key)), filled, "{key}");
+        }
     }
 }

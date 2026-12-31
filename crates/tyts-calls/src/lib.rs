@@ -1,0 +1,23 @@
+//! Calls, and the person's own files and voice notes: their sound on the disk, who said what, and the files that go out of Tyts.
+//!
+//! What was said, the titles and the notes are the person's: no type that holds them has `Debug`, and no error
+//! says anything of them.
+
+mod apps;
+mod echo;
+mod export;
+mod merge;
+mod quiet;
+mod store;
+mod track;
+mod transcribe;
+mod watch;
+
+pub use apps::{CALL_PROGRAMS, app_of, call_title, only_app};
+pub use export::{Format, render};
+pub use merge::{Line, Said, meeting, solo};
+pub use quiet::{Quiet, quiet};
+pub use store::{Call, Calls, Draft, Kind, State, Track};
+pub use track::{TrackReader, TrackWriter, repair, shrink};
+pub use transcribe::{CallError, End, transcribe};
+pub use watch::{Act, Began, KEEP, MicUser, Seen, Watch};

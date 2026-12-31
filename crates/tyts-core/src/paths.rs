@@ -33,12 +33,24 @@ pub fn models_dir() -> Option<PathBuf> {
 }
 
 fn locate_models(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let own = match full(&var, "TYTS_RS_HOME") {
-        Some(dir) => dir,
-        None if windows => full(&var, "LOCALAPPDATA")?.join(FOLDER),
-        None => locate(windows, var)?,
-    };
-    Some(own.join("models"))
+    Some(locate_big(windows, var)?.join("models"))
+}
+
+/// Where the recorded calls are, as big as the models.
+pub fn calls_dir() -> Option<PathBuf> {
+    locate_calls(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn locate_calls(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(locate_big(windows, var)?.join("calls"))
+}
+
+fn locate_big(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match full(&var, "TYTS_RS_HOME") {
+        Some(dir) => Some(dir),
+        None if windows => Some(full(&var, "LOCALAPPDATA")?.join(FOLDER)),
+        None => locate(windows, var),
+    }
 }
 
 /// The folder of the translator's compiled code alone: it may be deleted whole at any time.
@@ -156,6 +168,12 @@ mod tests {
         ];
         let own = PathBuf::from("local").join("Tyts RS");
         assert_eq!(locate_models(true, vars(win)), Some(own.join("models")));
+        assert_eq!(locate_calls(true, vars(win)), Some(own.join("calls")));
+        assert_eq!(locate_calls(true, vars(&[("APPDATA", "roaming")])), None);
+        assert_eq!(
+            locate_calls(false, vars(win)),
+            Some("/Users/a/Library/Application Support/Tyts RS/calls".into())
+        );
         assert_eq!(
             locate_cache(true, vars(win)),
             Some(own.join("cache").join("translator"))

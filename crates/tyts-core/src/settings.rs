@@ -21,6 +21,15 @@ pub enum Theme {
     Dark,
 }
 
+/// What Tyts does when a call takes the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallAuto {
+    Off,
+    Ask,
+    Record,
+}
+
 /// A field joins together with the feature that reads it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +90,13 @@ pub struct Settings {
     pub type_key: String,
     /// How wide the person made the card, in points.
     pub card_width: u32,
+    /// The key that starts and stops the recording of a call; empty for none.
+    pub call_key: String,
+    pub call_auto: CallAuto,
+    /// The call programs `call_auto` leaves alone, by name; those only a newer Tyts knows are kept.
+    pub call_auto_skip: Vec<String>,
+    /// The person was told once of the others' consent.
+    pub call_consent_seen: bool,
     /// What a newer Tyts wrote: kept, so that going back a version loses nothing.
     #[serde(flatten)]
     unknown: Map<String, Value>,
@@ -118,6 +134,10 @@ impl Default for Settings {
             in_place_key: String::new(),
             type_key: String::new(),
             card_width: 440,
+            call_key: String::new(),
+            call_auto: CallAuto::Off,
+            call_auto_skip: Vec::new(),
+            call_consent_seen: false,
             unknown: Map::new(),
         }
     }
@@ -178,6 +198,11 @@ impl Settings {
             in_place_key: key(take(&mut fields, "inPlaceKey")),
             type_key: key(take(&mut fields, "typeKey")),
             card_width: take(&mut fields, "cardWidth").map_or(usual.card_width, card_width),
+            call_key: key(take(&mut fields, "callKey")),
+            call_auto: take(&mut fields, "callAuto").unwrap_or(usual.call_auto),
+            call_auto_skip: strings(take(&mut fields, "callAutoSkip"), trimmed),
+            call_consent_seen: take(&mut fields, "callConsentSeen")
+                .unwrap_or(usual.call_consent_seen),
             unknown: fields,
         }
     }
@@ -617,6 +642,48 @@ mod tests {
         ] {
             let s = loaded(&format!(r#"{{"cardWidth": {width}, "typeKey": "F8"}}"#));
             assert_eq!((s.card_width, s.type_key.as_str()), (kept, "F8"), "{width}");
+        }
+    }
+
+    const CALLS: &str = r#"{"callKey": " F7 ", "callAuto": "ask", "callConsentSeen": true,
+        "callAutoSkip": [" Zoom ", "Zoom", 5, "", "Some Newer One"]}"#;
+
+    #[test]
+    fn no_call_is_recorded_by_itself_at_first() {
+        let s = loaded("{}");
+        assert_eq!((s.call_key.as_str(), s.call_auto), ("", CallAuto::Off));
+        assert!(s.call_auto_skip.is_empty() && !s.call_consent_seen);
+    }
+
+    #[test]
+    fn the_settings_of_calls_survive_a_save() {
+        let s = loaded(CALLS);
+        assert_eq!((s.call_key.as_str(), s.call_auto), ("F7", CallAuto::Ask));
+        assert_eq!(s.call_auto_skip, ["Zoom", "Some Newer One"]);
+        assert!(s.call_consent_seen);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).0, s);
+        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["callAuto"], "ask");
+        assert_eq!(
+            loaded(r#"{"callAuto": "record"}"#).call_auto,
+            CallAuto::Record
+        );
+    }
+
+    #[test]
+    fn a_wrong_value_of_the_calls_costs_only_its_own_field() {
+        let right = serde_json::to_value(loaded(CALLS)).unwrap();
+        let usual = serde_json::to_value(Settings::default()).unwrap();
+        for name in ["callKey", "callAuto", "callAutoSkip", "callConsentSeen"] {
+            let mut json: Value = serde_json::from_str(CALLS).unwrap();
+            json[name] = serde_json::json!({"a": 1});
+            let mut expected = right.clone();
+            expected[name] = usual[name].clone();
+            let got = serde_json::to_value(loaded(&json.to_string())).unwrap();
+            assert_eq!(got, expected, "{name}");
         }
     }
 }

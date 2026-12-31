@@ -213,3 +213,26 @@ fn a_missing_model_is_an_error() {
     );
     assert!(matches!(guess, Some(SpeechError::Model(_))), "{guess:?}");
 }
+
+/// Whatever a bad sound does to the model, a fault included, the next one is recognized as before.
+#[test]
+#[ignore = "needs the downloaded models"]
+#[cfg(target_os = "macos")]
+fn a_bad_sound_does_not_spoil_the_next() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let sound = spoken("after", "Сегодня хорошая погода");
+    let hear = || speech().phrase(&sound, &Lang::ALL, &[]).unwrap();
+    let before = hear();
+    assert!(!before.is_empty());
+    for bad in [f32::NAN, f32::INFINITY, f32::MAX] {
+        let mut spoiled = sound.clone();
+        spoiled[8_000..12_000].fill(bad);
+        let end = catch_unwind(AssertUnwindSafe(|| {
+            let _ = speech().phrase(&spoiled, &Lang::ALL, &[]);
+            let _ = recognizer().recognize(&spoiled, Lang::Ru, &[], 4);
+        }));
+        println!("{bad}: a fault: {}", end.is_err());
+        assert_eq!(hear(), before);
+    }
+}

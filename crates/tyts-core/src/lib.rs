@@ -19,10 +19,12 @@ pub use files::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
 pub use oldtyts::{OldLayout, OldWords, old_layout, old_words, take_over, take_over_layout};
-pub use paths::{data_dir, models_dir, old_models_dir, old_tyts_dir, translator_cache_dir};
+pub use paths::{
+    calls_dir, data_dir, models_dir, old_models_dir, old_tyts_dir, translator_cache_dir,
+};
 pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
-pub use settings::{Settings, Theme, add_kept};
+pub use settings::{CallAuto, Settings, Theme, add_kept};
 pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::Path;
 
 use tyts_core::Lang;
@@ -65,6 +66,11 @@ impl Speech {
             }
         }
         Ok(pieces)
+    }
+
+    /// Where there is speech, in order, each stretch up to 30 s: as [`Speech::phrase`] cuts a longer sound itself.
+    pub fn pieces(&self, sound: &[f32]) -> Vec<Range<usize>> {
+        self.languages.pieces(sound)
     }
 }
 
