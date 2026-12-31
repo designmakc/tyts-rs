@@ -1713,6 +1713,8 @@ fn the_fields_take_what_is_written() {
     let (mut d, id) = desk();
     d.open(&id);
     d.tabs(MENU + 5);
+    // On Windows Tab selects what the field has; Home puts the cursor before it on both.
+    assert!(d.asks(Key::Home).is_empty());
     assert_eq!(d.asks("~"), [wish(CallsWish::WriteTitle, 0, "~Herons")]);
     d.tabs(1);
     assert_eq!(d.asks("m"), [wish(CallsWish::WriteName, 0, "m")]);
