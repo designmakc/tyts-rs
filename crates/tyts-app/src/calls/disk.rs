@@ -5,11 +5,13 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use tyts_calls::{Call, Calls, Format, Line, State, Track, render};
 use tyts_core::{Lang, write_picked};
+use tyts_platform::free_space;
 
 /// What the person changes in a call.
 #[derive(Clone, PartialEq)]
@@ -68,6 +70,34 @@ pub enum Do {
         lang: Lang,
         file: PathBuf,
     },
+    /// Makes a track of a transcribed call smaller, any but these. Whatever else is asked for stops it.
+    Shrink {
+        but: Vec<(String, Track)>,
+        stop: Stop,
+    },
+}
+
+/// Of a shrinking: asked for something else since, it stops.
+pub struct Stop {
+    asked: Arc<AtomicU64>,
+    at: u64,
+}
+
+impl Stop {
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst) != self.at
+    }
+}
+
+/// What came of a shrinking.
+pub enum Shrunk {
+    /// There may be more of them.
+    One,
+    Stopped,
+    /// There is nothing more to make smaller.
+    Nothing,
+    /// It is as it was.
+    Failed(String, Track),
 }
 
 /// Why it is not done. Never what or where.
@@ -129,6 +159,7 @@ pub enum Told {
         file: PathBuf,
         done: Result<(), Trouble>,
     },
+    Shrunk(Shrunk),
 }
 
 impl From<io::Error> for Trouble {
@@ -153,7 +184,11 @@ impl fmt::Display for Trouble {
 }
 
 /// Dropped, it ends after what was asked.
-pub struct Disk(Sender<Do>);
+pub struct Disk {
+    asks: Sender<Do>,
+    /// How many times a shrinking was to stop.
+    asked: Arc<AtomicU64>,
+}
 
 impl Disk {
     pub fn start(calls: Arc<Calls>, tell: impl Fn(Told) + Send + 'static) -> Disk {
@@ -163,18 +198,36 @@ impl Disk {
                 tell(carry_out(&calls, what));
             }
         });
-        Disk(asks)
+        Disk::to(asks)
     }
 
-    /// To the test instead of a thread.
-    #[cfg(test)]
+    /// To whom is asked: a test does without a thread.
     pub fn to(asks: Sender<Do>) -> Disk {
-        Disk(asks)
+        let asked = Arc::default();
+        Disk { asks, asked }
     }
 
     pub fn ask(&self, what: Do) {
+        self.stop_shrinking();
+        self.send(what);
+    }
+
+    /// After everything asked for before.
+    pub fn shrink(&self, but: Vec<(String, Track)>) {
+        let asked = Arc::clone(&self.asked);
+        let at = asked.load(Ordering::SeqCst);
+        let stop = Stop { asked, at };
+        self.send(Do::Shrink { but, stop });
+    }
+
+    /// Nothing is waited for here: it stops within a piece of the sound.
+    pub fn stop_shrinking(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn send(&self, what: Do) {
         // The thread ends only with this.
-        let _ = self.0.send(what);
+        let _ = self.asks.send(what);
     }
 }
 
@@ -244,6 +297,28 @@ fn done(calls: &Calls, what: Do) -> Told {
             let done = rendered(calls, &id, format, lang)
                 .and_then(|bytes| write_picked(&file, &bytes).map_err(Trouble::from));
             Told::Exported { id, file, done }
+        }
+        Do::Shrink { but, stop } => Told::Shrunk(shrink(calls, &but, &stop)),
+    }
+}
+
+fn shrink(calls: &Calls, but: &[(String, Track)], stop: &Stop) -> Shrunk {
+    // To look for it takes longer the more calls there are.
+    if stop.is_asked() {
+        return Shrunk::Stopped;
+    }
+    let Some((id, track)) = calls.next_to_shrink(but) else {
+        return Shrunk::Nothing;
+    };
+    match calls.shrink(&id, track, free_space, || !stop.is_asked()) {
+        Ok(Some(freed)) => {
+            tyts_core::log!("a track of a call takes {freed} bytes less");
+            Shrunk::One
+        }
+        Ok(None) => Shrunk::Stopped,
+        Err(e) => {
+            tyts_core::log!("a track of a call is not made smaller: {:?}", e.kind());
+            Shrunk::Failed(id, track)
         }
     }
 }
@@ -361,6 +436,73 @@ mod tests {
         assert!(opened.tracks.is_empty());
         save(&calls, &id, &Change::Name(Track::Computer, " ".into())).unwrap();
         assert_eq!(calls.list()[0].names, [None, None]);
+    }
+
+    fn with_tracks(calls: &Calls, id: &str) -> PathBuf {
+        for side in [Track::Microphone, Track::Computer] {
+            let file = calls.track(id, side).unwrap();
+            let mut track = tyts_calls::TrackWriter::create(&file).unwrap();
+            track
+                .write(std::time::Duration::ZERO, &[0.5; 64_000])
+                .unwrap();
+            track.finish().unwrap();
+        }
+        calls.track(id, Track::Microphone).unwrap()
+    }
+
+    #[test]
+    fn a_shrinking_stops_for_whatever_is_asked_after_it() {
+        let (_dir, calls, id) = place();
+        let mic = with_tracks(&calls, &id);
+        let was = fs::read(&mic).unwrap();
+        let (asks, asked) = channel();
+        let disk = Disk::to(asks);
+        let next = || {
+            let mut told = asked.try_iter().map(|what| carry_out(&calls, what));
+            let Some(Told::Shrunk(shrunk)) = told.next() else {
+                panic!("nothing is shrunk");
+            };
+            let others = told.count();
+            (shrunk, others)
+        };
+        disk.shrink(vec![]);
+        disk.ask(Do::Folder { id: id.clone() });
+        assert!(matches!(next(), (Shrunk::Stopped, 1)));
+        disk.shrink(vec![]);
+        disk.stop_shrinking();
+        assert!(matches!(next(), (Shrunk::Stopped, 0)));
+        assert_eq!(fs::read(&mic).unwrap(), was);
+        // What was asked before is no hindrance.
+        for _ in 0..2 {
+            disk.shrink(vec![]);
+            assert!(matches!(next().0, Shrunk::One));
+        }
+        assert!(fs::read(&mic).unwrap().len() < was.len() / 3);
+        disk.shrink(vec![]);
+        assert!(matches!(next().0, Shrunk::Nothing));
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_made_smaller_is_named_and_the_others_have_their_turn() {
+        let (_dir, calls, id) = place();
+        let mic = with_tracks(&calls, &id);
+        fs::create_dir(mic.with_file_name("mic.wav.part")).unwrap();
+        let (asks, asked) = channel();
+        let disk = Disk::to(asks);
+        let next = |but: &[(String, Track)]| {
+            disk.shrink(but.to_vec());
+            match carry_out(&calls, asked.recv().unwrap()) {
+                Told::Shrunk(shrunk) => shrunk,
+                _ => panic!("something else"),
+            }
+        };
+        let Shrunk::Failed(whose, side) = next(&[]) else {
+            panic!("it is in the way");
+        };
+        assert!(whose == id && side == Track::Microphone);
+        let but = [(whose, side)];
+        assert!(matches!(next(&but), Shrunk::One));
+        assert!(matches!(next(&but), Shrunk::Nothing));
     }
 
     /// Transcribed again meanwhile, the call has other lines.

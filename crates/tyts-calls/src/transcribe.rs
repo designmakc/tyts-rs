@@ -453,6 +453,28 @@ mod tests {
     }
 
     #[test]
+    fn a_shrunk_call_is_transcribed_again() {
+        let made = long();
+        made.go(|_| true).unwrap();
+        while let Some((id, track)) = made.calls.next_to_shrink(&[]) {
+            made.calls
+                .shrink(&id, track, |_| Some(u64::MAX), || true)
+                .unwrap();
+        }
+        let file = made.calls.track(&made.id, Track::Microphone).unwrap();
+        assert_eq!(fs::read(file).unwrap()[20], 0x11, "it is a small one");
+        made.calls
+            .change(&made.id, |c| c.state = State::Waiting)
+            .unwrap();
+        assert_eq!(made.go(|_| true), DONE);
+        // The noise of it is something to this model, but not to a real one.
+        let lines = made.lines();
+        for word in ["w1.", "w2.", "w3.", "w4.", "w5."] {
+            assert!(lines.iter().any(|line| line.2.contains(word)), "{word}");
+        }
+    }
+
+    #[test]
     fn a_stop_anywhere_does_not_change_the_text() {
         let made = long();
         let mut times = 0;

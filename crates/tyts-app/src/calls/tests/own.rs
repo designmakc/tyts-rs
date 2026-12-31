@@ -159,6 +159,188 @@ fn a_file_given_up_when_it_is_read_goes_too() {
     assert!(file.is_file());
 }
 
+impl Whole {
+    /// The sizes of the tracks of the call.
+    fn sizes(&self) -> [u64; 2] {
+        [Track::Microphone, Track::Computer].map(|side| {
+            let file = self.place.calls.track(&self.id, side).unwrap();
+            fs::metadata(file).unwrap().len()
+        })
+    }
+
+    /// Whether the disk is asked now to make a track smaller, and nobody has stopped that since.
+    fn shrinks(&mut self) -> bool {
+        let mut told = self.done();
+        let shrunk = told.iter().any(|told| match told {
+            Told::Shrunk(Shrunk::One) => true,
+            Told::Shrunk(Shrunk::Stopped) => false,
+            Told::Shrunk(_) => panic!("there are some left"),
+            _ => false,
+        });
+        // The answers have not come yet.
+        self.late.append(&mut told);
+        shrunk
+    }
+}
+
+const PLAIN: u64 = 44 + 3 * 32_000;
+
+#[test]
+fn the_tracks_of_a_transcribed_call_are_made_smaller_one_after_another_and_are_heard() {
+    let mut whole = Whole::with_plain_tracks();
+    assert_eq!(whole.sizes(), [PLAIN; 2]);
+    whole.app.update();
+    assert!(whole.shrinks());
+    assert!(whole.sizes()[1] == PLAIN && whole.sizes()[0] < PLAIN / 3);
+    // One at a time: nothing is asked before it is told of.
+    whole.app.update();
+    assert!(!whole.shrinks());
+    whole.hears_late();
+    whole.finish();
+    assert!(whole.sizes()[1] < PLAIN / 3);
+    assert!(!whole.app.calls.shrinking.left, "it does not look for ever");
+    whole.app.update();
+    assert!(whole.done().is_empty());
+    // They play as before.
+    whole.open(&whole.id.clone());
+    whole.ask(CallsWish::Play, 0, "");
+    let playing = whole.app.calls.page.playing.as_ref().unwrap();
+    let heard = hear_sound(playing, 99_999);
+    assert_eq!(heard.len(), 48_000);
+    assert!(heard[8_000..].iter().all(|s| (s - 0.5).abs() < 0.05));
+}
+
+type Step = fn(&mut Whole);
+
+#[test]
+fn no_track_is_made_smaller_while_tyts_has_something_else_to_do() {
+    draw_to_memory();
+    let busy: [(&str, Step, Step); 4] = [
+        ("a phrase is said", Whole::begins, |whole| {
+            whole.app.heard(Heard::Escape);
+        }),
+        (
+            "a call is heard",
+            |whole| whole.ask(CallsWish::Play, 0, ""),
+            |whole| whole.ask(CallsWish::Play, 0, ""),
+        ),
+        (
+            "something is recorded",
+            |whole| {
+                whole.app.calling.caller = crate::call::Caller::new(true);
+                let now = Instant::now();
+                let caller = &mut whole.app.calling.caller;
+                let _ = caller.ready(tyts_calls::Queue::default(), now);
+                caller.key(now);
+                caller.programs(1, &[], now);
+                whole.app.update();
+            },
+            |whole| {
+                let caller = &mut whole.app.calling.caller;
+                *caller = crate::call::Caller::new(true);
+                let _ = caller.ready(tyts_calls::Queue::default(), Instant::now());
+                whole.app.update();
+            },
+        ),
+        (
+            "a call is transcribed",
+            |whole| {
+                let id = whole.place.add("Boats", &[]);
+                whole.place.change(&id, |call| call.state = State::Waiting);
+                whole.app.again_call(&id);
+            },
+            |whole| {
+                let ended = Ok(tyts_calls::End::Stopped);
+                whole.app.call_transcribed(ended);
+            },
+        ),
+    ];
+    for (what, begin, end) in busy {
+        // Begun before.
+        let mut whole = Whole::with_plain_tracks();
+        whole.app.update();
+        begin(&mut whole);
+        assert!(!whole.shrinks(), "{what}: it goes on");
+        assert_eq!(whole.sizes(), [PLAIN; 2], "{what}");
+        whole.hears_late();
+        assert!(!whole.shrinks(), "{what}: it begins");
+        whole.hears_late();
+        end(&mut whole);
+        assert!(whole.shrinks(), "{what}: never again");
+    }
+}
+
+#[test]
+fn a_call_that_is_transcribed_now_is_made_smaller_and_what_failed_is_not_tried_for_ever() {
+    let mut whole = Whole::with_plain_tracks();
+    let file = whole
+        .place
+        .calls
+        .track(&whole.id, Track::Microphone)
+        .unwrap();
+    fs::create_dir(file.with_file_name("mic.wav.part")).unwrap();
+    whole.app.update();
+    whole.finish();
+    assert!(whole.sizes()[1] < PLAIN / 3 && whole.sizes()[0] == PLAIN);
+    assert!(!whole.app.calls.shrinking.left);
+    let id = whole.place.add("Boats", &["the oars are wet"]);
+    let from = track(whole.place.dir.path(), "c", &[0.25; 3]);
+    let to = whole.place.calls.track(&id, Track::Microphone).unwrap();
+    fs::rename(from, &to).unwrap();
+    whole.app.update();
+    assert!(whole.done().is_empty(), "nobody has told of it");
+    let ended = Ok(tyts_calls::End::Done { skipped: 0 });
+    whole.app.call_transcribed(ended);
+    whole.finish();
+    assert!(fs::metadata(to).unwrap().len() < PLAIN / 3);
+    assert_eq!(whole.sizes()[0], PLAIN);
+}
+
+#[test]
+fn a_call_is_deleted_or_transcribed_again_at_once_though_it_is_being_made_smaller() {
+    for what in [CallsWish::Delete, CallsWish::Again] {
+        let mut whole = Whole::with_plain_tracks();
+        whole.app.update();
+        whole.ask(what, 0, "");
+        if whole.app.calls.page.asks.is_some() {
+            whole.ask(CallsWish::Agree, 0, "");
+        }
+        assert!(!whole.shrinks());
+        if what == CallsWish::Again {
+            assert_eq!(whole.sizes(), [PLAIN; 2]);
+            assert!(whole.place.calls.list()[0].state == State::Waiting);
+        } else {
+            assert!(whole.place.calls.list().is_empty());
+        }
+    }
+}
+
+#[test]
+fn while_tyts_waits_to_end_no_track_is_made_smaller() {
+    draw_to_memory();
+    let mut whole = Whole::with_plain_tracks();
+    whole.app.update();
+    whole.waits_for_the_disk();
+    assert!(!whole.shrinks(), "it stops");
+    whole.hears_late();
+    whole.app.update();
+    assert!(!whole.shrinks(), "and no other begins");
+}
+
+#[test]
+fn the_end_of_tyts_does_not_wait_for_a_track() {
+    draw_to_memory();
+    let mut whole = Whole::with_plain_tracks();
+    whole.app.update();
+    assert!(whole.app.calls.shrinking.asked);
+    whole.quit();
+    assert!(whole.leaves());
+    assert!(!whole.shrinks(), "it stops too");
+    whole.hears_late();
+    assert!(!whole.shrinks(), "and no other begins");
+    assert_eq!(whole.sizes(), [PLAIN; 2]);
+}
+
 /// Else the next start of Tyts would transcribe it.
 #[test]
 fn tyts_does_not_end_before_a_file_given_up_is_deleted() {

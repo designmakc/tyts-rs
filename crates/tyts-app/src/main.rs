@@ -821,6 +821,7 @@ impl App {
         }
         // Whatever has changed in the dictation comes here.
         self.translation.dictates(self.state.dictation.hears());
+        self.shrink_calls();
     }
 
     /// Out of sight at once, though a phrase may still be on its way to the program.

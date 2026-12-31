@@ -1167,6 +1167,8 @@ struct Whole {
     typed: Arc<std::sync::Mutex<Vec<String>>>,
     /// What the disk is to do for the rest of Tyts.
     jobs: Rc<RefCell<Vec<crate::jobs::Job>>>,
+    /// What the disk has said, and Tyts has not heard yet.
+    late: Vec<Told>,
 }
 
 impl Whole {
@@ -1193,9 +1195,26 @@ impl Whole {
             asked,
             typed,
             jobs,
+            late: vec![],
         };
         whole.open(&whole.id.clone());
         whole
+    }
+
+    /// The call is open, and its tracks are as they were recorded.
+    fn with_plain_tracks() -> Whole {
+        let mut whole = Whole::new();
+        for (side, name) in [(Track::Microphone, "a"), (Track::Computer, "b")] {
+            let from = track(whole.place.dir.path(), name, &[0.25; 3]);
+            fs::rename(from, whole.place.calls.track(&whole.id, side).unwrap()).unwrap();
+        }
+        whole.app.calls.shrinking.left = true;
+        whole
+    }
+
+    fn hears_late(&mut self) {
+        let told = std::mem::take(&mut self.late);
+        self.hear(told);
     }
 
     fn open(&mut self, id: &str) {

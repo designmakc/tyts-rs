@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tyts_core::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
 
+use crate::recorder::TO_GO_ON;
+use crate::track::{is_plain, shrunk};
 use crate::{Line, Said, repair};
 
 const CALL: &str = "call.json";
@@ -38,7 +40,7 @@ const NUMBER: &str = "%Y-%m-%d_%H%M%S";
 /// Words before and after the one that was looked for.
 const AROUND: (usize, usize) = (4, 7);
 /// How long all the files are waited for that another program has at the start, and how often they are tried: on
-/// Windows whatever looks for viruses may keep a file to itself for a moment.
+/// Windows whatever looks for viruses may keep a file to itself for a moment. A new recording begins only after it.
 const PATIENCE: Duration = Duration::from_secs(1);
 const TRY: Duration = Duration::from_millis(50);
 
@@ -302,6 +304,52 @@ impl Calls {
             }
         }
         Ok(freed)
+    }
+
+    /// A track of a transcribed call that is not made smaller yet, and is none of `but`.
+    pub fn next_to_shrink(&self, but: &[(String, Track)]) -> Option<(String, Track)> {
+        let done = self.list().into_iter().filter(|c| c.state == State::Done);
+        let mut tracks =
+            done.flat_map(|c| [Track::Microphone, Track::Computer].map(|t| (c.id.clone(), t)));
+        tracks.find(|next| {
+            let plain = || is_plain(&self.track(&next.0, next.1).ok()?).ok();
+            !but.contains(next) && plain() == Some(true)
+        })
+    }
+
+    /// Makes a track of a transcribed call four times smaller; how many bytes that freed. None: the call is not
+    /// transcribed, or `go_on` said no. Whatever goes wrong, the track is as it was. `free`: how much space there is
+    /// in a folder; nothing begins where the system does not say. Not under the lock but for the last moment: an hour takes seconds.
+    pub fn shrink(
+        &self,
+        id: &str,
+        track: Track,
+        free: impl Fn(&Path) -> Option<u64>,
+        go_on: impl Fn() -> bool,
+    ) -> io::Result<Option<u64>> {
+        let folder = self.not_newer(id)?;
+        let is_done = || self.look(id).is_some_and(|call| call.state == State::Done);
+        if !is_done() {
+            return Ok(None);
+        }
+        let file = self.track(id, track)?;
+        if !is_plain(&file)? {
+            return Ok(Some(0));
+        }
+        let room = |size| {
+            if free(&folder).is_none_or(|free| free < size + TO_GO_ON) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        };
+        let Some(part) = shrunk(&file, room, go_on)? else {
+            return Ok(None);
+        };
+        let _changing = self.lock();
+        if !is_done() {
+            return Ok(None);
+        }
+        part.replace(&file).map(Some)
     }
 
     /// Puts in order what was going on when the program was killed: the calls that now wait to be transcribed. One
@@ -999,6 +1047,142 @@ mod tests {
         );
         assert!(calls.recover().is_empty());
         assert_eq!(calls.list().len(), 6);
+    }
+
+    /// A call in this state with so much sound on each side.
+    fn with_sound(calls: &Calls, state: State, seconds: usize) -> String {
+        let id = calls.create(Kind::Call, "", None).unwrap().id;
+        record(calls, &id, Track::Microphone, seconds);
+        record(calls, &id, Track::Computer, seconds);
+        calls.change(&id, |c| c.state = state).unwrap();
+        id
+    }
+
+    fn shrinks(calls: &Calls, id: &str) -> io::Result<Option<u64>> {
+        calls.shrink(id, Track::Microphone, |_| Some(u64::MAX), || true)
+    }
+
+    fn mic(calls: &Calls, id: &str) -> PathBuf {
+        calls.track(id, Track::Microphone).unwrap()
+    }
+
+    fn leaves_no_part(file: &Path) {
+        assert!(!file.with_file_name("mic.wav.part").exists());
+    }
+
+    #[test]
+    fn only_the_tracks_of_a_done_call_are_to_be_made_smaller_and_each_once() {
+        let (_dir, calls) = library();
+        for state in [
+            State::Recording,
+            State::Waiting,
+            State::Transcribing,
+            State::Failed,
+        ] {
+            let id = with_sound(&calls, state, 1);
+            assert!(shrinks(&calls, &id).unwrap().is_none());
+            assert_eq!(fs::metadata(mic(&calls, &id)).unwrap().len(), 44 + 32_000);
+        }
+        assert!(calls.next_to_shrink(&[]).is_none());
+        let id = with_sound(&calls, State::Done, 2);
+        let silent = calls.create(Kind::Note, "", None).unwrap().id;
+        calls.change(&silent, |c| c.state = State::Done).unwrap();
+
+        let first = (id.clone(), Track::Microphone);
+        let second = (id.clone(), Track::Computer);
+        assert!(calls.next_to_shrink(&[]).as_ref() == Some(&first));
+        assert!(calls.next_to_shrink(std::slice::from_ref(&first)).as_ref() == Some(&second));
+        assert!(calls.next_to_shrink(&[first, second.clone()]).is_none());
+        let before = fs::metadata(mic(&calls, &id)).unwrap().len();
+        let freed = shrinks(&calls, &id).unwrap().unwrap();
+        let file = mic(&calls, &id);
+        assert_eq!(fs::metadata(&file).unwrap().len(), before - freed);
+        assert!(freed > before * 7 / 10);
+        leaves_no_part(&file);
+        assert_eq!(
+            crate::TrackReader::open(&file).unwrap().length(),
+            Duration::from_secs(2)
+        );
+        assert!(calls.next_to_shrink(&[]) == Some(second));
+        // Once more frees nothing.
+        assert_eq!(shrinks(&calls, &id).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn a_shrinking_that_is_stopped_or_fails_leaves_the_track_as_it_was() {
+        use std::cell::Cell;
+        let (_dir, calls) = library();
+        let id = with_sound(&calls, State::Done, 5);
+        let file = mic(&calls, &id);
+        let part = file.with_file_name("mic.wav.part");
+        // As a Tyts that was killed left it.
+        fs::write(&part, "half").unwrap();
+        let was = fs::read(&file).unwrap();
+        let go =
+            |on: &dyn Fn() -> bool| calls.shrink(&id, Track::Microphone, |_| Some(u64::MAX), on);
+        let asked = Cell::new(0);
+        let count = |at: usize, then: &dyn Fn() -> bool| {
+            asked.set(asked.get() + 1);
+            asked.get() != at || then()
+        };
+        // How often it asks: at every piece, and before the track is replaced.
+        for at in 1..=4 {
+            asked.set(0);
+            assert_eq!(go(&|| count(at, &|| false)).unwrap(), None, "{at}");
+            assert_eq!(fs::read(&file).unwrap(), was);
+            leaves_no_part(&file);
+        }
+        // The disk has lost some of it.
+        asked.set(0);
+        let cut = || {
+            let part = fs::File::options().write(true).open(&part).unwrap();
+            part.set_len(1000).unwrap();
+            true
+        };
+        assert!(go(&|| count(4, &cut)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), was);
+        leaves_no_part(&file);
+        // The call is transcribed anew.
+        asked.set(0);
+        let again = || {
+            calls.change(&id, |c| c.state = State::Waiting).unwrap();
+            true
+        };
+        assert_eq!(go(&|| count(4, &again)).unwrap(), None);
+        assert_eq!(fs::read(&file).unwrap(), was);
+        leaves_no_part(&file);
+        // It is replaced by nothing when it cannot be.
+        calls.change(&id, |c| c.state = State::Done).unwrap();
+        asked.set(0);
+        let blocks = || {
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+            true
+        };
+        assert!(go(&|| count(4, &blocks)).is_err());
+        leaves_no_part(&file);
+    }
+
+    #[test]
+    fn without_room_for_the_smaller_one_nothing_begins() {
+        let (_dir, calls) = library();
+        let id = with_sound(&calls, State::Done, 5);
+        let file = mic(&calls, &id);
+        let was = fs::read(&file).unwrap();
+        let small = 60 + 80_000_u64.div_ceil(505) * 256;
+        let room = |free| calls.shrink(&id, Track::Microphone, move |_| free, || true);
+        // Nor where the system does not say how much there is.
+        for free in [Some(small + 49_999_999), None] {
+            let why = room(free).unwrap_err();
+            assert_eq!(why.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(fs::read(&file).unwrap(), was);
+            leaves_no_part(&file);
+        }
+        assert!(
+            room(Some(small + 50_000_000))
+                .unwrap()
+                .is_some_and(|f| f > 0)
+        );
     }
 
     /// Another program has the file: until this is dropped nobody else reads or writes it.

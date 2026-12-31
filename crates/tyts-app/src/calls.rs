@@ -19,6 +19,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, Vec
 use tyts_calls::{CALL_PROGRAMS, Call, Calls, Format, KEEP, Kind, Panel, PanelStage, State, Track};
 use tyts_core::{CallAuto, Lang, Settings};
 
+use crate::dictation::Phase;
 use crate::general::{pick, show_in_folder};
 use crate::jobs::Quits;
 use crate::phrases::when_said;
@@ -27,7 +28,7 @@ use crate::{
     App, AppWindow, CallLine, CallProgram, CallRow, CallsAsks, CallsPlace, CallsView, CallsWish,
     FileRow, later,
 };
-use disk::{Change, Disk, Do, LineAt, Opened, Told, Trouble};
+use disk::{Change, Disk, Do, LineAt, Opened, Shrunk, Told, Trouble};
 use files::{Files, Now, why_not_read};
 use play::{Player, Playing};
 
@@ -428,7 +429,7 @@ impl CallsPage {
                 });
             }
             // See `App::calls_told`.
-            Told::Text { .. } | Told::Folder(_) => {}
+            Told::Text { .. } | Told::Folder(_) | Told::Shrunk(_) => {}
         }
         vec![]
     }
@@ -1102,6 +1103,17 @@ pub struct CallsDesk {
     ticks: Timer,
     saves: Timer,
     looks: Timer,
+    pub shrinking: Shrinking,
+}
+
+/// The tracks of the transcribed calls are made smaller when Tyts has nothing else to do.
+pub struct Shrinking {
+    /// There may be some left.
+    pub left: bool,
+    /// The disk is asked, and has not answered.
+    asked: bool,
+    /// Not before Tyts is started again.
+    failed: Vec<(String, Track)>,
 }
 
 impl CallsDesk {
@@ -1113,16 +1125,24 @@ impl CallsDesk {
             ticks: Timer::default(),
             saves: Timer::default(),
             looks: Timer::default(),
+            shrinking: Shrinking {
+                left: true,
+                asked: false,
+                failed: vec![],
+            },
         }
     }
 
     pub fn ask(&mut self, what: Do) {
-        let disk = self.disk.get_or_insert_with(|| {
+        self.disk().ask(what);
+    }
+
+    fn disk(&mut self) -> &Disk {
+        self.disk.get_or_insert_with(|| {
             Disk::start(self.calls.clone(), |told| {
                 later(|app| app.calls_told(told));
             })
-        });
-        disk.ask(what);
+        })
     }
 }
 
@@ -1215,8 +1235,46 @@ impl App {
         }
     }
 
+    /// Makes the next track smaller, or stops that when there is something else to do. After whatever may
+    /// change that.
+    pub fn shrink_calls(&mut self) {
+        let caller = &self.calling.caller;
+        let is_free = caller.is_ready()
+            && !caller.busy()
+            && caller.transcribing().is_none()
+            && self.state.dictation.phase() == Phase::Idle
+            && self.calls.page.playing.is_none()
+            && !self.calls.page.is_busy()
+            && !self.quits_now();
+        let CallsDesk {
+            disk, shrinking, ..
+        } = &mut self.calls;
+        if shrinking.asked {
+            if let (false, Some(disk)) = (is_free, disk) {
+                disk.stop_shrinking();
+            }
+        } else if is_free && shrinking.left {
+            shrinking.asked = true;
+            let but = shrinking.failed.clone();
+            self.calls.disk().shrink(but);
+        }
+    }
+
+    fn shrunk(&mut self, how: Shrunk) {
+        let shrinking = &mut self.calls.shrinking;
+        shrinking.asked = false;
+        match how {
+            Shrunk::One | Shrunk::Stopped => {}
+            Shrunk::Nothing => shrinking.left = false,
+            Shrunk::Failed(id, track) => shrinking.failed.push((id, track)),
+        }
+        self.shrink_calls();
+    }
+
     fn calls_told(&mut self, told: Told) {
         match told {
+            // Nothing of it is on the page.
+            Told::Shrunk(how) => return self.shrunk(how),
             Told::Text { turn, text } if !self.calls.page.copy_made(turn, text.is_ok()) => {}
             Told::Text { text: Err(_), .. } => {}
             Told::Text { text: Ok(text), .. } => {
@@ -1333,6 +1391,7 @@ impl App {
         if let Some(ui) = &self.window {
             show(ui, &self.calls.page, &self.state.settings);
         }
+        self.shrink_calls();
     }
 
     /// What is recorded now, or how it goes on.

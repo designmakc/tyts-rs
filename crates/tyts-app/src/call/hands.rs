@@ -244,6 +244,7 @@ impl App {
             Ok(End::Done { skipped }) => tyts_core::log!("not transcribed in a call: {skipped}"),
             Err(e) => tyts_core::log!("a call is not transcribed: {e}"),
         }
+        self.calls.shrinking.left = true;
         let does = self.calling.caller.transcribed();
         self.do_calls(does);
     }
@@ -304,6 +305,7 @@ impl App {
         }
         self.calls_recorded(recorded);
         self.show_call();
+        self.shrink_calls();
     }
 
     fn do_call(&mut self, what: Does) {

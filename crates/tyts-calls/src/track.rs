@@ -218,33 +218,83 @@ impl TrackReader {
     }
 }
 
+/// Whether it is a track that `shrink` has not made smaller yet.
+pub(crate) fn is_plain(file: &Path) -> io::Result<bool> {
+    Ok(matches!(TrackReader::open(file)?.form, Form::Plain))
+}
+
 /// Makes a track four times smaller, with a little noise: IMA ADPCM, which every player knows. Through
 /// `<file>.part`, so that a failure leaves the track as it was.
 pub fn shrink(file: &Path) -> io::Result<()> {
-    let mut track = TrackReader::open(file)?;
-    if let Form::Small = track.form {
-        return Ok(());
+    if is_plain(file)?
+        && let Some(part) = shrunk(file, |_| Ok(()), || true)?
+    {
+        part.replace(file)?;
     }
+    Ok(())
+}
+
+/// A smaller copy of a track beside it, whole and on the disk. Dropped, it is deleted.
+pub(crate) struct Part(PathBuf);
+
+impl Part {
+    /// How many bytes that frees.
+    pub(crate) fn replace(self, file: &Path) -> io::Result<u64> {
+        let was = fs::metadata(file)?.len();
+        let is = fs::metadata(&self.0)?.len();
+        fs::rename(&self.0, file)?;
+        Ok(was.saturating_sub(is))
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // After `replace` there is none. Left behind, it goes at the next try.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `room` is told how many bytes it takes, before it begins. `go_on` is asked before every 2 s of the sound, and
+/// at the end. None: it was stopped.
+pub(crate) fn shrunk(
+    file: &Path,
+    room: impl FnOnce(u64) -> io::Result<()>,
+    go_on: impl Fn() -> bool,
+) -> io::Result<Option<Part>> {
+    let mut track = TrackReader::open(file)?;
     let part = part_of(file);
     match fs::remove_file(&part) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
+    room(SMALL_HEADER + track.samples.div_ceil(IN_BLOCK as u64) * BLOCK as u64)?;
     let mut out = File::create_new(&part)?;
-    let written = write_small(&mut track, &mut out);
-    // Windows replaces no file that is open.
-    drop((track, out));
-    let done = written.and_then(|()| fs::rename(&part, file));
-    if done.is_err() {
-        let _ = fs::remove_file(&part);
+    let part = Part(part);
+    let whole = write_small(&mut track, &mut out, &go_on);
+    // Windows replaces no file that is open, and deletes none.
+    drop(out);
+    if !whole? || !go_on() {
+        return Ok(None);
     }
-    done
+    let there = TrackReader::open(&part.0)?;
+    if there.samples != track.samples || !matches!(there.form, Form::Small) {
+        return Err(not_a_track());
+    }
+    Ok(Some(part))
 }
 
-fn write_small(track: &mut TrackReader, out: &mut File) -> io::Result<()> {
+/// False: it was stopped.
+fn write_small(
+    track: &mut TrackReader,
+    out: &mut File,
+    go_on: impl Fn() -> bool,
+) -> io::Result<bool> {
     out.write_all(&small_header(track.samples))?;
     let (mut at, mut index) = (0, 0);
     while at < track.samples {
+        if !go_on() {
+            return Ok(false);
+        }
         let samples = track.samples_at(at, (track.samples - at).min(PIECE as u64))?;
         at += samples.len() as u64;
         let mut bytes = Vec::with_capacity(PIECE / IN_BLOCK * BLOCK);
@@ -253,7 +303,8 @@ fn write_small(track: &mut TrackReader, out: &mut File) -> io::Result<()> {
         }
         out.write_all(&bytes)?;
     }
-    out.sync_all()
+    out.sync_all()?;
+    Ok(true)
 }
 
 /// `mic.wav` → `mic.wav.part`.
