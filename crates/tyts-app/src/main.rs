@@ -819,6 +819,8 @@ impl App {
                 Do::Quit => self.quit(),
             }
         }
+        // Whatever has changed in the dictation comes here.
+        self.translation.dictates(self.state.dictation.hears());
     }
 
     /// Out of sight at once, though a phrase may still be on its way to the program.

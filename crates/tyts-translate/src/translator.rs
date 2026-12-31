@@ -6,7 +6,7 @@ use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 use std::{fmt, fs, io, thread};
@@ -128,7 +128,9 @@ impl Turns {
 
 /// The thread ends when this is dropped, after the question it is at.
 pub struct Translator {
-    orders: Sender<Order>,
+    /// None: only to look whether to rest.
+    orders: Sender<Option<Order>>,
+    rests: Arc<AtomicBool>,
     turns: Arc<Turns>,
 }
 
@@ -172,27 +174,42 @@ impl Translator {
         let (orders, receiver) = channel();
         let turns = Arc::<Turns>::default();
         let current = Arc::clone(&turns);
+        let rests = Arc::<AtomicBool>::default();
+        let rests_now = Arc::clone(&rests);
         thread::spawn(move || {
             Desk {
                 parts,
                 engine: None,
                 turns: current,
+                rests: rests_now,
             }
             .work(&receiver, rest, tell);
         });
-        Translator { orders, turns }
+        Translator {
+            orders,
+            rests,
+            turns,
+        }
     }
 
     /// The answer comes with `number`, unless another question of the same place comes first.
     pub fn ask(&self, place: Place, number: u64, ask: Ask) {
         let turn = self.turns.next(place);
         // The thread ends only with the translator.
-        let _ = self.orders.send(Order {
+        let _ = self.orders.send(Some(Order {
             place,
             turn,
             number,
             ask,
-        });
+        }));
+    }
+
+    /// While `now` lasts the engine does not stay after what it is asked: something else needs the memory.
+    /// Nothing is waited for here.
+    pub fn rest_now(&self, now: bool) {
+        if !self.rests.swap(now, Ordering::SeqCst) && now {
+            let _ = self.orders.send(None);
+        }
     }
 
     /// The last question of this place needs no answer any more.
@@ -212,18 +229,27 @@ struct Desk<E> {
     parts: Parts<E>,
     engine: Option<Loaded<E>>,
     turns: Arc<Turns>,
+    rests: Arc<AtomicBool>,
 }
 
 impl<E> Desk<E> {
-    fn work(mut self, orders: &Receiver<Order>, rest: Duration, tell: impl Fn(Place, u64, Told)) {
+    fn work(
+        mut self,
+        orders: &Receiver<Option<Order>>,
+        rest: Duration,
+        tell: impl Fn(Place, u64, Told),
+    ) {
         loop {
             let order = if self.engine.is_some() {
-                orders.recv_timeout(rest)
+                // What is asked already comes first all the same.
+                let now = self.rests.load(Ordering::SeqCst);
+                orders.recv_timeout(if now { Duration::ZERO } else { rest })
             } else {
                 orders.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             let order = match order {
-                Ok(order) => order,
+                Ok(Some(order)) => order,
+                Ok(None) => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     self.engine = None;
                     continue;
@@ -600,6 +626,67 @@ mod tests {
         assert_eq!(text(b.answer("B.", "ru", "en")), "en(B.)");
         assert_eq!(b.log.take()[..2], ["start", "load ru-en"]);
         b.until("end");
+    }
+
+    #[test]
+    fn asked_to_rest_the_engine_goes_at_once_and_comes_back() {
+        let b = bench(LONG, vec![]);
+        b.answer("A.", "ru", "en");
+        b.log.take();
+        b.translator.rest_now(true);
+        b.until("end");
+        b.translator.rest_now(false);
+        b.log.take();
+        assert_eq!(text(b.answer("B.", "ru", "en")), "en(B.)");
+        // It stays again.
+        assert_eq!(text(b.answer("C.", "ru", "en")), "en(C.)");
+        assert_eq!(b.log.take(), ["start", "load ru-en", "ru-en", "ru-en"]);
+    }
+
+    #[test]
+    fn what_is_asked_already_is_translated_before_the_rest() {
+        let b = bench(LONG, vec![]);
+        let hold = b.gate.lock().unwrap();
+        b.ask(Place::Card, 1, "A.", "ru", "en");
+        b.until("ru-en");
+        b.ask(Place::InPlace, 2, "B.", "ru", "en");
+        b.translator.rest_now(true);
+        drop(hold);
+        for (place, number, is) in [(Place::Card, 1, "en(A.)"), (Place::InPlace, 2, "en(B.)")] {
+            let told = b.next();
+            assert_eq!((told.0, told.1, text(told.2)), (place, number, is.into()));
+        }
+        b.until("end");
+        // One engine for both.
+        assert_eq!(
+            b.log.take(),
+            ["start", "load ru-en", "ru-en", "ru-en", "end"]
+        );
+    }
+
+    #[test]
+    fn a_rest_that_is_over_before_the_translation_lets_nothing_go() {
+        let b = bench(LONG, vec![]);
+        let hold = b.gate.lock().unwrap();
+        b.ask(Place::Card, 1, "A.", "ru", "en");
+        b.until("ru-en");
+        b.translator.rest_now(true);
+        b.translator.rest_now(false);
+        drop(hold);
+        b.next();
+        b.answer("B.", "ru", "en");
+        assert_eq!(b.log.take(), ["start", "load ru-en", "ru-en", "ru-en"]);
+    }
+
+    #[test]
+    fn asked_while_it_rests_a_text_is_translated_and_the_engine_goes_again() {
+        let b = bench(LONG, vec![]);
+        b.translator.rest_now(true);
+        for _ in 0..2 {
+            assert_eq!(text(b.answer("A.", "ru", "en")), "en(A.)");
+            b.until("end");
+            assert_eq!(b.log.take(), ["start", "load ru-en", "ru-en", "end"]);
+        }
     }
 
     #[test]

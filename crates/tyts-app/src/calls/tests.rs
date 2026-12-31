@@ -2370,10 +2370,21 @@ impl Whole {
         self.app.heard(crate::keys::Heard::Pressed(action, 3));
     }
 
+    /// A dictation, whatever this computer allows: nobody is asked for the microphone.
+    fn begins(&mut self) {
+        let does = self.app.state.dictation.pressed(1);
+        self.app.perform(does);
+    }
+
+    /// The number of the phrase of now.
+    fn phrase(&self) -> u64 {
+        let mut numbers = 0..100;
+        numbers.find(|n| self.app.worker.is_current(*n)).unwrap()
+    }
+
     /// The program took what was typed.
     fn lands(&mut self) {
-        let mut numbers = 0..100;
-        let number = numbers.find(|n| self.app.worker.is_current(*n)).unwrap();
+        let number = self.phrase();
         let typed = crate::worker::Told::Typed(true);
         self.app.heard(crate::keys::Heard::Told(number, typed));
         assert_eq!(self.phase(), crate::dictation::Phase::Idle);
@@ -2602,6 +2613,71 @@ fn told_of_what_is_not_saved_after_a_call_the_person_may_type_again() {
     whole.lands();
     whole.presses(Action::Again);
     assert_eq!(whole.phase(), crate::dictation::Phase::Working);
+}
+
+/// Both together would take more memory than Tyts may.
+#[test]
+fn the_translator_rests_while_a_phrase_is_said_and_recognized_and_no_longer() {
+    use crate::keys::Heard;
+    use crate::worker::Told;
+    draw_to_memory();
+    let mut whole = Whole::new();
+    let ends: [fn(&mut Whole); 6] = [
+        |whole| whole.app.heard(Heard::Escape),
+        |whole| {
+            let number = whole.phrase();
+            let failed = Told::Failed(crate::dictation::Trouble::NoMicrophone);
+            whole.app.heard(Heard::Told(number, failed));
+        },
+        |whole| whole.app.heard(Heard::Pressed(Action::Pause, 2)),
+        |whole| {
+            whole.app.heard(Heard::Pressed(Action::Pause, 2));
+            whole.says();
+            let does = whole.app.state.dictation.recognized("a".into(), "a".into());
+            whole.app.perform(does);
+        },
+        |whole| {
+            let (number, app) = (whole.phrase(), &mut whole.app);
+            app.heard(Heard::Told(number, Told::Opened));
+            app.heard(Heard::Pressed(Action::Dictate, 3));
+            assert!(app.state.dictation.recognizes());
+            assert!(app.translation.dictates, "it is being recognized");
+            app.heard(Heard::Told(number, Told::Heard(String::new())));
+        },
+        |whole| {
+            whole.app.leave();
+        },
+    ];
+    for (i, end) in ends.into_iter().enumerate() {
+        assert!(!whole.app.translation.dictates, "{i}");
+        whole.begins();
+        assert!(whole.app.translation.dictates, "{i}");
+        end(&mut whole);
+        assert!(!whole.app.translation.dictates, "{i}: it is over");
+        if whole.phase() == crate::dictation::Phase::Working {
+            whole.lands();
+        }
+    }
+}
+
+#[test]
+fn an_open_card_stays_while_a_phrase_is_said() {
+    draw_to_memory();
+    let mut whole = Whole::new();
+    whole.has_a_card();
+    whole.begins();
+    assert!(whole.app.translation.dictates);
+    assert!(whole.app.translation.translating.card.can_paste());
+}
+
+#[test]
+fn the_last_phrase_typed_again_leaves_the_translator_alone() {
+    draw_to_memory();
+    let mut whole = Whole::new();
+    whole.dictated();
+    whole.presses(Action::Again);
+    assert_eq!(whole.phase(), crate::dictation::Phase::Working);
+    assert!(!whole.app.translation.dictates);
 }
 
 #[test]

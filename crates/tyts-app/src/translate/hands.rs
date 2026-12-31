@@ -76,6 +76,8 @@ pub struct Hands {
     person: Rc<RefCell<Person>>,
     /// Started with the first text.
     translator: Option<Translator>,
+    /// A phrase is said or recognized: the engine does not stay in memory beside that.
+    pub dictates: bool,
     pub frame: Option<Frame>,
     /// The program the card took the keyboard from.
     front: Option<InFront>,
@@ -116,6 +118,7 @@ impl Hands {
             removing: vec![],
             person,
             translator: None,
+            dictates: false,
             frame: None,
             front: None,
             targets: BTreeMap::new(),
@@ -142,14 +145,23 @@ impl Hands {
             // Without the file the first text says that the engine does not start.
             let engine = engine_file().unwrap_or_default();
             let models = Arc::clone(&self.models);
-            Translator::start(engine, cache, models, |place, number, told| {
+            let translator = Translator::start(engine, cache, models, |place, number, told| {
                 later(move |app| {
                     let translating = &mut app.translation.translating;
                     let does = translating.told(place, number, told, Instant::now());
                     app.translate(does);
                 });
-            })
+            });
+            translator.rest_now(self.dictates);
+            translator
         })
+    }
+
+    pub fn dictates(&mut self, now: bool) {
+        self.dictates = now;
+        if let Some(translator) = &self.translator {
+            translator.rest_now(now);
+        }
     }
 
     /// The work, for a thread of its own.

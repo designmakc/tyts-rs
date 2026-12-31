@@ -113,6 +113,11 @@ impl Dictation {
         self.phase == Phase::Working && !self.typing
     }
 
+    /// A phrase is being said or recognized.
+    pub fn hears(&self) -> bool {
+        self.phase != Phase::Idle && !self.typing
+    }
+
     /// Esc is Tyts's own while there is a phrase to throw away.
     pub fn takes_esc(&self) -> bool {
         self.phase != Phase::Idle && !self.typing && !self.kept_only && !self.leaving
