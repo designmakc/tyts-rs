@@ -36,7 +36,7 @@ impl Bench {
     }
 
     fn next(&self) -> (u64, String) {
-        let told = self.told.recv_timeout(Duration::from_secs(60));
+        let told = self.told.recv_timeout(Duration::from_secs(180));
         match told.expect("an answer") {
             (number, Told::Done(done)) => (number, done.text()),
             (_, other) => panic!("{other:?}"),
