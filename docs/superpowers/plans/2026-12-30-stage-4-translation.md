@@ -124,12 +124,13 @@ pub fn paragraphs(lines: &[Seen]) -> String;                                    
 
 ```rust
 pub enum Snip { Picture(Vec<u8>), Cancelled }                      // PNG
-pub fn snip() -> Result<Snip, SnipError>;                          // свой поток; NotAllowed — нет разрешения на экран (Mac)
-pub fn recognize(png: &[u8], languages: &[String]) -> Result<Vec<(String, Vec<SeenLine>)>, OcrError>;   // по чтению на каждый движок; NoEngine — ни одного языка
+impl Paster { pub fn snip(&self) -> Result<Snip, SnipError>; }     // свой поток, до 2 минут; NotAllowed — нет разрешения на экран (Mac), Busy, System(i32)
+pub fn recognize(png: &[u8], languages: &[String]) -> Result<Vec<(String, Vec<SeenLine>)>, OcrError>;   // по чтению на каждый движок; NoEngine — ни одного языка, Picture — картинку не прочитать
 ```
 
 - Mac: выделение самой macOS (`/usr/sbin/screencapture -i`, файл во временной папке удаляется сразу), Vision. Windows: `ms-screenclip:` и картинка из буфера в течение двух минут, буфер возвращается; копия без картинки — человек передумал; `Windows.Media.Ocr` прямо из Rust, без PowerShell, мелкий текст увеличивается вдвое.
 - Картинка и текст не попадают в журналы и не остаются на диске.
+- Уточнено 2026-12-31. `snip` живёт в `Paster`: на Windows снимок приходит через буфер, а за ним следит один поток. Вставка, выделение или новый снимок заканчивают ожидание ответом `Cancelled`. Разрешение на запись экрана — рядом с микрофоном в `access`. Новая Windows может сама сохранять снимки в «Снимки экрана»: сказать об этом на странице перевода.
 
 - [ ] **Шаг 1.** Тесты: распознать нарисованную в тесте картинку с русским и английским текстом; пустая картинка; мелкий шрифт; испорченный PNG. На Windows — если на машине CI есть движок, иначе `NoEngine`.
 - [ ] **Шаг 2.** Код. Коммит `platform: a piece of the screen and its text`.
