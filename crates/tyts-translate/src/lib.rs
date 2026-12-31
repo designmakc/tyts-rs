@@ -1,6 +1,7 @@
 //! Translation without the internet: Mozilla's Bergamot, the translator of Firefox, inside wasmtime.
 //! The rest of Tyts names neither.
 
+mod card;
 mod embind;
 mod engine;
 mod languages;
@@ -8,16 +9,19 @@ mod models;
 mod picture;
 mod sentences;
 mod text;
+mod translator;
 
 use std::path::PathBuf;
 use std::{fmt, io};
 
+pub use card::{Card, Do, NotRead, Outcome, Pair, Side, Stage, Why};
 pub use engine::Engine;
 pub use languages::{LANGUAGES, Language, LanguageWords, language_of, target_for};
 pub use models::{ModelState, Models};
 pub use picture::{Seen, paragraphs, pick};
 pub use sentences::{split_sentences, unwrap_lines};
 pub use text::{Line, cut_long, plain_text, translate_text};
+pub use translator::{Ask, Done, MAX_TEXT, Place, Told, Translator};
 
 /// The files of one direction, such as Russian to English.
 #[derive(Clone, Debug)]

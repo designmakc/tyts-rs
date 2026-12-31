@@ -1,5 +1,5 @@
 //! With the real engine and the real models of the old Tyts, which are only read.
-//! `cargo test -p tyts-translate -- --ignored`; the engine comes from `./scripts/old-tyts.sh`.
+//! `cargo test -p tyts-translate -- --ignored`.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -17,9 +17,8 @@ fn lines(text: &str) -> Vec<String> {
 }
 
 fn wasm() -> Vec<u8> {
-    let file =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vendor/bergamot/bergamot.wasm");
-    fs::read(file).expect("run ./scripts/old-tyts.sh")
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/translate/bergamot.wasm");
+    fs::read(file).expect("the engine")
 }
 
 fn engine() -> Engine {

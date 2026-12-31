@@ -1,15 +1,24 @@
 //! A text translated as it is: each sentence beside its translation, lines and list markers kept.
 
+use std::fmt;
+
 use crate::TranslateError;
 use crate::sentences::{is_space, line_units, unwrap_lines};
 
 /// One line of a text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Line {
     /// The marker of a list item or a quote.
     pub prefix: String,
     /// Each sentence and its translation. None: an empty line.
     pub pairs: Vec<(String, String)>,
+}
+
+// What the person translates is never printed.
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Line({} sentences)", self.pairs.len())
+    }
 }
 
 /// Translates with `run`, which takes sentences and two codes. Through English when neither language is

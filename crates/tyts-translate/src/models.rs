@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use serde::Deserialize;
-use tyts_core::{DownloadError, Pinned, copy_pinned, fetch};
+use tyts_core::{DownloadError, Pinned, fetch};
 
 use crate::{LANGUAGES, ModelFiles};
 
@@ -139,29 +139,6 @@ impl Models {
         Ok(())
     }
 
-    /// Copies a language's models from `old`, old Tyts's folder of them, which is only read. False when a file is
-    /// missing there or is not what it should be: then nothing is copied.
-    pub fn take_over(&self, native: &str, old: &Path) -> io::Result<bool> {
-        let Some(mut files) = self.remotes(native) else {
-            return Ok(false);
-        };
-        let (folder, old) = (self.own_folder(native)?, old.join(native));
-        files.retain(|file| !file.is_in(&folder));
-        if !files.iter().all(|file| file.is_in(&old)) {
-            return Ok(false);
-        }
-        for (i, file) in files.iter().enumerate() {
-            let copied = copy_pinned(&file.pinned(""), &file.path(&old), &file.path(&folder));
-            if !matches!(copied, Ok(true)) {
-                for file in &files[..i] {
-                    let _ = fs::remove_file(file.path(&folder));
-                }
-                return copied;
-            }
-        }
-        Ok(true)
-    }
-
     /// Deletes a language's models; how many bytes that freed. What is no model stays, and so does its folder.
     pub fn remove(&self, native: &str) -> io::Result<u64> {
         if self.remotes(native).is_none() {
@@ -187,7 +164,7 @@ impl Models {
     }
 
     /// A language's folder, for writing and deleting; it may not exist yet. An error when it or the folder of all
-    /// models is a link: what is behind it, such as old Tyts's models, is not Tyts's own.
+    /// models is a link: what is behind it is not Tyts's own.
     fn own_folder(&self, native: &str) -> io::Result<PathBuf> {
         let folder = self.folder.join(native);
         for dir in [&self.folder, &folder] {
@@ -483,50 +460,18 @@ mod tests {
             assert!(b.models.files(code, "en").is_none());
             assert!(b.models.fetch(code, |_, _| true).is_err());
             assert_eq!(b.models.remove(code).unwrap(), 0);
-            assert!(!b.models.take_over(code, b.dir.path()).unwrap());
         }
         assert_eq!(names(b.dir.path()), ["mine"]);
         assert!(b.asked.lock().unwrap().is_empty());
     }
 
-    /// Another Tyts's folder with the whole of Ukrainian.
-    fn old(b: &Bench) -> PathBuf {
+    /// Somebody's folder with the whole of Ukrainian; Tyts's own is gone.
+    fn elsewhere(b: &Bench) -> PathBuf {
         b.models.fetch("uk", |_, _| true).unwrap();
-        let old = b.dir.path().join("old");
-        fs::rename(b.dir.path().join("models"), &old).unwrap();
+        let elsewhere = b.dir.path().join("elsewhere");
+        fs::rename(b.dir.path().join("models"), &elsewhere).unwrap();
         b.asked.lock().unwrap().clear();
-        old
-    }
-
-    #[test]
-    fn models_of_old_tyts_are_copied_instead_of_downloaded() {
-        let b = bench(&[]);
-        let old = old(&b);
-        let before = names(&old.join("uk"));
-        assert!(b.models.take_over("uk", &old).unwrap());
-        assert_eq!(b.models.state("uk"), ModelState::Ready);
-        assert_eq!(names(&b.dir.path().join("models").join("uk")), before);
-        assert_eq!(names(&old.join("uk")), before);
-        assert!(b.models.take_over("uk", &old).unwrap());
-        assert!(!b.models.take_over("ja", &old).unwrap());
-        assert!(b.asked.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_damaged_or_missing_file_of_old_tyts_leaves_nothing_copied() {
-        for last in 0..5 {
-            let b = bench(&[]);
-            let old = old(&b);
-            let file = old.join("uk").join(&names(&old.join("uk"))[last]);
-            let size = fs::metadata(&file).unwrap().len();
-            // The same size, other bytes: only the hash tells.
-            fs::write(&file, vec![b'?'; usize::try_from(size).unwrap()]).unwrap();
-            assert!(!b.models.take_over("uk", &old).unwrap());
-            assert!(names(&b.dir.path().join("models").join("uk")).is_empty());
-            fs::remove_file(&file).unwrap();
-            assert!(!b.models.take_over("uk", &old).unwrap());
-            assert!(names(&b.dir.path().join("models").join("uk")).is_empty());
-        }
+        elsewhere
     }
 
     /// A folder that leads to another one: on Windows the kind that needs no rights.
@@ -563,11 +508,14 @@ mod tests {
         for whole_root in [true, false] {
             for complete in [true, false] {
                 let b = bench(&[]);
-                let old = old(&b);
+                let source = elsewhere(&b);
                 let theirs = b.dir.path().join("theirs");
                 fs::create_dir_all(theirs.join("uk")).unwrap();
-                for name in names(&old.join("uk")).iter().skip(usize::from(!complete)) {
-                    fs::copy(old.join("uk").join(name), theirs.join("uk").join(name)).unwrap();
+                for name in names(&source.join("uk"))
+                    .iter()
+                    .skip(usize::from(!complete))
+                {
+                    fs::copy(source.join("uk").join(name), theirs.join("uk").join(name)).unwrap();
                 }
                 // Both would go if the folder were Tyts's own.
                 fs::write(theirs.join("uk/0123456789ab-other.bin"), "theirs").unwrap();
@@ -590,9 +538,6 @@ mod tests {
                 let refused = DownloadError::Disk(io::ErrorKind::NotADirectory);
                 assert_eq!(fetched, Err(refused), "{case}");
                 assert_eq!(held(&theirs), before, "fetch, {case}");
-                let taken = b.models.take_over("uk", &old).map_err(|e| e.kind());
-                assert_eq!(taken, Err(io::ErrorKind::NotADirectory), "{case}");
-                assert_eq!(held(&theirs), before, "take_over, {case}");
                 assert!(b.asked.lock().unwrap().is_empty());
             }
         }
@@ -601,7 +546,7 @@ mod tests {
     #[test]
     fn a_slash_at_the_end_does_not_hide_a_link() {
         let mut b = bench(&[]);
-        let theirs = old(&b);
+        let theirs = elsewhere(&b);
         let before = held(&theirs);
         link(&theirs, &b.dir.path().join("models"));
         b.models = Models::new(b.dir.path().join("models").join(""));
@@ -612,11 +557,10 @@ mod tests {
     #[test]
     fn a_data_folder_moved_behind_a_link_works() {
         let mut b = bench(&[]);
-        let old = old(&b);
         fs::create_dir(b.dir.path().join("moved")).unwrap();
         link(&b.dir.path().join("moved"), &b.dir.path().join("data"));
         b.models.folder = b.dir.path().join("data").join("models");
-        assert!(b.models.take_over("uk", &old).unwrap());
+        b.models.fetch("uk", |_, _| true).unwrap();
         assert_eq!(b.models.remove("uk").unwrap(), UK);
         b.models.fetch("uk", |_, _| true).unwrap();
         assert_eq!(names(&b.dir.path().join("moved/models/uk")).len(), 5);

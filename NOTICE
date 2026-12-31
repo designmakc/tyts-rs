@@ -5,6 +5,11 @@ based on Kryakl by ikstro (https://github.com/ikstro/kryakl), both MIT License.
 Speech recognition: tinyasr by dkaraush (https://github.com/dkaraush/tinyasr), code and models, Apache License 2.0.
   Its models were trained primarily on YODAS v3 (ESPnet), CC BY 3.0. Voice activity detection: Silero VAD, MIT License.
 
+Translation: Firefox Translations by Mozilla (https://github.com/mozilla/translations), the Bergamot translator built to
+  WebAssembly, Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/). assets/translate/bergamot.wasm is shipped
+  unmodified, version v0.6.0+eea6e5a8; its source is at the link above. The translation models are Mozilla's, under the
+  same license; they are not shipped, Tyts downloads a pair when it is asked to.
+
 Interface: Slint (https://slint.dev), used under the Slint Royalty-free License 2.0.
 
 Fonts: Inter 4.1 (https://github.com/rsms/inter) and JetBrains Mono 2.304 (https://github.com/JetBrains/JetBrainsMono),
