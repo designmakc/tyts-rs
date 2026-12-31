@@ -77,7 +77,7 @@ impl Awake { pub fn keep() -> Option<Awake>; }
 pub struct TrackWriter; impl TrackWriter { pub fn create(file: &Path) -> io::Result<TrackWriter>; pub fn write(&mut self, at: Duration, samples: &[f32]) -> io::Result<()>; pub fn finish(self) -> io::Result<Duration>; }
 pub fn repair(file: &Path) -> io::Result<Duration>;                                        // заголовок по длине файла; хвост в полотсчёта отрезается
 pub struct TrackReader; impl TrackReader { pub fn open(file: &Path) -> io::Result<TrackReader>; pub fn length(&self) -> Duration; pub fn read(&mut self, from: Duration, most: Duration) -> io::Result<Vec<f32>>; }
-pub fn shrink(file: &Path, go_on: impl FnMut() -> bool) -> io::Result<bool>;                                              // в IMA ADPCM WAV: вчетверо меньше, играет в любой программе; TrackReader читает оба
+pub fn shrink(file: &Path) -> io::Result<()>;                                              // в IMA ADPCM WAV: вчетверо меньше, играет в любой программе; TrackReader читает оба
 // store.rs: <папка>/<номер>/{call.json,text.json,notes.txt,mic.wav,computer.wav}
 pub enum Track { Microphone, Computer }
 pub enum Kind { Call, File, Note }                                                          // File и Note — одна дорожка (Track::Microphone), в тексте и экспорте без имён сторон
@@ -98,7 +98,7 @@ pub fn render(call: &Call, lines: &[Line], notes: &str, format: Format, lang: La
 - `TrackWriter::write`: место раньше конца файла — лишнее начало отрезается; позже — тишина. Меньше 0,2 с разницы не исправляется, иначе в речи будут щелчки. На диск — каждую секунду.
 - Меняется и удаляется только своё, как в 4.4: номер записи проверяется, ссылка на месте папки — ошибка, посторонние файлы остаются.
 - `Call`, `Line`, `Said` и `Draft` без `Debug`: в них речь и названия. `find` отдаёт отрывок простым текстом. JSON экспорта — свой вид, со старым `transcript.json` не совпадает.
-- `shrink` сжимает с потерями, поэтому «Расшифровать заново» после него может дать чуть другой текст. Вызывается после `State::Done`, когда Tyts ничем не занят; `false` — остановлен или уже сжата, дорожка цела.
+- `shrink` сжимает с потерями, поэтому «Расшифровать заново» после него может дать чуть другой текст. Программа сжимает через `Calls::next_to_shrink` и `Calls::shrink`: после `State::Done`, по одной дорожке, когда Tyts ничем не занят; остановка или сбой оставляют дорожку целой.
 - DOCX — `zip` и свой XML, без тяжёлых библиотек. Слова в экспорте — на языке интерфейса (в старом были только английские).
 
 - [ ] **Шаг 1.** Перенести из `test_merge.py` случаи `group`, `drop_echo`, `meeting`; `test_export.py` целиком; из `test_store.py` — номер, проверку папки, порядок, поиск по началу слова и кириллице, удаление. Случаи про собеседников пропустить, назвать в отчёте.
