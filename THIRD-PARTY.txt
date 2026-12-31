@@ -2776,7 +2776,7 @@ SOFTWARE.
 
 ================================================================================
 
-const-field-offset 0.2.1, const-field-offset 0.2.1, vtable 0.5.1, vtable 0.5.1
+const-field-offset 0.2.1, vtable 0.5.1
 
 Apache License
 Version 2.0, January 2004
@@ -2854,7 +2854,7 @@ limitations under the License.
 
 ================================================================================
 
-const-field-offset 0.2.1, const-field-offset 0.2.1, vtable 0.5.1, vtable 0.5.1
+const-field-offset 0.2.1, vtable 0.5.1
 
 MIT License
 
@@ -5989,7 +5989,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-i-slint-backend-selector 1.19.1, i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1, slint 1.19.1
+i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1
 
 GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007
@@ -6226,7 +6226,7 @@ The GNU General Public License does not permit incorporating your program into p
 
 ================================================================================
 
-i-slint-backend-selector 1.19.1, i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1, slint 1.19.1
+i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1
 
 # Slint Royalty-free Desktop, Mobile, and Web Applications License
 
@@ -6274,7 +6274,7 @@ Unless required by law, SixtyFPS won't be liable for any direct, indirect, incid
 
 ================================================================================
 
-i-slint-backend-selector 1.19.1, i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1, slint 1.19.1
+i-slint-backend-selector 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-core 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1
 
 # Slint Software License
 
