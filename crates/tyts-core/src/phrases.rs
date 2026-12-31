@@ -209,6 +209,11 @@ phrases! {
         uk: "Не скопійовано: буфер обміну зайнятий іншою програмою.",
         ru: "Не скопировано: буфер обмена занят другой программой."
     }
+    "field.tooLate" {
+        en: "The field changed while the clipboard was busy, so nothing was done. Try again.",
+        uk: "Поле змінилося, поки буфер обміну був зайнятий, тому нічого не зроблено. Повторіть.",
+        ru: "Поле изменилось, пока буфер обмена был занят, поэтому ничего не сделано. Повторите."
+    }
     "dictate.delete" { en: "Delete", uk: "Видалити", ru: "Удалить" }
     "dictate.clearAll" { en: "Clear all", uk: "Очистити все", ru: "Очистить всё" }
     "dictate.saveFailed" {
@@ -1099,6 +1104,7 @@ mod tests {
             "access.askMicrophone",
             "access.allow",
             "dictate.notCopied",
+            "field.tooLate",
             "badge.opening",
             "badge.typing",
             "trouble.noMicrophone",

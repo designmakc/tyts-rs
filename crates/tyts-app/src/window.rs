@@ -3,15 +3,22 @@
 
 use std::rc::Rc;
 
+use jiff::{Timestamp, tz::TimeZone};
+use slint::platform::WindowEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, VecModel,
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, PlatformError, SharedString, VecModel,
 };
-use tyts_core::{Hotkey, Lang, Mod, Theme, phrase, phrases};
+use tyts_core::{Found, Hotkey, Lang, Mod, Theme, phrase, phrases};
+use tyts_platform::Access;
 
 use crate::keys::{Action, Hearing};
-use crate::state::{Problem, State};
-use crate::{AppWindow, KeyLine, NoticeLine, T, ThemeChoice};
+use crate::phrases::{Phrases, when_said};
+use crate::state::{Problem, State, own_words};
+use crate::{
+    AppWindow, Fields, FixLine, FixStep, KeyLine, NoticeLine, PairLine, PhraseLine, T, ThemeChoice,
+    WordLine,
+};
 
 /// The person's wish. Whoever carries it out does so after the window's own call has ended:
 /// the wish may be to drop the window.
@@ -25,6 +32,37 @@ pub enum Asked {
     Clear(Action),
     OpenAccess,
     Closed,
+    /// The badge while dictating: shown or not.
+    Badge,
+    Microphone,
+    TakeOld,
+    AddWord {
+        word: String,
+        heard: String,
+    },
+    RemoveWord(String),
+    ClearWords,
+    /// By what it is heard as.
+    RemovePair(String),
+    ClearPairs,
+    Copy(Timestamp),
+    StartFix(Timestamp),
+    Fix(Timestamp, String),
+    /// What is written of it so far.
+    Write(Timestamp, String),
+    StopFix(Timestamp),
+    Remember,
+    RemovePhrase(Timestamp),
+    ClearPhrases,
+    /// A field wants the clipboard. The number is for the answer.
+    Clipboard(Clip, i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clip {
+    Copy,
+    Cut,
+    Paste,
 }
 
 /// Everything the window shows.
@@ -32,12 +70,22 @@ pub struct View<'a> {
     pub state: &'a State,
     pub hearing: Hearing,
     pub old_tyts: bool,
+    pub phrases: &'a Phrases,
+    pub microphone: Access,
+    /// How many words and corrections old Tyts has that are not here.
+    pub old_words: usize,
+    /// How many were taken over since the window opened.
+    pub taken_old: Option<usize>,
+    /// The last word did not fit in the list.
+    pub words_full: bool,
 }
 
 pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError> {
     let ui = AppWindow::new()?;
     ui.global::<T>()
         .on_t(|key, lang| say(&key, lang_at(lang)).into());
+    ui.global::<T>()
+        .on_fill(|key, lang, text| fill(&say(&key, lang_at(lang)), &text).into());
     let ask = Rc::new(ask);
     let asks = |wish: fn(usize) -> Option<Asked>| {
         let ask = ask.clone();
@@ -58,6 +106,59 @@ pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError>
     };
     ui.on_cancel(on(Asked::StopRecording));
     ui.on_open_access(on(Asked::OpenAccess));
+    ui.on_badge_toggled(on(Asked::Badge));
+    ui.on_microphone_asked(on(Asked::Microphone));
+    ui.on_old_taken(on(Asked::TakeOld));
+    ui.on_words_cleared(on(Asked::ClearWords));
+    ui.on_pairs_cleared(on(Asked::ClearPairs));
+    ui.on_pair_remembered(on(Asked::Remember));
+    ui.on_phrases_cleared(on(Asked::ClearPhrases));
+    let with = |wish: fn(String) -> Asked| {
+        let ask = ask.clone();
+        move |text: SharedString| ask(wish(text.into()))
+    };
+    ui.on_word_removed(with(Asked::RemoveWord));
+    ui.on_pair_removed(with(Asked::RemovePair));
+    let asks = ask.clone();
+    ui.on_word_added(move |word, heard| {
+        asks(Asked::AddWord {
+            word: word.into(),
+            heard: heard.into(),
+        });
+    });
+    let of = |wish: fn(Timestamp) -> Asked| {
+        let ask = ask.clone();
+        move |name: SharedString| {
+            if let Ok(at) = name.parse() {
+                ask(wish(at));
+            }
+        }
+    };
+    ui.on_phrase_copied(of(Asked::Copy));
+    ui.on_phrase_fixing(of(Asked::StartFix));
+    ui.on_phrase_removed(of(Asked::RemovePhrase));
+    ui.on_fix_stopped(of(Asked::StopFix));
+    let asks = ask.clone();
+    ui.on_phrase_fixed(move |name, text| {
+        if let Ok(at) = name.parse() {
+            asks(Asked::Fix(at, text.into()));
+        }
+    });
+    let asks = ask.clone();
+    ui.on_phrase_written(move |name, text| {
+        if let Ok(at) = name.parse() {
+            asks(Asked::Write(at, text.into()));
+        }
+    });
+    let asks = ask.clone();
+    ui.global::<Fields>().on_clipboard(move |what, number| {
+        let what = match what.as_str() {
+            "c" => Clip::Copy,
+            "x" => Clip::Cut,
+            _ => Clip::Paste,
+        };
+        asks(Asked::Clipboard(what, number));
+    });
     let closed = on(Asked::Closed);
     ui.window().on_close_requested(move || {
         closed();
@@ -97,6 +198,54 @@ pub fn has_keyboard(ui: &AppWindow) -> bool {
 
 pub fn take_keyboard(ui: &AppWindow) {
     ui.window().with_winit_window(|w| w.focus_window());
+}
+
+/// Types into the field the person is in. False: they are in none.
+pub fn type_here(ui: &AppWindow, text: &str) -> bool {
+    let fields = ui.global::<Fields>();
+    fields.set_written(false);
+    press(ui, text);
+    fields.get_written()
+}
+
+/// The clipboard is free: the field that wanted it does so, if the person is still in it and
+/// nothing there has changed.
+pub fn use_clipboard(ui: &AppWindow, what: Clip, number: i32) {
+    ui.global::<Fields>().set_answer(number);
+    // In widgets.slint, TextField. No keyboard has these letters.
+    press(
+        ui,
+        match what {
+            Clip::Copy => "\u{e043}",
+            Clip::Cut => "\u{e058}",
+            Clip::Paste => "\u{e056}",
+        },
+    );
+}
+
+fn press(ui: &AppWindow, text: &str) {
+    let text = SharedString::from(text);
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// What the person writes in the fields for a new word: it, and what it is heard as.
+#[derive(Default)]
+pub struct NewWord(SharedString, SharedString);
+
+pub fn new_word(ui: &AppWindow) -> NewWord {
+    NewWord(ui.get_word(), ui.get_heard())
+}
+
+pub fn write_word(ui: &AppWindow, NewWord(word, heard): NewWord) {
+    ui.set_word(word);
+    ui.set_heard(heard);
+}
+
+/// The word is in the list: the fields are for the next one.
+pub fn word_taken(ui: &AppWindow) {
+    write_word(ui, NewWord::default());
 }
 
 /// The program that was in front before the window gets the keyboard again. Windows does it itself.
@@ -144,6 +293,132 @@ pub fn show(ui: &AppWindow, view: &View) {
     };
     ui.set_hint(hint.into());
     ui.set_notices(model(notices(view).into_iter()));
+    show_dictation(ui, view);
+}
+
+fn show_dictation(ui: &AppWindow, view: &View) {
+    let settings = &view.state.settings;
+    let lang = settings.ui_language;
+    ui.set_dictate_key(key_line(view.state, Action::Dictate));
+    ui.set_again_key(key_line(view.state, Action::Again));
+    ui.set_badge(settings.dictation_badge);
+    let (microphone, button) = match view.microphone {
+        Access::Allowed => (String::new(), String::new()),
+        Access::NotAsked => (say("access.askMicrophone", lang), say("access.allow", lang)),
+        Access::Denied => (
+            say("access.microphone", lang),
+            say("access.openSettings", lang),
+        ),
+    };
+    ui.set_microphone(microphone.into());
+    ui.set_microphone_button(button.into());
+    let counted = |key: &str, count: usize| fill(&say(key, lang), &count.to_string());
+    let take = (view.old_words > 0).then(|| counted("dictate.takeOld", view.old_words));
+    ui.set_take_old(take.unwrap_or_default().into());
+    let taken = view.taken_old.map(|n| counted("dictate.takenOld", n));
+    ui.set_taken_old(taken.unwrap_or_default().into());
+    let full = view
+        .words_full
+        .then(|| counted("vocab.full", settings.vocabulary.len()));
+    ui.set_words_full(full.unwrap_or_default().into());
+
+    let words = own_words(settings).map(|(word, heard)| WordLine {
+        word: word.into(),
+        heard: heard.into(),
+    });
+    renew(&ui.get_words(), words.collect(), PartialEq::eq, |m| {
+        ui.set_words(m)
+    });
+    // The newest first, as the phrases are.
+    let learned = settings.corrections.iter().rev().map(|c| PairLine {
+        heard: c.heard.as_str().into(),
+        right: c.right.as_str().into(),
+    });
+    renew(&ui.get_learned(), learned.collect(), PartialEq::eq, |m| {
+        ui.set_learned(m)
+    });
+
+    let (now, zone) = (Timestamp::now(), TimeZone::system());
+    let lines = view.phrases.lines().into_iter().map(|line| {
+        let copied = view.phrases.copied.filter(|c| c.0 == line.at).map(|c| c.1);
+        let phrase = line.phrase;
+        let said = phrase.and_then(|p| p.heard.as_deref());
+        PhraseLine {
+            name: line.at.to_string().into(),
+            when: when_said(line.at, now, &zone, lang).into(),
+            text: phrase.map(|p| p.text.as_str()).unwrap_or_default().into(),
+            said: said.unwrap_or_default().into(),
+            copied: copied == Some(true),
+            not_copied: copied == Some(false),
+            fixing: line.draft.is_some(),
+            draft: line.draft.unwrap_or_default().into(),
+            begun: view.phrases.begun == Some(line.at),
+            gone: phrase.is_none(),
+        }
+    });
+    let one = |a: &PhraseLine, b: &PhraseLine| a.name == b.name;
+    renew(&ui.get_phrases(), lines.collect(), one, |m| {
+        ui.set_phrases(m);
+    });
+    ui.set_phrase_count(view.phrases.list().len() as i32);
+    ui.set_phrases_not_saved(view.phrases.save_failed);
+    ui.set_fixing(fix_line(view.phrases, lang));
+}
+
+fn fix_line(phrases: &Phrases, lang: Lang) -> FixLine {
+    let Some((at, found)) = &phrases.outcome else {
+        return FixLine::default();
+    };
+    let (step, text) = match found {
+        Found::Pair(pair) => {
+            let ask = say("dictate.rememberPair", lang);
+            // One at a time: a word of the person's may look like the other's place.
+            let text = ask
+                .split("{heard}")
+                .map(|part| part.replace("{right}", &pair.right))
+                .collect::<Vec<_>>()
+                .join(&pair.heard);
+            (FixStep::Ask, text)
+        }
+        Found::Nothing => (FixStep::Told, say("dictate.fixSaved", lang)),
+        Found::TooBig => (FixStep::Told, say("dictate.fixBig", lang)),
+        Found::TooShort => (FixStep::Told, say("dictate.fixShort", lang)),
+    };
+    FixLine {
+        step,
+        name: at.to_string().into(),
+        text: text.into(),
+    }
+}
+
+/// Puts `new` in the model, touching only the lines that changed: a line made anew loses the
+/// keyboard. `one`: they are the same line, whatever changed in it.
+fn renew<A: Clone + PartialEq + 'static>(
+    now: &ModelRc<A>,
+    new: Vec<A>,
+    one: impl Fn(&A, &A) -> bool,
+    set: impl FnOnce(ModelRc<A>),
+) {
+    let Some(lines) = now.as_any().downcast_ref::<VecModel<A>>() else {
+        return set(ModelRc::new(VecModel::from(new)));
+    };
+    for i in (0..lines.row_count()).rev() {
+        let gone = |old: A| !new.iter().any(|n| one(n, &old));
+        if lines.row_data(i).is_some_and(gone) {
+            lines.remove(i);
+        }
+    }
+    let count = new.len();
+    for (i, line) in new.into_iter().enumerate() {
+        match lines.row_data(i) {
+            Some(old) if old == line => {}
+            Some(old) if one(&old, &line) => lines.set_row_data(i, line),
+            _ => lines.insert(i, line),
+        }
+    }
+    while lines.row_count() > count {
+        lines.remove(count);
+    }
 }
 
 const THEMES: [(Theme, ThemeChoice); 3] = [
@@ -175,6 +450,14 @@ fn lang_at(index: i32) -> Lang {
 /// A phrase; its key when there is none, which the tests do not let happen.
 pub fn say(key: &str, lang: Lang) -> String {
     phrase(key, lang).unwrap_or(key).to_owned()
+}
+
+/// The phrase with its one {place} taken by `text`.
+fn fill(phrase: &str, text: &str) -> String {
+    match (phrase.find('{'), phrase.find('}')) {
+        (Some(from), Some(to)) => [&phrase[..from], text, &phrase[to + 1..]].concat(),
+        _ => phrase.to_owned(),
+    }
 }
 
 fn key_line(state: &State, action: Action) -> KeyLine {
@@ -259,6 +542,8 @@ mod tests {
     use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
     use slint::{LogicalPosition, LogicalSize, PhysicalSize, Rgba8Pixel, SharedPixelBuffer};
 
+    use tyts_core::{Correction, PhraseLog};
+
     use crate::Page;
 
     /// Draws to memory: no screen and no permission needed.
@@ -268,6 +553,22 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+
+        fn clipboard_text(&self, _: slint::platform::Clipboard) -> Option<String> {
+            BOARD.with(|b| {
+                let text = b.take();
+                b.set(text.clone());
+                text
+            })
+        }
+
+        fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
+            BOARD.set(Some(text.into()));
+        }
+    }
+
+    thread_local! {
+        static BOARD: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     }
 
     /// For the one window of a test.
@@ -288,6 +589,11 @@ mod tests {
         state: State,
         hearing: Hearing,
         old_tyts: bool,
+        phrases: Phrases,
+        microphone: Access,
+        old_words: usize,
+        taken_old: Option<usize>,
+        words_full: bool,
         asked: Rc<RefCell<Vec<Asked>>>,
     }
 
@@ -306,21 +612,121 @@ mod tests {
                 state: State::load(None),
                 hearing: Hearing::Works,
                 old_tyts: false,
+                phrases: Phrases::default(),
+                microphone: Access::Allowed,
+                old_words: 0,
+                taken_old: None,
+                words_full: false,
                 asked,
             };
             desk.show();
             desk
         }
 
+        fn view(&self) -> View<'_> {
+            View {
+                state: &self.state,
+                hearing: self.hearing,
+                old_tyts: self.old_tyts,
+                phrases: &self.phrases,
+                microphone: self.microphone,
+                old_words: self.old_words,
+                taken_old: self.taken_old,
+                words_full: self.words_full,
+            }
+        }
+
         fn show(&self) {
-            show(
-                &self.ui,
-                &View {
-                    state: &self.state,
-                    hearing: self.hearing,
-                    old_tyts: self.old_tyts,
-                },
-            );
+            show(&self.ui, &self.view());
+        }
+
+        /// The page of dictation, high enough to be seen whole, with a word, a correction and
+        /// the phrases said.
+        fn dictation(said: &[&str]) -> (tempfile::TempDir, Desk) {
+            let mut d = Desk::new(860, 1500);
+            let dir = d.say(said);
+            d.state.settings.dictate_key = "F9".into();
+            d.state.settings.again_key = "F10".into();
+            d.state.settings.vocabulary = vec!["Tyts (tits, teets)".into()];
+            d.state.settings.corrections = vec![pair("sloan", "Slint")];
+            d.ui.set_page(Page::Dictation);
+            d.show();
+            (dir, d)
+        }
+
+        /// The last of them is the newest.
+        fn say(&mut self, said: &[&str]) -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = PhraseLog::load(&dir.path().join("dictation.json"));
+            for text in said {
+                log.add((*text).into(), None).unwrap();
+            }
+            self.phrases.log = Some(log);
+            dir
+        }
+
+        fn at(&self, i: usize) -> Timestamp {
+            self.phrases.list()[i].at
+        }
+
+        /// Everything the page asks for, by the mouse alone.
+        fn page_asks(&self) -> Vec<Asked> {
+            let mut all = Vec::new();
+            for y in (5..1500).step_by(12) {
+                for x in (210..860).step_by(24) {
+                    self.click((x, y));
+                    for asked in self.asked() {
+                        if !all.contains(&asked) {
+                            all.push(asked);
+                        }
+                    }
+                }
+            }
+            all
+        }
+
+        /// The same with Tab and Enter.
+        fn keyboard_asks(&self, tabs: usize) -> Vec<Asked> {
+            let mut all = Vec::new();
+            for _ in 0..tabs {
+                self.press(Key::Tab);
+                self.press(Key::Return);
+                all.extend(self.asked());
+                // A press on "General" or "Keys" leaves the page.
+                self.ui.set_page(Page::Dictation);
+            }
+            all
+        }
+
+        fn type_text(&self, text: &str) {
+            for letter in text.chars() {
+                self.press(letter);
+            }
+        }
+
+        /// The keyboard goes to the field for a word: it is the only one with `label`.
+        fn click_field(&self, field: Field) {
+            let empty = |d: &Desk| (d.ui.get_word(), d.ui.get_heard());
+            let was = empty(self);
+            for y in (5..1500).step_by(9) {
+                for x in [230, 500] {
+                    self.click((x, y));
+                    self.press("~");
+                    self.asked();
+                    let now = empty(self);
+                    let hit = match field {
+                        Field::Word => now.0 != was.0,
+                        Field::Heard => now.1 != was.1,
+                    };
+                    self.ui.set_word(was.0.clone());
+                    self.ui.set_heard(was.1.clone());
+                    slint::platform::update_timers_and_animations();
+                    if hit {
+                        return;
+                    }
+                }
+            }
+            panic!("no field");
         }
 
         fn picture(&self) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -333,6 +739,14 @@ mod tests {
             let text = key.into();
             let window = self.ui.window();
             window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        }
+
+        fn shortcut(&self, key: &str) {
+            let window = self.ui.window();
+            let text = SharedString::from(Key::Control);
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            self.press(key);
             window.dispatch_event(WindowEvent::KeyReleased { text });
         }
 
@@ -377,6 +791,55 @@ mod tests {
         fn asked(&self) -> Vec<Asked> {
             self.asked.take()
         }
+
+        /// What the fields wanted of the clipboard.
+        fn clips(&self) -> Vec<(Clip, i32)> {
+            let clip = |asked| match asked {
+                Asked::Clipboard(what, number) => Some((what, number)),
+                _ => None,
+            };
+            self.asked().into_iter().filter_map(clip).collect()
+        }
+
+        /// The clipboard is free.
+        fn answer(&self) {
+            slint::platform::update_timers_and_animations();
+            for (what, number) in self.clips() {
+                use_clipboard(&self.ui, what, number);
+            }
+            slint::platform::update_timers_and_animations();
+        }
+
+        /// What was written goes where the program keeps it.
+        fn write(&mut self) {
+            for asked in self.asked() {
+                if let Asked::Write(at, text) = asked {
+                    self.phrases.write(at, text);
+                }
+            }
+        }
+
+        /// Letters in the theme's red: nothing else on the page has them.
+        fn tells_too_late(&self) -> bool {
+            let red = |p: &Rgba8Pixel| (p.r, p.g, p.b) == (0xc4, 0x2b, 0x1c);
+            self.picture().as_slice().iter().any(red)
+        }
+    }
+
+    const PAGES: [(Page, &str); 2] = [(Page::General, "general"), (Page::Keys, "keys")];
+
+    const SHOT_THEMES: [(Theme, &str); 2] = [(Theme::Light, "light"), (Theme::Dark, "dark")];
+
+    enum Field {
+        Word,
+        Heard,
+    }
+
+    fn pair(heard: &str, right: &str) -> Correction {
+        Correction {
+            heard: heard.into(),
+            right: right.into(),
+        }
     }
 
     /// Close enough together to hit the smallest thing there is to click.
@@ -413,7 +876,13 @@ mod tests {
 
     #[test]
     fn every_phrase_named_is_in_the_table() {
-        let named = [keys_in("ui", "T.t(\""), keys_in("src", "say(\"")].concat();
+        let named = [
+            keys_in("ui", "T.t(\""),
+            keys_in("ui", "T.fill(\""),
+            keys_in("src", "say(\""),
+            keys_in("src", "counted(\""),
+        ]
+        .concat();
         assert!(named.len() > 25, "{}", named.len());
         for key in named {
             assert!(phrases::keys().any(|k| k == key), "{key}");
@@ -435,8 +904,8 @@ mod tests {
     #[test]
     fn tab_reaches_everything_and_the_keyboard_works_it() {
         let d = Desk::new(860, 560);
-        // The two pages, then the interface's language.
-        for _ in 0..3 {
+        // The three pages, then the interface's language.
+        for _ in 0..4 {
             d.press(Key::Tab);
         }
         d.press(Key::RightArrow);
@@ -451,10 +920,13 @@ mod tests {
         d.press(Key::Return);
         assert_eq!(d.asked(), [Asked::Native("ru")]);
 
-        d.press(Key::Tab);
-        d.press(Key::Tab);
+        for _ in 0..3 {
+            d.press(Key::Tab);
+        }
         d.press(Key::Return);
         assert_eq!(d.ui.get_page(), Page::Keys);
+        // Leaving a page gives up a recording.
+        assert_eq!(d.asked(), [Asked::StopRecording]);
         d.press(Key::Tab);
         d.press(Key::Space);
         assert_eq!(d.asked(), [Asked::Record(Action::OpenWindow)]);
@@ -488,8 +960,10 @@ mod tests {
     #[test]
     fn a_click_works_everything_on_the_general_page() {
         let d = Desk::new(860, 560);
-        d.click((60, 105));
+        d.click((60, 141));
         assert_eq!(d.ui.get_page(), Page::Keys);
+        d.click((60, 105));
+        assert_eq!(d.ui.get_page(), Page::Dictation);
         d.click((60, 70));
         assert_eq!(d.ui.get_page(), Page::General);
         d.asked();
@@ -517,6 +991,8 @@ mod tests {
             Asked::Clear(Action::OpenWindow),
             Asked::Record(Action::Pause),
             Asked::Clear(Action::Pause),
+            Asked::Record(Action::Dictate),
+            Asked::Record(Action::Again),
         ];
         let mut asked = d.clicks_ask(Page::Keys);
         asked.retain(|a| *a != Asked::StopRecording);
@@ -527,7 +1003,7 @@ mod tests {
         d.show();
         let asked = d.clicks_ask(Page::Keys);
         assert!(asked.contains(&Asked::StopRecording));
-        assert_eq!(asked[asked.len() - 2..], buttons[2..]);
+        assert_eq!(asked[asked.len() - 4..], buttons[2..]);
         assert!(!asked.contains(&buttons[0]) && !asked.contains(&buttons[1]));
 
         d.state.give_up_recording();
@@ -589,14 +1065,7 @@ mod tests {
     #[test]
     fn what_is_wrong_is_told() {
         let mut d = Desk::new(860, 560);
-        let told = |d: &Desk| {
-            let view = View {
-                state: &d.state,
-                hearing: d.hearing,
-                old_tyts: d.old_tyts,
-            };
-            notices(&view).len()
-        };
+        let told = |d: &Desk| notices(&d.view()).len();
         assert_eq!(told(&d), 0);
         d.hearing = Hearing::Failed;
         d.state.save_failed = true;
@@ -616,6 +1085,507 @@ mod tests {
         assert_ne!(first.as_bytes(), second.as_bytes());
         d.state.settings.theme = Theme::Dark;
         assert_ne!(second.as_bytes(), d.picture().as_bytes());
+    }
+
+    #[test]
+    fn a_click_works_everything_on_the_dictation_page() {
+        let (_dir, d) = Desk::dictation(&["first phrase", "second phrase"]);
+        let asked = d.page_asks();
+        let word = |word: &str, heard: &str| Asked::AddWord {
+            word: word.into(),
+            heard: heard.into(),
+        };
+        let wanted = [
+            Asked::Record(Action::Dictate),
+            Asked::Clear(Action::Dictate),
+            Asked::Record(Action::Again),
+            Asked::Clear(Action::Again),
+            Asked::Badge,
+            Asked::ClearWords,
+            word("", ""),
+            Asked::RemoveWord("Tyts".into()),
+            Asked::ClearPairs,
+            Asked::RemovePair("sloan".into()),
+            Asked::ClearPhrases,
+            Asked::Copy(d.at(0)),
+            Asked::StartFix(d.at(0)),
+            Asked::RemovePhrase(d.at(0)),
+            Asked::Copy(d.at(1)),
+            Asked::StartFix(d.at(1)),
+            Asked::RemovePhrase(d.at(1)),
+        ];
+        assert_eq!(asked, wanted);
+        // The press on the word itself put it in the fields.
+        assert_eq!(d.ui.get_word(), "Tyts");
+        assert_eq!(d.ui.get_heard(), "tits, teets");
+    }
+
+    #[test]
+    fn the_keyboard_works_everything_on_the_dictation_page() {
+        let (_dir, mut d) = Desk::dictation(&["a phrase"]);
+        // A press on the word leads to the fields; from there Tab comes to its cross.
+        d.click_field(Field::Heard);
+        d.press(Key::Tab);
+        d.press(Key::Tab);
+        d.press(Key::Return);
+        assert_eq!(d.ui.get_word(), "Tyts");
+        for _ in 0..4 {
+            d.press(Key::Tab);
+        }
+        d.press(Key::Return);
+        assert_eq!(d.asked(), [Asked::RemoveWord("Tyts".into())]);
+
+        word_taken(&d.ui);
+        d.state.settings.vocabulary = vec![];
+        d.show();
+        let asked = d.keyboard_asks(22);
+        for wanted in [
+            Asked::Record(Action::Dictate),
+            Asked::Clear(Action::Dictate),
+            Asked::Record(Action::Again),
+            Asked::Clear(Action::Again),
+            Asked::Badge,
+            Asked::AddWord {
+                word: String::new(),
+                heard: String::new(),
+            },
+            Asked::ClearPairs,
+            Asked::RemovePair("sloan".into()),
+            Asked::ClearPhrases,
+            Asked::Copy(d.at(0)),
+            Asked::StartFix(d.at(0)),
+            Asked::RemovePhrase(d.at(0)),
+        ] {
+            assert!(asked.contains(&wanted), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn with_empty_lists_there_is_nothing_to_clear() {
+        let mut d = Desk::new(860, 1500);
+        d.state.settings.dictate_key = String::new();
+        d.ui.set_page(Page::Dictation);
+        d.show();
+        let asked = d.page_asks();
+        let add = Asked::AddWord {
+            word: String::new(),
+            heard: String::new(),
+        };
+        let wanted = [
+            Asked::Record(Action::Dictate),
+            Asked::Record(Action::Again),
+            Asked::Badge,
+            add,
+        ];
+        assert_eq!(asked, wanted);
+    }
+
+    #[test]
+    fn a_word_is_written_and_added() {
+        let (_dir, d) = Desk::dictation(&[]);
+        d.click_field(Field::Word);
+        d.type_text("Slint");
+        d.press(Key::Tab);
+        d.type_text("slim, sleet");
+        d.press(Key::Return);
+        let added = Asked::AddWord {
+            word: "Slint".into(),
+            heard: "slim, sleet".into(),
+        };
+        assert_eq!(d.asked(), [added]);
+        // Kept until it is known to be in the list.
+        assert_eq!(d.ui.get_word(), "Slint");
+        word_taken(&d.ui);
+        assert_eq!((d.ui.get_word(), d.ui.get_heard()), ("".into(), "".into()));
+        d.type_text("x");
+        d.press(Key::Escape);
+        assert_eq!(d.ui.get_heard(), "");
+    }
+
+    #[test]
+    fn a_full_list_is_told_and_the_word_stays() {
+        let (_dir, mut d) = Desk::dictation(&[]);
+        let usual = d.picture();
+        d.words_full = true;
+        assert_ne!(usual.as_bytes(), d.picture().as_bytes());
+        assert!(d.ui.get_words_full().contains('1'));
+    }
+
+    #[test]
+    fn a_phrase_is_corrected_where_it_stands() {
+        let (_dir, mut d) = Desk::dictation(&["call the tits today", "another"]);
+        let at = d.at(1);
+        d.phrases.start_fix(at);
+        d.show();
+        slint::platform::update_timers_and_animations();
+        // The keyboard is in the field already.
+        d.press(Key::End);
+        d.type_text("!");
+        // A new phrase comes meanwhile, and the window is drawn anew.
+        let log = d.phrases.log.as_mut().unwrap();
+        log.add("a new one".into(), None).unwrap();
+        d.picture();
+        d.type_text("?");
+        d.press(Key::Return);
+        let fixed = Asked::Fix(at, "call the tits today!?".into());
+        assert_eq!(d.asked().last(), Some(&fixed));
+
+        d.phrases.fix(at, "call the Tyts today");
+        d.show();
+        let asked = d.page_asks();
+        assert!(asked.contains(&Asked::Remember) && asked.contains(&Asked::StopFix(at)));
+        assert_eq!(d.ui.get_fixing().text, "“tits” → “Tyts”");
+
+        d.phrases.start_fix(at);
+        d.phrases.fix(at, "call the Tyts right today");
+        d.show();
+        let asked = d.page_asks();
+        assert!(!asked.contains(&Asked::Remember) && asked.contains(&Asked::StopFix(at)));
+    }
+
+    #[test]
+    fn escape_leaves_the_phrase_as_it_was() {
+        let (_dir, mut d) = Desk::dictation(&["a phrase"]);
+        let at = d.at(0);
+        d.phrases.start_fix(at);
+        d.show();
+        d.type_text("b");
+        d.press(Key::Escape);
+        assert_eq!(d.asked().last(), Some(&Asked::StopFix(at)));
+        let asked = d.page_asks();
+        let saved = |a: &Asked| matches!(a, Asked::Fix(_, text) if text.contains("phrase"));
+        assert!(asked.iter().any(saved) && asked.contains(&Asked::StopFix(at)));
+    }
+
+    #[test]
+    fn a_copy_is_told_when_it_is_made() {
+        let (_dir, mut d) = Desk::dictation(&["one", "two"]);
+        let usual = d.picture();
+        d.phrases.copied = Some((d.at(1), true));
+        let made = d.picture();
+        assert_ne!(usual.as_bytes(), made.as_bytes());
+        d.phrases.copied = Some((d.at(1), false));
+        assert_ne!(made.as_bytes(), d.picture().as_bytes());
+        assert!(d.ui.get_phrases().row_data(1).unwrap().not_copied);
+        assert!(!d.ui.get_phrases().row_data(0).unwrap().not_copied);
+    }
+
+    #[test]
+    fn a_field_leaves_the_clipboard_to_the_program() {
+        let (_dir, d) = Desk::dictation(&[]);
+        d.click_field(Field::Word);
+        // In a Cyrillic layout the same keys give other letters.
+        for keys in ["cxv", "счм"] {
+            for key in keys.chars() {
+                d.shortcut(&key.to_string());
+            }
+            let clips = d.clips().into_iter().map(|c| c.0).collect::<Vec<_>>();
+            assert_eq!(clips, [Clip::Copy, Clip::Cut, Clip::Paste]);
+        }
+        assert_eq!(d.ui.get_word(), "");
+        BOARD.set(Some("from elsewhere".into()));
+        d.shortcut("v");
+        d.answer();
+        assert_eq!(d.ui.get_word(), "from elsewhere");
+    }
+
+    #[test]
+    fn a_late_answer_of_the_clipboard_leaves_another_field_alone() {
+        let (_dir, d) = Desk::dictation(&[]);
+        for key in ["c", "x", "v"] {
+            word_taken(&d.ui);
+            d.click_field(Field::Word);
+            d.type_text("first");
+            d.shortcut("a");
+            d.shortcut(key);
+            d.press(Key::Tab);
+            d.type_text("second");
+            d.shortcut("a");
+            BOARD.set(Some("theirs".into()));
+            d.answer();
+            assert_eq!(d.ui.get_word(), "first");
+            assert_eq!(d.ui.get_heard(), "second");
+            assert_eq!(BOARD.take().as_deref(), Some("theirs"), "{key}");
+            assert!(d.tells_too_late());
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_nothing_in_a_field_that_changed() {
+        type Change = fn(&Desk);
+        let changes: [(&str, Change); 3] = [
+            ("the selection", |d| d.press(Key::RightArrow)),
+            ("the text", |d| d.type_text("new")),
+            ("the text from outside", |d| d.ui.set_word("else".into())),
+        ];
+        let (_dir, d) = Desk::dictation(&[]);
+        d.click_field(Field::Word);
+        assert!(!d.tells_too_late());
+        for (what, change) in changes {
+            for key in ["c", "x", "v"] {
+                word_taken(&d.ui);
+                d.type_text("first");
+                d.shortcut("a");
+                d.shortcut(key);
+                change(&d);
+                let now = d.ui.get_word();
+                BOARD.set(Some("theirs".into()));
+                d.answer();
+                assert_eq!(d.ui.get_word(), now, "{what}, {key}");
+                assert_eq!(BOARD.take().as_deref(), Some("theirs"), "{what}, {key}");
+                assert!(d.tells_too_late(), "{what}, {key}");
+                // Asked again, it is done, and nothing is told any more.
+                BOARD.set(Some("theirs".into()));
+                d.shortcut("a");
+                d.shortcut("v");
+                d.answer();
+                assert_eq!(d.ui.get_word(), "theirs");
+                assert!(!d.tells_too_late());
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_field_wants_in_a_row_is_done_in_a_row() {
+        let (_dir, d) = Desk::dictation(&[]);
+        d.click_field(Field::Word);
+        d.type_text("first");
+        d.shortcut("a");
+        d.shortcut("x");
+        d.shortcut("v");
+        d.shortcut("v");
+        d.answer();
+        assert_eq!(d.ui.get_word(), "firstfirst");
+        assert!(!d.tells_too_late());
+        // The first of two came too late, and the second is for what is there now.
+        d.shortcut("x");
+        d.shortcut("a");
+        d.shortcut("x");
+        d.answer();
+        assert_eq!(d.ui.get_word(), "");
+        assert_eq!(BOARD.take().as_deref(), Some("firstfirst"));
+    }
+
+    #[test]
+    fn a_field_left_with_its_page_gets_nothing() {
+        let (_dir, mut d) = Desk::dictation(&["a phrase"]);
+        let at = d.at(0);
+        d.phrases.start_fix(at);
+        d.show();
+        d.shortcut("a");
+        d.shortcut("x");
+        d.ui.set_page(Page::General);
+        d.picture();
+        d.ui.set_page(Page::Dictation);
+        d.picture();
+        BOARD.set(Some("theirs".into()));
+        d.answer();
+        assert_eq!(BOARD.take().as_deref(), Some("theirs"));
+        assert_eq!(d.asked(), []);
+    }
+
+    #[test]
+    fn a_phrase_pushed_out_of_a_full_log_does_not_disturb_a_fix() {
+        let (_dir, mut d) = Desk::dictation(&["a phrase"; 200]);
+        let at = d.at(198);
+        d.phrases.start_fix(at);
+        d.show();
+        slint::platform::update_timers_and_animations();
+        d.type_text("!");
+        let log = d.phrases.log.as_mut().unwrap();
+        log.add("a new one".into(), None).unwrap();
+        assert_eq!(log.list().len(), 200);
+        d.picture();
+        d.type_text("?");
+        d.press(Key::Return);
+        let fixed = Asked::Fix(at, "a phrase!?".into());
+        assert_eq!(d.asked().last(), Some(&fixed));
+    }
+
+    #[test]
+    fn two_drafts_at_once_outlive_their_phrases_the_page_and_the_window() {
+        let (_dir, mut d) = Desk::dictation(&["one", "two", "three"]);
+        let (one, two) = (d.at(2), d.at(1));
+        for (at, more) in [(one, " apple"), (two, " pears")] {
+            d.phrases.start_fix(at);
+            d.show();
+            slint::platform::update_timers_and_animations();
+            // Dictated into the field, as well as written.
+            assert!(type_here(&d.ui, more));
+            d.write();
+        }
+        let shown = |d: &Desk| {
+            d.show();
+            let lines = d.ui.get_phrases();
+            let of = |l: PhraseLine| (l.draft.to_string(), l.gone);
+            lines
+                .iter()
+                .filter(|l| l.fixing)
+                .map(of)
+                .collect::<Vec<_>>()
+        };
+        let drafts = |gone| {
+            [
+                ("two pears".to_owned(), gone),
+                ("one apple".to_owned(), gone),
+            ]
+        };
+        assert_eq!(shown(&d), drafts(false));
+
+        d.ui.set_page(Page::General);
+        d.picture();
+        d.ui.set_page(Page::Dictation);
+        d.picture();
+        let saves = |d: &Desk| {
+            let mut asked = d.page_asks();
+            asked.retain(|a| matches!(a, Asked::Fix(..)));
+            asked
+        };
+        let both = [
+            Asked::Fix(two, "two pears".into()),
+            Asked::Fix(one, "one apple".into()),
+        ];
+        assert_eq!(saves(&d), both);
+
+        d.phrases.remove(two);
+        assert!(!shown(&d)[0].1 || !shown(&d)[1].1);
+        d.phrases.clear();
+        assert_eq!(shown(&d), drafts(true));
+        let asked = d.page_asks();
+        assert!(!asked.iter().any(|a| matches!(a, Asked::Fix(..))));
+        assert!(!asked.contains(&Asked::ClearPhrases), "nothing to clear");
+        for at in [one, two] {
+            assert!(asked.contains(&Asked::Copy(at)) && asked.contains(&Asked::StopFix(at)));
+        }
+
+        // Another window.
+        write_word(&d.ui, NewWord("half".into(), "hal".into()));
+        let word = new_word(&d.ui);
+        let ui = create(|_| {}).unwrap();
+        write_word(&ui, word);
+        show(&ui, &d.view());
+        assert_eq!(
+            (ui.get_word(), ui.get_heard()),
+            ("half".into(), "hal".into())
+        );
+        let lines = ui.get_phrases();
+        let texts: Vec<_> = lines.iter().map(|l| l.draft.to_string()).collect();
+        assert_eq!(texts, ["two pears", "one apple"]);
+    }
+
+    #[test]
+    fn a_page_come_back_to_does_not_take_the_keyboard() {
+        let (_dir, mut d) = Desk::dictation(&["one"]);
+        d.phrases.start_fix(d.at(0));
+        d.show();
+        d.type_text("!");
+        d.write();
+        d.show();
+        d.ui.set_page(Page::General);
+        d.picture();
+        d.ui.set_page(Page::Dictation);
+        d.picture();
+        assert!(!type_here(&d.ui, "nowhere"));
+    }
+
+    #[test]
+    fn a_draft_whose_phrase_is_pushed_out_keeps_the_keyboard() {
+        let (_dir, mut d) = Desk::dictation(&["a phrase"; 200]);
+        let at = d.at(199);
+        d.phrases.start_fix(at);
+        d.show();
+        slint::platform::update_timers_and_animations();
+        d.type_text("!");
+        d.write();
+        let log = d.phrases.log.as_mut().unwrap();
+        log.add("a new one".into(), None).unwrap();
+        assert!(!log.list().iter().any(|p| p.at == at));
+        d.picture();
+        d.type_text("?");
+        // Neither of them may throw it away: there is nothing to save it to.
+        d.press(Key::Return);
+        d.press(Key::Escape);
+        assert_eq!(d.asked(), [Asked::Write(at, "a phrase!?".into())]);
+        assert_eq!(d.ui.get_phrases().row_count(), 201);
+    }
+
+    #[test]
+    fn a_phrase_is_typed_into_the_field_the_person_is_in() {
+        let (_dir, d) = Desk::dictation(&[]);
+        assert!(!type_here(&d.ui, "nowhere "));
+        d.click_field(Field::Heard);
+        assert!(type_here(&d.ui, "дві фрази "));
+        assert_eq!(d.ui.get_heard(), "дві фрази ");
+    }
+
+    #[test]
+    fn the_microphone_has_its_own_button() {
+        let (_dir, mut d) = Desk::dictation(&[]);
+        assert!(!d.page_asks().contains(&Asked::Microphone));
+        let mut texts = vec![];
+        for microphone in [Access::NotAsked, Access::Denied] {
+            d.microphone = microphone;
+            d.show();
+            let asked = d.page_asks();
+            assert!(asked.contains(&Asked::Microphone));
+            assert!(!asked.contains(&Asked::OpenAccess));
+            texts.push(d.ui.get_microphone_button());
+        }
+        assert_eq!(texts, ["Allow", "Open settings"]);
+    }
+
+    #[test]
+    fn the_words_of_old_tyts_are_offered_with_their_number() {
+        let (_dir, mut d) = Desk::dictation(&[]);
+        assert!(!d.page_asks().contains(&Asked::TakeOld));
+        d.old_words = 12;
+        d.show();
+        assert!(d.ui.get_take_old().ends_with("12"));
+        assert!(d.page_asks().contains(&Asked::TakeOld));
+        (d.old_words, d.taken_old) = (0, Some(12));
+        d.show();
+        assert_eq!(d.ui.get_taken_old(), "Added: 12");
+        assert!(!d.page_asks().contains(&Asked::TakeOld));
+    }
+
+    #[test]
+    fn tab_brings_into_sight_what_it_reaches() {
+        let mut d = Desk::new(860, 560);
+        let _dir = d.say(&["a phrase"; 8]);
+        d.ui.set_page(Page::Dictation);
+        d.show();
+        let top = d.picture();
+        for _ in 0..26 {
+            d.press(Key::Tab);
+            slint::platform::update_timers_and_animations();
+        }
+        let (above, below) = (top.as_slice(), d.picture());
+        // The page's title is not where it was.
+        let row = 860 * 2;
+        let title = 40 * row..90 * row;
+        assert_ne!(above[title.clone()], below.as_slice()[title]);
+    }
+
+    #[test]
+    fn a_model_keeps_the_lines_that_did_not_change() {
+        for (old, new) in [
+            ("abc", "abc"),
+            ("abc", "xabc"),
+            ("abc", "ac"),
+            ("abc", "aXc"),
+            ("abc", "xyabC"),
+            ("abc", ""),
+            ("", "abc"),
+            ("aab", "ab"),
+            ("ab", "ba"),
+        ] {
+            let lines = |s: &str| s.chars().collect::<Vec<_>>();
+            let model: ModelRc<char> = ModelRc::new(VecModel::from(lines(old)));
+            renew(&model, lines(new), char::eq_ignore_ascii_case, |_| {
+                panic!("another model")
+            });
+            assert_eq!(model.iter().collect::<String>(), new, "{old}");
+        }
     }
 
     #[test]
@@ -640,7 +1610,7 @@ mod tests {
             for lang in Lang::ALL {
                 d.state.settings.theme = theme;
                 d.state.settings.ui_language = lang;
-                for (page, title) in [(Page::General, "general"), (Page::Keys, "keys")] {
+                for (page, title) in PAGES {
                     d.ui.set_page(page);
                     let file = format!("{title}-{name}-{}.png", lang.code());
                     save(&d.picture(), &folder.join(file));
@@ -670,6 +1640,120 @@ mod tests {
         save(&d.picture(), &folder.join("keys-recording.png"));
     }
 
+    /// Invented phrases: one of 500 letters, one with a word of 100, a short one.
+    fn invented(lang: Lang) -> [String; 3] {
+        let sentence = match lang {
+            Lang::En => "The heron stands in the reeds and waits for the morning fog to lift. ",
+            Lang::Ru => "Цапля стоит в камышах и ждёт, пока над озером поднимется туман. ",
+            Lang::Uk => "Чапля стоїть в очереті й чекає, доки над озером здійметься туман. ",
+        };
+        let long = sentence.chars().cycle().take(500).collect();
+        let word = "https".chars().chain("/abcdefgh".chars().cycle()).take(100);
+        let word = format!("Link {}", word.collect::<String>());
+        [
+            long,
+            word,
+            sentence.split(' ').take(4).collect::<Vec<_>>().join(" "),
+        ]
+    }
+
+    /// TYTS_SHOTS=<folder> cargo test -p tyts-app dictation_pictures -- --ignored
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn dictation_pictures_en() {
+        dictation_pictures(Lang::En);
+    }
+
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn dictation_pictures_ru() {
+        dictation_pictures(Lang::Ru);
+    }
+
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn dictation_pictures_uk() {
+        dictation_pictures(Lang::Uk);
+    }
+
+    fn dictation_pictures(lang: Lang) {
+        let folder = PathBuf::from(std::env::var_os("TYTS_SHOTS").expect("TYTS_SHOTS=<folder>"));
+        let mut d = Desk::new(720, 1500);
+        d.ui.set_page(Page::Dictation);
+        d.state.settings.ui_language = lang;
+        for (theme, name) in SHOT_THEMES {
+            d.state.settings.theme = theme;
+            d.state.settings.dictate_key = "RightAlt".into();
+            d.state.settings.vocabulary = vec![
+                "Tyts (tits, teets)".into(),
+                "Slint".into(),
+                "Камиш (комиш)".into(),
+                format!("Long {}", "word".repeat(25)),
+            ];
+            d.state.settings.corrections = vec![pair("sloan", "Slint"), pair("heroin", "heron")];
+            let said = invented(lang);
+            let _dir = d.say(&said.each_ref().map(String::as_str));
+            (d.old_tyts, d.old_words, d.microphone) = (true, 12, Access::Denied);
+            let _ = d.phrases.take_pair();
+            let file = |step: &str| folder.join(format!("{step}-{name}-{}.png", lang.code()));
+            save(&d.picture(), &file("dictation"));
+            (d.old_tyts, d.old_words, d.microphone) = (false, 0, Access::Allowed);
+            let at = d.at(0);
+            d.phrases.start_fix(at);
+            save(&d.picture(), &file("fix"));
+            d.phrases.write(at, "Slint heron".into());
+            d.phrases.start_fix(d.at(2));
+            d.phrases.remove(at);
+            d.show();
+            d.press("x");
+            d.shortcut("a");
+            d.shortcut("x");
+            d.press(Key::RightArrow);
+            d.answer();
+            save(&d.picture(), &file("gone"));
+            d.phrases = Phrases::default();
+            let _dir = d.say(&said.each_ref().map(String::as_str));
+            let at = d.at(0);
+            let was = d.phrases.text(at).unwrap().to_owned();
+            let first = was.split(' ').nth(1).unwrap().to_owned();
+            d.phrases.fix(at, &was.replacen(&first, "Slint", 1));
+            d.phrases.copied = Some((d.at(1), false));
+            d.words_full = true;
+            save(&d.picture(), &file("remember"));
+            d.words_full = false;
+            d.phrases = Phrases::default();
+            d.state.settings.vocabulary.clear();
+            d.state.settings.corrections.clear();
+            save(&d.picture(), &file("empty"));
+        }
+    }
+
+    /// cargo test --release -p tyts-app a_full_page -- --ignored --nocapture
+    #[test]
+    #[ignore = "measures"]
+    fn a_full_page_is_quick() {
+        let mut d = Desk::new(860, 560);
+        let text = &invented(Lang::Uk)[0][..200];
+        let _dir = d.say(&[text; 200]);
+        d.state.settings.vocabulary = (0..200).map(|i| format!("Word{i} (wort{i})")).collect();
+        d.show();
+        let took = |what: &str, work: &dyn Fn()| {
+            let began = std::time::Instant::now();
+            work();
+            println!("{what}: {:?}", began.elapsed());
+        };
+        took("the general page", &|| drop(d.picture()));
+        d.ui.set_page(Page::Dictation);
+        took("first picture", &|| drop(d.picture()));
+        took("the same again", &|| drop(d.picture()));
+        took("a letter", &|| {
+            d.press("a");
+            drop(d.picture());
+        });
+        d.phrases.remove(d.at(100));
+        took("one phrase less", &|| drop(d.picture()));
+    }
+
     trait ParseKey {
         fn parse_key(&self) -> tyts_core::Hotkey;
     }
@@ -690,7 +1774,7 @@ mod tests {
         d.state.settings.pause_key = "Control+Alt+Shift+Super+F12".into();
         for lang in Lang::ALL {
             d.state.settings.ui_language = lang;
-            for (page, title) in [(Page::General, "general"), (Page::Keys, "keys")] {
+            for (page, title) in PAGES {
                 d.ui.set_page(page);
                 let file = format!("narrow-{title}-{}.png", lang.code());
                 save(&d.picture(), &folder.join(file));

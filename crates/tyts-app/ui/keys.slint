@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { T } from "phrases.slint";
-import { Button, Card, Row, Keycap, Notice, PageTitle } from "widgets.slint";
+import { Button, Card, Row, Keycap, Notice, PageTitle, Quiet } from "widgets.slint";
 
 export struct KeyLine {
     // Empty: not set.
@@ -12,7 +12,7 @@ export struct KeyLine {
     note: string,
 }
 
-component KeyRow inherits Row {
+export component KeyRow inherits Row {
     in property <KeyLine> line;
     // Without the permission there is nothing to record with.
     in property <bool> can-record;
@@ -51,6 +51,8 @@ component KeyRow inherits Row {
 export component KeysPage inherits VerticalLayout {
     in property <KeyLine> window-key;
     in property <KeyLine> pause-key;
+    in property <KeyLine> dictate-key;
+    in property <KeyLine> again-key;
     in property <bool> can-record;
     in property <bool> old-tyts;
     in property <string> hint;
@@ -80,11 +82,22 @@ export component KeysPage inherits VerticalLayout {
             cancel => { root.cancel(); }
             clear => { root.clear(1); }
         }
+        KeyRow {
+            text: T.t("dictate.key", T.lang);
+            line: root.dictate-key;
+            can-record: root.can-record;
+            record => { root.record(2); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(2); }
+        }
+        KeyRow {
+            text: T.t("dictate.again", T.lang);
+            line: root.again-key;
+            can-record: root.can-record;
+            record => { root.record(3); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(3); }
+        }
     }
-    if root.hint != "": Text {
-        text: root.hint;
-        color: Theme.muted;
-        font-size: Theme.small;
-        wrap: word-wrap;
-    }
+    if root.hint != "": Quiet { text: root.hint; }
 }

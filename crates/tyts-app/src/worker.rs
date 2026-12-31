@@ -1,5 +1,6 @@
 //! The thread that records, recognizes and types, one phrase at a time.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -34,6 +35,10 @@ pub enum Told {
     Failed(Trouble),
     /// Whether a program took the text.
     Typed(bool),
+    /// Whether the text is on the clipboard. The number is not a phrase's: see `copy`.
+    Copied(bool),
+    /// The clipboard is as the person had it. The number is for `given_back`.
+    GivenBack,
 }
 
 /// What the words of a phrase are looked for with.
@@ -48,6 +53,18 @@ enum Order {
     Finish(u64, Wanted),
     Drop,
     Paste(u64, String),
+    Copy(u64, String),
+    GiveBack(u64),
+}
+
+/// What is done with the clipboard.
+enum Clip<'a> {
+    /// True: a program took the text.
+    Paste(&'a str),
+    /// To stay there. True: it is there.
+    Copy(&'a str),
+    /// What the person had there goes back at once.
+    GiveBack,
 }
 
 type Recognize<S> = Box<dyn FnMut(&S, &[f32], &Wanted) -> Result<String, Trouble> + Send>;
@@ -60,7 +77,7 @@ struct Parts<M, S> {
     finish: fn(M) -> Vec<f32>,
     load: fn() -> Result<S, Trouble>,
     recognize: Recognize<S>,
-    paste: Box<dyn FnMut(&str) -> bool + Send>,
+    clip: Box<dyn FnMut(Clip) -> bool + Send>,
 }
 
 pub struct Worker {
@@ -69,6 +86,9 @@ pub struct Worker {
     current: Arc<AtomicU64>,
     /// The bits of an f32: how loud it is now, 0 when nothing is recorded.
     level: Arc<AtomicU32>,
+    /// How many times the clipboard was borrowed, and how many of them are known to be over.
+    borrowed: Cell<u64>,
+    returned: Cell<u64>,
     /// Ends with the thread.
     alive: Receiver<()>,
 }
@@ -120,6 +140,8 @@ impl Worker {
             orders: Some(orders),
             current,
             level,
+            borrowed: Cell::new(0),
+            returned: Cell::new(0),
             alive,
         }
     }
@@ -145,7 +167,33 @@ impl Worker {
     }
 
     pub fn paste(&self, text: String) {
+        self.borrowed.set(self.borrowed.get() + 1);
         self.order(Order::Paste(self.next(), text));
+    }
+
+    /// The phrase was typed without the thread, in a window of Tyts: the number to tell of it with.
+    pub fn typed_here(&self) -> u64 {
+        self.next()
+    }
+
+    /// Copies a text for good. `number` comes back with `Told::Copied`; the phrase goes on.
+    pub fn copy(&self, number: u64, text: String) {
+        self.borrowed.set(self.borrowed.get() + 1);
+        self.order(Order::Copy(number, text));
+    }
+
+    /// Whether the main thread may use the clipboard: on a Mac two threads that do may crash Tyts.
+    pub fn clipboard_is_free(&self) -> bool {
+        self.returned.get() == self.borrowed.get()
+    }
+
+    /// Asks for the clipboard; `Told::GivenBack` answers.
+    pub fn free_clipboard(&self) {
+        self.order(Order::GiveBack(self.borrowed.get()));
+    }
+
+    pub fn given_back(&self, number: u64) {
+        self.returned.set(number);
     }
 
     /// Whether it is told of the phrase the person is waiting for.
@@ -230,8 +278,8 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
             } else {
                 orders.recv_timeout(rest.saturating_sub(self.used.elapsed()))
             };
-            if order.is_ok() {
-                // No order leaves the recording going on.
+            if !matches!(order, Err(_) | Ok(Order::Copy(..) | Order::GiveBack(_))) {
+                // The recording does not go on.
                 self.hears(0.0);
             }
             match order {
@@ -239,8 +287,16 @@ impl<M, S: Send + 'static, T: Fn(u64, Told)> Desk<M, S, T> {
                 Ok(Order::Finish(phrase, wanted)) => self.finish(phrase, &wanted),
                 Ok(Order::Drop) => self.microphone = None,
                 Ok(Order::Paste(phrase, text)) => {
-                    let landed = (self.parts.paste)(&text);
+                    let landed = (self.parts.clip)(Clip::Paste(&text));
                     (self.tell)(phrase, Told::Typed(landed));
+                }
+                Ok(Order::Copy(number, text)) => {
+                    let copied = (self.parts.clip)(Clip::Copy(&text));
+                    (self.tell)(number, Told::Copied(copied));
+                }
+                Ok(Order::GiveBack(number)) => {
+                    (self.parts.clip)(Clip::GiveBack);
+                    (self.tell)(number, Told::GivenBack);
                 }
                 Err(RecvTimeoutError::Timeout) if self.microphone.is_some() => self.look(),
                 Err(RecvTimeoutError::Timeout) => self.models = Models::Away,
@@ -348,12 +404,22 @@ fn parts<M>(
         finish,
         load,
         recognize: Box::new(recognize),
-        paste: Box::new(move |text| match paste(&mut paster, text) {
-            Ok(landed) => landed == Landed::Read,
-            Err(e) => {
-                eprintln!("tyts: a phrase was not typed: {e:?}");
+        clip: Box::new(move |clip| {
+            let (done, what) = match clip {
+                Clip::Paste(text) => {
+                    let landed = with(&mut paster, |p| p.paste(text));
+                    (landed.map(|l| l == Landed::Read), "typed")
+                }
+                Clip::Copy(text) => (with(&mut paster, |p| p.copy(text)).map(|()| true), "copied"),
+                Clip::GiveBack => {
+                    paster = None;
+                    (Ok(true), "given back")
+                }
+            };
+            done.unwrap_or_else(|e| {
+                eprintln!("tyts: a phrase was not {what}: {e:?}");
                 false
-            }
+            })
         }),
     }
 }
@@ -392,16 +458,18 @@ fn no_model(e: SpeechError) -> Trouble {
     Trouble::NoModel
 }
 
-fn paste(paster: &mut Option<Paster>, text: &str) -> Result<Landed, PasteError> {
-    let paster = match paster {
+fn with<A>(
+    paster: &mut Option<Paster>,
+    work: impl FnOnce(&Paster) -> Result<A, PasteError>,
+) -> Result<A, PasteError> {
+    work(match paster {
         Some(paster) => paster,
         None => paster.insert(Paster::start()?),
-    };
-    paster.paste(text)
+    })
 }
 
 /// Raw `f32` samples, 16 kHz, one channel: for trying Tyts without a voice.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn sound_of(file: &std::ffi::OsStr) -> Option<Vec<f32>> {
     let bytes = std::fs::read(file).ok()?;
     let (samples, _) = bytes.as_chunks();
@@ -456,8 +524,12 @@ mod tests {
                 finish: |mut m| std::mem::take(&mut m.sound),
                 load,
                 recognize: Box::new(move |_, sound, _| Ok(recognize(sound))),
-                paste: Box::new(move |text| {
-                    types.lock().unwrap().push(text.into());
+                clip: Box::new(move |clip| {
+                    types.lock().unwrap().push(match clip {
+                        Clip::Paste(text) => text.into(),
+                        Clip::Copy(text) => format!("copy {text}"),
+                        Clip::GiveBack => "back".into(),
+                    });
                     true
                 }),
             };
@@ -514,6 +586,41 @@ mod tests {
         d.worker.paste("a ".into());
         assert_eq!(d.hear(), Told::Typed(true));
         assert_eq!(*d.typed.lock().unwrap(), ["a "]);
+    }
+
+    #[test]
+    fn a_copy_leaves_the_phrase_being_said_alone() {
+        let d = Bench::new(LONG, || Ok(()), |_| "words".into());
+        d.opens.send(Ok(d.mic(&Arc::default()))).unwrap();
+        d.worker.open();
+        assert_eq!(d.hear(), Told::Opened);
+        d.worker.copy(77, "old".into());
+        let copied = d.told.recv_timeout(WAIT).unwrap();
+        assert_eq!(copied, (77, Told::Copied(true)));
+        d.worker.finish(wanted());
+        assert_eq!(d.hear(), Told::Heard("words".into()));
+        assert_eq!(*d.typed.lock().unwrap(), ["copy old"]);
+    }
+
+    #[test]
+    fn the_clipboard_is_free_when_the_last_borrowing_is_over() {
+        let d = Bench::new(LONG, || Ok(()), |_| String::new());
+        assert!(d.worker.clipboard_is_free());
+        d.worker.paste("a".into());
+        d.worker.free_clipboard();
+        // Borrowed again before the answer: that answer is about the first alone.
+        d.worker.paste("b".into());
+        d.worker.free_clipboard();
+        let mut free = vec![];
+        while free.len() < 2 {
+            let (number, told) = d.told.recv_timeout(WAIT).unwrap();
+            if told == Told::GivenBack {
+                d.worker.given_back(number);
+                free.push(d.worker.clipboard_is_free());
+            }
+        }
+        assert_eq!(free, [false, true]);
+        assert_eq!(*d.typed.lock().unwrap(), ["a", "back", "b", "back"]);
     }
 
     #[test]
@@ -696,7 +803,7 @@ mod tests {
             finish: |_| vec![],
             load: || Ok(()),
             recognize: Box::new(|_, _, _| Ok(String::new())),
-            paste: Box::new(move |_| {
+            clip: Box::new(move |_| {
                 let _ = &clipboard;
                 true
             }),

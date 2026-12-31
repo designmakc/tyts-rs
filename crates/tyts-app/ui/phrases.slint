@@ -2,4 +2,6 @@
 export global T {
     in property <int> lang;
     pure callback t(key: string, lang: int) -> string;
+    // The same with its one {place} taken by the last text.
+    pure callback fill(string, int, string) -> string;
 }

@@ -20,6 +20,8 @@ num_cpus = "1.17"
 # "accessibility": the windows are read by a screen reader. "unstable-winit-030": without it
 # there is no way to keep Tyts out of the Dock and to know which window is in front.
 slint = { workspace = true, features = ["accessibility", "unstable-winit-030"] }
+# When a phrase was said, by the clock on the wall.
+jiff = "0.2"
 tray-icon = { version = "0.29", default-features = false }
 # A socket on a Mac, a named pipe on Windows, with no unsafe code of ours.
 interprocess = "2.4"

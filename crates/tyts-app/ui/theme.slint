@@ -36,6 +36,8 @@ export global Theme {
     out property <color> accent-text: dark ? #ff8466 : #b5361a;
     out property <color> duck: dark ? #ff7a5c : #ff5a36;
     out property <color> amber: dark ? #f0b429 : #e8a000;
+    // Under the selected letters of a field.
+    out property <color> selection: dark ? #6b3a2e : #ffd3c7;
     out property <color> focus: dark ? #ff8466 : #b5361a;
 
     out property <string> font: "Inter";
@@ -48,4 +50,6 @@ export global Theme {
     out property <length> lead: 16px;
     out property <length> title: 22px;
     out property <length> control: 36px;
+    // A page has at least so much width, in the narrowest window.
+    out property <length> narrow: 460px;
 }

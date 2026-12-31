@@ -5,6 +5,7 @@ mod dictation;
 mod keys;
 mod models;
 mod old;
+mod phrases;
 mod single;
 mod state;
 mod tray;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use slint::winit_030::winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use slint::winit_030::{CustomApplicationHandler, EventResult};
 use slint::{Timer, TimerMode};
-use tyts_core::{PhraseLog, hints, word_entries};
+use tyts_core::{OldWords, PhraseLog, add_correction, hints, old_words, take_over, word_entries};
 use tyts_platform::{
     Access, Permission, access, ask_for_microphone, front_window, open_access_settings,
 };
@@ -28,11 +29,12 @@ use tyts_platform::{
 use badge::{Badge, Seen, Strip};
 use dictation::{Do, Phase, Trouble, keep, keep_and_type};
 use keys::{Action, Heard, Hearing, Keys};
+use phrases::Phrases;
 use single::Start;
-use state::{RECORDING, State};
+use state::{Added, RECORDING, State};
 use tray::{Look, Pick, Tray};
-use window::{Asked, View, say};
-use worker::{Wanted, Worker};
+use window::{Asked, Clip, View, say};
+use worker::{Told, Wanted, Worker};
 
 slint::include_modules!();
 
@@ -40,6 +42,8 @@ slint::include_modules!();
 const CHECK: Duration = Duration::from_secs(2);
 /// A little over tyts-core's time for a double tap, and for the second Ctrl+C.
 const SECOND_TAP: Duration = Duration::from_millis(450);
+/// How long the button says that the phrase is copied.
+const COPIED: Duration = Duration::from_secs(2);
 /// How long Tyts, asked to quit, waits for a phrase already said to reach the log or the program.
 const LEAVING: Duration = Duration::from_secs(10);
 /// By then a Tyts asked to quit is gone: the hook takes a moment too.
@@ -52,8 +56,7 @@ static LEAVES: AtomicBool = AtomicBool::new(false);
 
 struct App {
     state: State,
-    /// None: there is no place to keep it in.
-    log: Option<PhraseLog>,
+    phrases: Phrases,
     worker: Worker,
     keys: Keys,
     /// None: the system gave no place for the icon.
@@ -63,6 +66,18 @@ struct App {
     strip: Option<Strip>,
     seen: Seen,
     old_tyts: bool,
+    /// What old Tyts has that is not here, while the window is open.
+    old_words: Option<OldWords>,
+    taken_old: Option<usize>,
+    words_full: bool,
+    microphone: Access,
+    /// What the fields wait for the clipboard with.
+    clips: Vec<(Clip, i32)>,
+    /// What stands in the fields for a new word, while the window is closed.
+    word: window::NewWord,
+    /// The number of the last copying, and its phrase.
+    copying: (u64, Option<jiff::Timestamp>),
+    copied: Timer,
     recording: Timer,
     second_tap: Timer,
     second_copy: Timer,
@@ -178,7 +193,7 @@ impl App {
         check.start(TimerMode::Repeated, CHECK, || later(App::check));
         App {
             state,
-            log,
+            phrases: Phrases::new(log),
             worker: Worker::start(move |phrase, told| {
                 // The window's thread ends only with the program.
                 let _ = words.send(Heard::Told(phrase, told));
@@ -190,6 +205,14 @@ impl App {
             strip: None,
             seen: Seen::default(),
             old_tyts: false,
+            old_words: None,
+            taken_old: None,
+            words_full: false,
+            microphone: Access::Allowed,
+            clips: vec![],
+            word: window::NewWord::default(),
+            copying: (0, None),
+            copied: Timer::default(),
             recording: Timer::default(),
             second_tap: Timer::default(),
             second_copy: Timer::default(),
@@ -218,10 +241,15 @@ impl App {
         }
         if self.window.is_none() {
             self.old_tyts = old::running();
+            self.old_words = old_words();
+            self.microphone = access(Permission::Microphone);
             let made = window::create(|asked| later(|app| app.asked(asked)));
             self.window = made
                 .inspect_err(|e| eprintln!("tyts: the window did not open: {e}"))
                 .ok();
+            if let Some(ui) = &self.window {
+                window::write_word(ui, std::mem::take(&mut self.word));
+            }
             self.show();
         }
         if let Some(ui) = &self.window {
@@ -290,9 +318,20 @@ impl App {
                 state: &self.state,
                 hearing: self.keys.hearing(),
                 old_tyts: self.old_tyts,
+                phrases: &self.phrases,
+                microphone: self.microphone,
+                old_words: self.count_old_words(),
+                taken_old: self.taken_old,
+                words_full: self.words_full,
             };
             window::show(ui, &view);
         }
+    }
+
+    /// Those already here are not offered.
+    fn count_old_words(&self) -> usize {
+        let old = self.old_words.clone();
+        old.map_or(0, |old| take_over(&mut self.state.settings.clone(), old))
     }
 
     fn check(&mut self) {
@@ -307,6 +346,9 @@ impl App {
             let old_tyts = old::running();
             changed |= old_tyts != self.old_tyts;
             self.old_tyts = old_tyts;
+            let microphone = access(Permission::Microphone);
+            changed |= microphone != self.microphone;
+            self.microphone = microphone;
         }
         if changed {
             self.update();
@@ -321,11 +363,16 @@ impl App {
             Heard::Pressed(Action::OpenWindow, _) => return self.open_window(),
             Heard::Pressed(Action::Pause, _) => self.pause(),
             Heard::Pressed(Action::Again, _) => {
-                let last = self.log.as_ref().and_then(|log| log.list().first());
+                let last = self.phrases.list().first();
                 let does = self.state.dictation.again(last.map(|p| p.text.as_str()));
                 self.perform(does);
             }
             Heard::Pressed(Action::Dictate, _) if !self.may_record() => return,
+            Heard::Told(number, Told::Copied(done)) => return self.copied(number, done),
+            Heard::Told(number, Told::GivenBack) => {
+                self.worker.given_back(number);
+                return self.use_clipboard();
+            }
             Heard::Told(phrase, _) if !self.worker.is_current(phrase) => return,
             Heard::Released(..)
             | Heard::Cancelled(_)
@@ -391,6 +438,58 @@ impl App {
         !ask
     }
 
+    fn copy(&mut self, at: jiff::Timestamp) {
+        let Some(text) = self.phrases.text(at).map(str::to_owned) else {
+            return;
+        };
+        self.phrases.copied = None;
+        self.copying = (self.copying.0 + 1, Some(at));
+        self.worker.copy(self.copying.0, text);
+    }
+
+    fn copied(&mut self, number: u64, done: bool) {
+        let (last, Some(at)) = self.copying else {
+            return;
+        };
+        if number != last {
+            return;
+        }
+        self.phrases.copied = Some((at, done));
+        self.copied.stop();
+        if done {
+            self.copied.start(TimerMode::SingleShot, COPIED, || {
+                later(|app| {
+                    app.phrases.copied = None;
+                    app.show();
+                });
+            });
+        }
+        self.show();
+    }
+
+    /// The fields do what they wait for, as soon as no other thread is at the clipboard.
+    fn use_clipboard(&mut self) {
+        if self.clips.is_empty() {
+            return;
+        }
+        if !self.worker.clipboard_is_free() {
+            return self.worker.free_clipboard();
+        }
+        for (what, number) in std::mem::take(&mut self.clips) {
+            if let Some(ui) = &self.window {
+                window::use_clipboard(ui, what, number);
+            }
+        }
+    }
+
+    fn add_word(&mut self, word: &str, heard: &str) {
+        let added = self.state.add_word(word, heard);
+        self.words_full = added == Added::Full;
+        if let Some(ui) = self.window.as_ref().filter(|_| added == Added::Yes) {
+            window::word_taken(ui);
+        }
+    }
+
     fn perform(&mut self, does: Vec<Do>) {
         for what in does {
             match what {
@@ -404,15 +503,18 @@ impl App {
                 }
                 Do::Drop => self.worker.give_up(),
                 Do::Type { text, heard } => {
-                    let paste = |text| self.worker.paste(text);
-                    if !keep_and_type(self.log.as_mut(), text, heard, paste) {
+                    let (worker, ui) = (&self.worker, &self.window);
+                    let paste = |text: String| type_out(worker, ui.as_ref(), text);
+                    if !keep_and_type(self.phrases.log.as_mut(), text, heard, paste) {
                         self.state.dictation.not_kept();
                     }
                 }
                 // The space is for the next word, as after a phrase.
-                Do::Paste(text) => self.worker.paste(text + " "),
+                Do::Paste(text) => {
+                    type_out(&self.worker, self.window.as_ref(), text + " ");
+                }
                 Do::Keep { text, heard } => {
-                    if !keep(self.log.as_mut(), text, heard) {
+                    if !keep(self.phrases.log.as_mut(), text, heard) {
                         eprintln!("tyts: {:?}", Trouble::NotKept);
                     }
                 }
@@ -485,13 +587,81 @@ impl App {
             Asked::StopRecording if self.state.recording.is_none() => return,
             Asked::StopRecording => self.state.give_up_recording(),
             Asked::Clear(action) => self.state.clear_key(action),
+            Asked::Badge => self
+                .state
+                .change(|s| s.dictation_badge = !s.dictation_badge),
+            Asked::Microphone if self.microphone == Access::NotAsked => {
+                return ask_for_microphone(|_| later(App::check));
+            }
+            Asked::Microphone => return open_access_settings(Permission::Microphone),
+            Asked::TakeOld => {
+                if let Some(old) = self.old_words.take() {
+                    self.state
+                        .change(|s| self.taken_old = Some(take_over(s, old)));
+                }
+            }
+            Asked::AddWord { word, heard } => self.add_word(&word, &heard),
+            Asked::RemoveWord(word) => {
+                self.words_full = false;
+                self.state.remove_word(&word);
+            }
+            Asked::ClearWords => {
+                self.words_full = false;
+                self.state.change(|s| s.vocabulary.clear());
+            }
+            Asked::RemovePair(heard) => self
+                .state
+                .change(|s| s.corrections.retain(|c| c.heard != heard)),
+            Asked::ClearPairs => self.state.change(|s| s.corrections.clear()),
+            Asked::Copy(at) => self.copy(at),
+            Asked::StartFix(at) => self.phrases.start_fix(at),
+            Asked::Fix(at, text) => self.phrases.fix(at, &text),
+            Asked::Write(at, text) => {
+                self.phrases.write(at, text);
+                return self.show();
+            }
+            Asked::StopFix(at) => self.phrases.stop_fix(at),
+            Asked::Remember => {
+                if let Some(pair) = self.phrases.take_pair() {
+                    self.state
+                        .change(|s| add_correction(&mut s.corrections, pair));
+                }
+            }
+            Asked::RemovePhrase(at) => self.phrases.remove(at),
+            Asked::ClearPhrases => self.phrases.clear(),
+            Asked::Clipboard(what, number) => {
+                self.clips.push((what, number));
+                // Otherwise it is asked for already.
+                if self.clips.len() == 1 {
+                    self.use_clipboard();
+                }
+                return;
+            }
             Asked::OpenAccess => return open_access_settings(Permission::Accessibility),
             Asked::Closed => {
-                self.window = None;
+                if let Some(ui) = self.window.take() {
+                    self.word = window::new_word(&ui);
+                }
                 window::give_front_back();
+                self.old_words = None;
+                self.taken_old = None;
+                self.words_full = false;
+                self.clips.clear();
+                self.phrases.outcome = None;
                 self.state.give_up_recording();
             }
         }
         self.update();
     }
+}
+
+/// Types where the person is. A field of Tyts itself gets the text without the clipboard, which
+/// on a Mac the main thread may not read while the worker has it.
+fn type_out(worker: &Worker, ui: Option<&AppWindow>, text: String) {
+    let Some(ui) = ui.filter(|ui| window::has_keyboard(ui)) else {
+        return worker.paste(text);
+    };
+    let number = worker.typed_here();
+    let landed = window::type_here(ui, &text);
+    later(move |app| app.heard(Heard::Told(number, Told::Typed(landed))));
 }

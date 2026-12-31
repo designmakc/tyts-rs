@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tyts_core::{Binding, Hotkey, Lang, LoadProblem, Settings};
+use tyts_core::{Binding, Hotkey, Lang, LoadProblem, Settings, add_word, word_entries};
 
 use crate::dictation::{Dictation, Do, put_right};
 use crate::keys::{Action, Bound, ESC, Heard, Order};
@@ -56,6 +56,22 @@ pub struct Taken {
     pub by: Action,
 }
 
+/// The person's own words, in the order of the settings, and what each is heard as.
+pub fn own_words(settings: &Settings) -> impl Iterator<Item = (String, String)> {
+    // Those that come from corrections follow; they are shown as corrections.
+    let own = settings.vocabulary.len();
+    let entries = word_entries(settings).into_iter().take(own);
+    entries.map(|e| (e.word, e.heard.join(", ")))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Added {
+    Yes,
+    /// There was no word.
+    Nothing,
+    Full,
+}
+
 impl State {
     pub fn load(file: Option<&Path>) -> State {
         let first_run = file.is_some_and(|f| matches!(f.try_exists(), Ok(false)));
@@ -93,6 +109,25 @@ impl State {
                 s.languages.push(code.to_owned());
             }
         });
+    }
+
+    pub fn add_word(&mut self, word: &str, heard: &str) -> Added {
+        // The word alone, in a list with room.
+        if !add_word(&mut vec![], word, heard) {
+            return Added::Nothing;
+        }
+        let mut added = false;
+        self.change(|s| added = add_word(&mut s.vocabulary, word, heard));
+        if added { Added::Yes } else { Added::Full }
+    }
+
+    pub fn remove_word(&mut self, word: &str) {
+        let at = own_words(&self.settings).position(|own| own.0 == word);
+        if let Some(i) = at {
+            self.change(|s| {
+                s.vocabulary.remove(i);
+            });
+        }
     }
 
     pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
@@ -136,6 +171,8 @@ impl State {
                 }
                 Told::Failed(why) => d.failed(why),
                 Told::Typed(landed) => d.typed(landed),
+                // Of the clipboard, not of a phrase.
+                Told::Copied(_) | Told::GivenBack => vec![],
             },
             _ => vec![],
         }
@@ -379,6 +416,45 @@ mod tests {
         state.set_native("pl");
         assert_eq!(state.settings.native, "pl");
         assert_eq!(state.settings.languages, ["en", "ru", "uk", "pl"]);
+    }
+
+    #[test]
+    fn a_word_is_added_changed_and_removed() {
+        let (_dir, file, mut state) = fresh();
+        assert_eq!(state.add_word("Slint", ""), Added::Yes);
+        assert_eq!(state.add_word("Tyts", "tits"), Added::Yes);
+        assert_eq!(state.add_word("slint", "sleet, slim"), Added::Yes);
+        for nothing in ["", "  ", "()"] {
+            assert_eq!(state.add_word(nothing, "tits"), Added::Nothing);
+        }
+        let words = |s: &State| own_words(&s.settings).collect::<Vec<_>>();
+        let slint = ("slint".to_owned(), "sleet, slim".to_owned());
+        let tyts = ("Tyts".to_owned(), "tits".to_owned());
+        assert_eq!(words(&state), [slint, tyts.clone()]);
+        state.remove_word("nothing");
+        state.remove_word("slint");
+        assert_eq!(words(&State::load(Some(&file))), [tyts]);
+    }
+
+    #[test]
+    fn a_word_too_many_is_not_added_but_an_old_one_may_change() {
+        let (_dir, _file, mut state) = fresh();
+        state.settings.vocabulary = (0..200).map(|i| format!("Word{i}")).collect();
+        assert_eq!(state.add_word("New", ""), Added::Full);
+        assert_eq!(state.add_word("Word7", "seven"), Added::Yes);
+        assert_eq!(state.settings.vocabulary.len(), 200);
+    }
+
+    #[test]
+    fn a_name_learned_from_a_correction_is_not_the_person_s_own_word() {
+        let (_dir, _file, mut state) = fresh();
+        state.settings.corrections = vec![tyts_core::Correction {
+            heard: "tits".into(),
+            right: "Tyts".into(),
+        }];
+        assert_eq!(own_words(&state.settings).count(), 0);
+        state.remove_word("Tyts");
+        assert_eq!(state.settings.corrections.len(), 1);
     }
 
     #[test]
