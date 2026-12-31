@@ -58,7 +58,10 @@ program="$app/Contents/MacOS/tyts"
 codesign --verify --strict --deep "$app" || fail "the signature is broken"
 
 # In the background: a program that does not know the question would start and stay.
-echo '{}' > "$tmp/data/settings.json"
+# No key of Tyts and nothing it would correct: where the terminal may listen to the keys, Tyts may too.
+cat > "$tmp/data/settings.json" <<'END'
+{"autoFix": false, "fixTwoCaps": false, "fixCapsLock": false, "fixOnPause": false, "learn": false, "callAuto": "off"}
+END
 TYTS_RS_HOME="$tmp/data" "$program" --check-models > "$tmp/models" & pid=$!
 for _ in $(seq 30); do
   kill -0 "$pid" 2>/dev/null || break
@@ -69,8 +72,9 @@ wait "$pid" || { pid=; fail "the program cannot load its models"; }
 pid=
 [ "$(cat "$tmp/models")" = 3 ] || fail "the program loaded other than 3 models"
 
-# With settings there it starts by the clock, without a window where the keys are allowed.
-TYTS_RS_HOME="$tmp/data" "$program" & pid=$!
+# With settings there it starts by the clock. As at login: without a window, which would come in front of
+# the person's own.
+TYTS_RS_HOME="$tmp/data" "$program" --at-login & pid=$!
 sleep 5
 kill -0 "$pid" 2>/dev/null || { pid=; fail "Tyts did not stay running"; }
 [ -e "$tmp/data/tyts.lock" ] || fail "Tyts did not take its data folder"
