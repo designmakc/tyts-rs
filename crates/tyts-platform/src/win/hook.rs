@@ -1,7 +1,9 @@
 //! Low-level keyboard and mouse hooks on a thread of their own.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -41,6 +43,8 @@ pub const EMPTY_KEY: u16 = 0xe8;
 const MADE_UP: [u32; 3] = [0x21d, 0x22a, 0x236];
 /// To this thread: the hooks may have been lost.
 const RESTART: u32 = WM_APP;
+/// To this thread: a `Waker` was called.
+const WAKE: u32 = WM_APP + 1;
 /// The timer that asks to be told of unlocking until Windows agrees.
 const ASK_AGAIN: usize = 1;
 const ASK_AGAIN_MS: u32 = 5000;
@@ -55,10 +59,59 @@ thread_local! {
 
 pub struct Running {
     thread_id: u32,
+    waker: Waker,
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Default)]
+pub struct Waker(Arc<Waking>);
+
+#[derive(Default)]
+struct Waking {
+    /// Called, and the handler not told yet.
+    called: AtomicBool,
+    /// While the thread lives: Windows gives its number to another one later.
+    thread: Mutex<Option<u32>>,
+    /// The same number, for that thread itself; 0 when it has ended.
+    own: AtomicU32,
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        // Called already: the thread is yet to take that back, and then sees what came before
+        // this call too.
+        if self.0.called.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Refused, to a full queue for one, it is no loss: `called` is looked at after every
+        // message.
+        let post = |thread| {
+            // SAFETY: passes numbers only.
+            let _ = unsafe { PostThreadMessageW(thread, WAKE, WPARAM(0), LPARAM(0)) };
+        };
+        // SAFETY: only asks the system.
+        let this = unsafe { GetCurrentThreadId() };
+        // The hook's own thread must wait for no one, and while it asks it has not ended.
+        if self.0.own.load(Ordering::Acquire) == this {
+            post(this);
+        } else if let Some(thread) = *self.0.lock() {
+            post(thread);
+        }
+    }
+}
+
+impl Waking {
+    /// The hook's thread waits for it only as it begins and ends.
+    fn lock(&self) -> MutexGuard<'_, Option<u32>> {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl Running {
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -83,27 +136,35 @@ pub fn start(
     handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
 ) -> Result<Running, HookError> {
     let (ready, started) = sync_channel(1);
+    let waker = Waker::default();
+    let its = waker.clone();
     let thread = thread::Builder::new()
         .name("keys".into())
-        .spawn(move || run(Box::new(handler), &ready))
+        .spawn(move || run(Box::new(handler), &its.0, &ready))
         .map_err(|e| HookError::System(e.raw_os_error().unwrap_or(0)))?;
     // The thread is gone without a word only if it panicked.
     let thread_id = started.recv().unwrap_or(Err(HookError::System(0)))?;
     Ok(Running {
         thread_id,
+        waker,
         thread: Some(thread),
     })
 }
 
-fn run(handler: Handler, ready: &SyncSender<Result<u32, HookError>>) {
+fn run(handler: Handler, waking: &Waking, ready: &SyncSender<Result<u32, HookError>>) {
     KEYS.set(Some(Keys::new(handler)));
     let started = Window::new().and_then(|window| Ok((window, Hooks::set()?)));
     match started {
         Ok((_window, hooks)) => {
             // SAFETY: only asks the system. The window has given this thread its message queue.
-            if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
-                listen(hooks);
+            let this = unsafe { GetCurrentThreadId() };
+            waking.own.store(this, Ordering::Release);
+            *waking.lock() = Some(this);
+            if ready.send(Ok(this)).is_ok() {
+                listen(hooks, waking);
             }
+            waking.own.store(0, Ordering::Release);
+            *waking.lock() = None;
         }
         Err(e) => {
             let _ = ready.send(Err(HookError::System(e.code().0)));
@@ -113,21 +174,29 @@ fn run(handler: Handler, ready: &SyncSender<Result<u32, HookError>>) {
 }
 
 /// Runs until WM_QUIT. Windows calls the hooks while this thread waits for a message.
-fn listen(mut hooks: Hooks) {
+fn listen(mut hooks: Hooks, waking: &Waking) {
     let mut msg = MSG::default();
     // SAFETY: `msg` is ours and alive for the call.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.message != RESTART {
+        match msg.message {
+            // The new ones come first: if Windows refuses them, the old ones may still work. Both
+            // never hear one key, as nothing is heard until the next message is waited for.
+            RESTART => {
+                if let Ok(new) = Hooks::set() {
+                    hooks = new;
+                }
+                with_keys(|k| k.held.restarted());
+            }
+            WAKE => {}
             // SAFETY: a message just received.
-            unsafe { DispatchMessageW(&msg) };
-            continue;
+            _ => unsafe {
+                DispatchMessageW(&msg);
+            },
         }
-        // The new ones come first: if Windows refuses them, the old ones may still work. Both
-        // never hear one key, as nothing is heard until the next message is waited for.
-        if let Ok(new) = Hooks::set() {
-            hooks = new;
+        // Taken back before the handler is told: a call meanwhile tells it once more.
+        if waking.called.swap(false, Ordering::AcqRel) {
+            with_keys(Keys::woken);
         }
-        with_keys(|k| k.held.restarted());
     }
     drop(hooks);
 }
@@ -396,6 +465,11 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
         self.held.key(vk, vk, down, repeat, at_ms, is_down)
     }
 
+    fn woken(&mut self) {
+        let at_ms = self.clock.at(now());
+        self.held.tell(HookEvent::Woken { at_ms });
+    }
+
     /// A key some program sent.
     fn sent(&mut self, vk: u16, down: bool, mark: usize) -> Verdict {
         let at_ms = self.clock.at(now());
@@ -546,6 +620,7 @@ mod tests {
             HookEvent::Foreign { vk, down, .. } => HookEvent::Foreign { vk, down, at_ms },
             HookEvent::Pointer { kind, x, y, .. } => HookEvent::Pointer { kind, x, y, at_ms },
             HookEvent::Typed { .. } => HookEvent::Typed { at_ms },
+            HookEvent::Woken { .. } => HookEvent::Woken { at_ms },
         }
     }
 
@@ -880,6 +955,108 @@ mod tests {
         let since = Instant::now();
         drop(hook);
         assert!(since.elapsed() < Duration::from_secs(1));
+    }
+
+    fn is_woken(event: HookEvent) -> bool {
+        matches!(event, HookEvent::Woken { .. })
+    }
+
+    #[test]
+    fn what_was_sent_before_a_wake_is_there_at_the_next_woken() {
+        let _turn = real_windows();
+        let (send, sent) = channel::<u32>();
+        let (tell, told) = channel();
+        let hook = start(move |event| {
+            if is_woken(event) {
+                sent.try_iter().for_each(|n| tell.send(n).unwrap());
+            }
+            Verdict::Pass
+        })
+        .unwrap();
+        thread::scope(|scope| {
+            for first in [0, 250, 500, 750] {
+                let (send, waker) = (send.clone(), hook.waker());
+                scope.spawn(move || {
+                    for n in first..first + 250 {
+                        send.send(n).unwrap();
+                        waker.wake();
+                    }
+                });
+            }
+        });
+        let mut heard: Vec<_> = (0..1000)
+            .map(|_| told.recv_timeout(Duration::from_secs(5)).expect("lost"))
+            .collect();
+        heard.sort_unstable();
+        assert!(heard.into_iter().eq(0..1000));
+    }
+
+    #[test]
+    fn a_wake_from_the_handler_waits_for_no_other_thread() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let own = Arc::new(Mutex::new(None::<Waker>));
+        let its = own.clone();
+        let hook = start(move |event| {
+            if is_woken(event)
+                && let Some(waker) = its.lock().unwrap().take()
+            {
+                waker.wake();
+            }
+            let _ = heard.send(event);
+            Verdict::Pass
+        })
+        .unwrap();
+        *own.lock().unwrap() = Some(hook.waker());
+        let waker = hook.waker();
+        // Another thread is in the middle of its own `wake`, and stopped there.
+        let stopped = waker.0.lock();
+        waker.0.called.store(true, Ordering::Release);
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, WAKE, WPARAM(0), LPARAM(0)) }.unwrap();
+        wait_for(&hears, is_woken);
+        wait_for(&hears, is_woken);
+        drop(stopped);
+    }
+
+    #[test]
+    fn a_wake_from_the_handler_is_not_lost_and_a_restart_changes_nothing() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let own = Arc::new(Mutex::new(None::<Waker>));
+        let its = own.clone();
+        let hook = start(move |event| {
+            if is_woken(event) {
+                // Once: it is taken.
+                if let Some(waker) = its.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }
+            let _ = heard.send(event);
+            Verdict::Pass
+        })
+        .unwrap();
+        *own.lock().unwrap() = Some(hook.waker());
+        let waker = hook.waker();
+        waker.wake();
+        wait_for(&hears, is_woken);
+        wait_for(&hears, is_woken);
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, RESTART, WPARAM(0), LPARAM(0)) }.unwrap();
+        wait_for(&hears, |event| event == HookEvent::Restarted);
+        waker.wake();
+        wait_for(&hears, is_woken);
+    }
+
+    #[test]
+    fn a_wake_after_the_end_does_nothing() {
+        let _turn = real_windows();
+        let hook = start(|_| Verdict::Pass).unwrap();
+        let waker = hook.waker();
+        assert!(waker.0.lock().is_some());
+        drop(hook);
+        assert!(waker.0.lock().is_none());
+        waker.wake();
     }
 
     /// With the real Windows, F24 again.

@@ -60,6 +60,26 @@ impl Hook {
     pub fn is_finished(&self) -> bool {
         self.running.is_finished()
     }
+
+    /// For the threads that have something for the handler.
+    pub fn waker(&self) -> Waker {
+        Waker(self.running.waker())
+    }
+}
+
+/// Calls the handler of a `Hook` on its own thread, with `HookEvent::Woken`, between two inputs.
+///
+/// It goes on working after `HookEvent::Restarted`. With its hook gone it does nothing: a new
+/// `Hook` has another one.
+#[derive(Clone)]
+pub struct Waker(sys::Waker);
+
+impl Waker {
+    /// Waits for nothing. Several calls may make one event, but none is lost: what was sent to
+    /// the handler before this call is there for it at the next `Woken`.
+    pub fn wake(&self) {
+        self.0.wake();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +104,8 @@ pub enum HookEvent {
     },
     /// All that Tyts has just typed is past the hook. The answer is ignored.
     Typed { at_ms: u64 },
+    /// A `Waker` was called: there is something for the handler. The answer is ignored.
+    Woken { at_ms: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

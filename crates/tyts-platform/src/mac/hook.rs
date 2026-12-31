@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext,
+    kCFRunLoopDefaultMode,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -53,21 +56,39 @@ pub const MODIFIERS: [(u16, u64, CGEventFlags); 8] = [
 
 pub struct Running {
     stop: Arc<AtomicBool>,
-    run_loop: RunLoop,
+    waker: Waker,
     thread: Option<JoinHandle<()>>,
 }
 
-struct RunLoop(CFRetained<CFRunLoop>);
+/// The loop of the hook's thread, and what in it calls the handler.
+#[derive(Clone)]
+pub struct Waker {
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
 
-// SAFETY: another thread only stops the loop and releases it, both of which CFRunLoop allows
-// from any thread.
-unsafe impl Send for RunLoop {}
-// SAFETY: as above; `stop` is the only method called through a shared reference.
-unsafe impl Sync for RunLoop {}
+// SAFETY: another thread only stops the loop, wakes it, signals the source, and lets both go: all
+// of that CFRunLoop allows from any thread.
+unsafe impl Send for Waker {}
+// SAFETY: as above, and nothing else is done through a shared reference.
+unsafe impl Sync for Waker {}
+
+impl Waker {
+    /// The system lowers the signal before it calls the handler: one given meanwhile, or between
+    /// two runs of the loop, calls it again. With the source invalid it does nothing.
+    pub fn wake(&self) {
+        self.source.signal();
+        self.run_loop.wake_up();
+    }
+}
 
 impl Running {
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
     }
 }
 
@@ -75,7 +96,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         // Should this fall between two runs of the loop, the thread sees `stop` at its next look.
-        self.run_loop.0.stop();
+        self.waker.run_loop.stop();
         if let Some(thread) = self.thread.take() {
             // Its panics were caught and told already.
             let _ = thread.join();
@@ -99,10 +120,10 @@ pub fn start(
         })
         .map_err(|e| HookError::System(e.raw_os_error().unwrap_or(0)))?;
     // The thread is gone without a word only if it panicked.
-    let run_loop = started.recv().unwrap_or(Err(HookError::System(0)))?;
+    let waker = started.recv().unwrap_or(Err(HookError::System(0)))?;
     Ok(Running {
         stop,
-        run_loop,
+        waker,
         thread: Some(thread),
     })
 }
@@ -110,12 +131,17 @@ pub fn start(
 fn run<F: FnMut(HookEvent) -> Verdict>(
     handler: F,
     stop: &AtomicBool,
-    ready: &SyncSender<Result<RunLoop, HookError>>,
+    ready: &SyncSender<Result<Waker, HookError>>,
 ) {
     let keys = Box::into_raw(Box::new(Keys::new(handler)));
-    match listen(keys) {
-        Some((tap, run_loop)) => {
-            if ready.send(Ok(RunLoop(run_loop))).is_ok() {
+    // SAFETY: `keys` is freed below, after the source is invalid.
+    let waker = unsafe { waker(keys) };
+    match waker.as_ref().and_then(|_| listen(keys)) {
+        Some(tap) => {
+            if ready
+                .send(waker.clone().ok_or(HookError::System(0)))
+                .is_ok()
+            {
                 watch(&tap, keys, stop);
             }
             CGEvent::tap_enable(&tap, false);
@@ -125,15 +151,49 @@ fn run<F: FnMut(HookEvent) -> Verdict>(
             let _ = ready.send(Err(HookError::System(0)));
         }
     }
-    // SAFETY: made by `Box::into_raw` above and freed once. The tap, the only other holder, was
-    // never made or is invalid by now, and it called back on this very thread.
+    if let Some(waker) = waker {
+        waker.source.invalidate();
+    }
+    // SAFETY: made by `Box::into_raw` above and freed once. The tap and the source, the only other
+    // holders, were never made or are invalid by now, and they called back on this very thread.
     drop(unsafe { Box::from_raw(keys) });
 }
 
+/// Puts on this thread's run loop what a `Waker` signals.
+///
+/// # Safety
+///
+/// `keys` must be alive until the source is invalidated, on this very thread.
+unsafe fn waker<F: FnMut(HookEvent) -> Verdict>(keys: *mut Keys<F>) -> Option<Waker> {
+    let mut context = CFRunLoopSourceContext {
+        version: 0,
+        info: keys.cast(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(on_wake::<F>),
+    };
+    // SAFETY: the system copies the context; `on_wake::<F>` reads `info` as the `Keys<F>` it is.
+    let source = unsafe { CFRunLoopSource::new(None, 0, &mut context) }?;
+    let run_loop = CFRunLoop::current()?;
+    // SAFETY: a constant of the system's.
+    run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+    Some(Waker { run_loop, source })
+}
+
+unsafe extern "C-unwind" fn on_wake<F: FnMut(HookEvent) -> Verdict>(keys: *mut c_void) {
+    // SAFETY: the `Keys<F>` given to `waker`; nothing else uses it while the run loop runs, and
+    // the loop does not call back into itself.
+    let keys = unsafe { &mut *keys.cast::<Keys<F>>() };
+    keys.0.tell(HookEvent::Woken { at_ms: now_ms() });
+}
+
 /// Puts the tap on this thread's run loop. `keys` must outlive the tap.
-fn listen<F: FnMut(HookEvent) -> Verdict>(
-    keys: *mut Keys<F>,
-) -> Option<(CFRetained<CFMachPort>, CFRetained<CFRunLoop>)> {
+fn listen<F: FnMut(HookEvent) -> Verdict>(keys: *mut Keys<F>) -> Option<CFRetained<CFMachPort>> {
     let heard = HEARD.iter().fold(0, |mask: CGEventMask, t| mask | 1 << t.0);
     // SAFETY: `on_event::<F>` reads `user_info` as the `Keys<F>` it is given here, which `run`
     // frees only after the tap is invalid.
@@ -152,7 +212,7 @@ fn listen<F: FnMut(HookEvent) -> Verdict>(
     // SAFETY: a constant of the system's.
     run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
     CGEvent::tap_enable(&tap, true);
-    Some((tap, run_loop))
+    Some(tap)
 }
 
 /// Runs until told to stop or no longer allowed.
@@ -376,6 +436,7 @@ mod tests {
     use super::*;
     use objc2_core_foundation::{CFRetained, CGPoint};
     use objc2_core_graphics::{CGMouseButton, CGScrollEventUnit};
+    use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tyts_core::{Binding, Hotkey, Matcher};
@@ -393,7 +454,8 @@ mod tests {
         let (end, ends) = sync_channel::<()>(0);
         let running = Running {
             stop: Arc::default(),
-            run_loop: RunLoop(CFRunLoop::current().unwrap()),
+            // SAFETY: never signalled.
+            waker: unsafe { waker(null_mut::<Keys<fn(HookEvent) -> Verdict>>()) }.unwrap(),
             thread: Some(thread::spawn(move || ends.recv().unwrap())),
         };
         assert!(!running.is_finished());
@@ -403,6 +465,109 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(running.is_finished());
+    }
+
+    /// The hook's thread without its tap, which needs the permission. `held`: before it begins to
+    /// run its loop.
+    fn without_a_tap(
+        handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
+        held: impl FnOnce(&Waker) + Send + 'static,
+    ) -> Running {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, started) = sync_channel(1);
+        let its = stop.clone();
+        let thread = thread::spawn(move || {
+            let keys = Box::into_raw(Box::new(Keys::new(handler)));
+            // SAFETY: freed below, after the source is invalid.
+            let waker = unsafe { waker(keys) }.unwrap();
+            held(&waker);
+            ready.send(waker.clone()).unwrap();
+            while !its.load(Ordering::Acquire) {
+                // As short as may be: a signal between two runs is not to be lost.
+                // SAFETY: a constant of the system's.
+                CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.001, false);
+            }
+            waker.source.invalidate();
+            // SAFETY: made above, freed once, and no one has it any more.
+            drop(unsafe { Box::from_raw(keys) });
+        });
+        Running {
+            stop,
+            waker: started.recv().unwrap(),
+            thread: Some(thread),
+        }
+    }
+
+    #[test]
+    fn what_was_sent_before_a_wake_is_there_at_the_next_woken() {
+        let (send, sent) = channel::<u32>();
+        let (tell, told) = channel();
+        let hook = without_a_tap(
+            move |event| {
+                assert!(matches!(event, HookEvent::Woken { at_ms } if at_ms <= now_ms()));
+                sent.try_iter().for_each(|n| tell.send(n).unwrap());
+                Verdict::Pass
+            },
+            |_| {},
+        );
+        thread::scope(|scope| {
+            for first in [0, 250, 500, 750] {
+                let (send, waker) = (send.clone(), hook.waker());
+                scope.spawn(move || {
+                    for n in first..first + 250 {
+                        send.send(n).unwrap();
+                        waker.wake();
+                    }
+                });
+            }
+        });
+        let mut heard: Vec<_> = (0..1000)
+            .map(|_| told.recv_timeout(Duration::from_secs(5)).expect("lost"))
+            .collect();
+        heard.sort_unstable();
+        assert!(heard.into_iter().eq(0..1000));
+    }
+
+    #[test]
+    fn a_wake_before_the_loop_runs_or_from_the_handler_is_not_lost() {
+        let (tell, told) = channel();
+        let own = Arc::new(Mutex::new(None::<Waker>));
+        let its = own.clone();
+        let mut again = true;
+        let _hook = without_a_tap(
+            move |event| {
+                tell.send(event).unwrap();
+                if std::mem::take(&mut again) {
+                    its.lock().unwrap().as_ref().unwrap().wake();
+                }
+                Verdict::Pass
+            },
+            move |waker| {
+                *own.lock().unwrap() = Some(waker.clone());
+                waker.wake();
+            },
+        );
+        for _ in 0..2 {
+            let event = told.recv_timeout(Duration::from_secs(5));
+            assert!(matches!(event, Ok(HookEvent::Woken { .. })));
+        }
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn a_wake_after_the_end_does_nothing() {
+        let (tell, told) = channel();
+        let hook = without_a_tap(
+            move |event| {
+                let _ = tell.send(event);
+                Verdict::Pass
+            },
+            |_| {},
+        );
+        let waker = hook.waker();
+        drop(hook);
+        waker.wake();
+        assert!(told.recv().is_err());
     }
 
     /// Real events, never posted: making them needs no permission.
@@ -458,6 +623,7 @@ mod tests {
             HookEvent::Foreign { vk, down, .. } => HookEvent::Foreign { vk, down, at_ms },
             HookEvent::Pointer { kind, x, y, .. } => HookEvent::Pointer { kind, x, y, at_ms },
             HookEvent::Typed { .. } => HookEvent::Typed { at_ms },
+            HookEvent::Woken { .. } => HookEvent::Woken { at_ms },
         }
     }
 

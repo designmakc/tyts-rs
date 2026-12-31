@@ -216,3 +216,28 @@ fn keys_that_were_sent_are_told_apart() {
     let times: Vec<_> = told.iter().map(|t| t.1).collect();
     assert!(times[4] - times[0] < 500, "{times:?}");
 }
+
+#[test]
+#[ignore = "needs the Accessibility permission"]
+fn a_waker_calls_the_handler_of_a_real_hook() {
+    let _alone = ALONE.lock();
+    let (told, tells) = channel();
+    let hook = Hook::start(move |event| {
+        if matches!(event, HookEvent::Woken { .. }) {
+            let _ = told.send(());
+        }
+        Verdict::Pass
+    })
+    .unwrap();
+    let waker = hook.waker();
+    for _ in 0..3 {
+        waker.wake();
+        tells
+            .recv_timeout(Duration::from_secs(2))
+            .expect("not woken");
+    }
+    let since = Instant::now();
+    drop(hook);
+    assert!(since.elapsed() < Duration::from_secs(1));
+    waker.wake();
+}
