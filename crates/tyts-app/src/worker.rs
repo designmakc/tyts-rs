@@ -1647,10 +1647,13 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(told.recv_timeout(WAIT), Ok((0, Told::Progress(0.5))));
         drop(worker);
-        go.send(()).unwrap();
-        assert_eq!(told.recv_timeout(WAIT), Ok((0, Told::Progress(1.0))));
-        let stopped = Told::Transcribed(Ok(End::Stopped));
-        assert_eq!(told.recv_timeout(WAIT), Ok((0, stopped)));
+        // It may have stopped already, before this stretch.
+        let _ = go.send(());
+        let mut last = told.recv_timeout(WAIT);
+        if last == Ok((0, Told::Progress(1.0))) {
+            last = told.recv_timeout(WAIT);
+        }
+        assert_eq!(last, Ok((0, Told::Transcribed(Ok(End::Stopped)))));
     }
 
     #[test]
