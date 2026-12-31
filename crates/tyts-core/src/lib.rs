@@ -9,7 +9,9 @@ mod oldtyts;
 mod paths;
 mod phraselog;
 pub mod phrases;
+mod recent;
 mod settings;
+mod translationlog;
 mod worddiff;
 mod words;
 
@@ -25,6 +27,7 @@ pub use paths::{
 pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
 pub use settings::{CallAuto, Settings, Theme, add_kept};
+pub use translationlog::{Translated, TranslationLog};
 pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};

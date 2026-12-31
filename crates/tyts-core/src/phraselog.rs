@@ -1,19 +1,13 @@
 //! The phrases dictated lately: dictation.json in Tyts's folder.
 
-use std::cmp::Reverse;
-use std::collections::HashSet;
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::files::{beside, plain, write_whole};
-
-const MOST: usize = 200;
-const KEPT: SignedDuration = SignedDuration::from_hours(30 * 24);
+use crate::recent::{Entry, Recent};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phrase {
@@ -26,17 +20,31 @@ pub struct Phrase {
     pub heard: Option<String>,
 }
 
+impl Entry for Phrase {
+    fn at(&self) -> Timestamp {
+        self.at
+    }
+
+    fn set_at(&mut self, at: Timestamp) {
+        self.at = at;
+    }
+
+    /// Heard as the same: the person may have fixed one of the two since.
+    fn same(&self, other: &Phrase) -> bool {
+        fn heard(p: &Phrase) -> &String {
+            p.heard.as_ref().unwrap_or(&p.text)
+        }
+        heard(self) == heard(other)
+    }
+
+    const ONCE: bool = false;
+}
+
 /// 200 phrases at most, none older than 30 days.
 ///
 /// A change that could not be written is an error, and holds all the same: the list has it, and the next change that
 /// can be written brings it to the disk. The errors say nothing of the phrases or of where they are kept.
-pub struct PhraseLog {
-    file: PathBuf,
-    /// The newest first.
-    phrases: Vec<Phrase>,
-    /// The file is there but could not be read: it is not written over until it can be.
-    unread: bool,
-}
+pub struct PhraseLog(Recent<Phrase>);
 
 impl PhraseLog {
     /// A file that is no log is set aside as `.broken`, in place of an earlier one, for as long as a phrase is kept.
@@ -45,26 +53,12 @@ impl PhraseLog {
     }
 
     fn load_at(file: &Path, now: Timestamp) -> PhraseLog {
-        forget_old_copy(&beside(file, ".broken"), now);
-        let mut log = PhraseLog {
-            file: file.into(),
-            phrases: Vec::new(),
-            unread: true,
-        };
-        if log.read(now).is_ok() {
-            let all = log.phrases.len();
-            log.prune(now);
-            if log.phrases.len() < all {
-                // Failed, it is done again at the next change.
-                let _ = log.save(now);
-            }
-        }
-        log
+        PhraseLog(Recent::load(file, now))
     }
 
     /// The newest first.
     pub fn list(&self) -> &[Phrase] {
-        &self.phrases
+        self.0.list()
     }
 
     /// `heard`: what was recognized, before the person's words and corrections.
@@ -73,22 +67,15 @@ impl PhraseLog {
     }
 
     fn add_at(&mut self, text: String, heard: Option<String>, now: Timestamp) -> io::Result<()> {
-        // Before the new phrase, so that the old ones come after it; failed, `save` tries again and says so.
-        let _ = self.read(now);
-        let mut at = now;
-        while self.phrases.iter().any(|p| p.at == at) {
-            at += SignedDuration::from_nanos(1);
-        }
         let heard = heard.filter(|h| *h != text);
-        self.phrases.insert(0, Phrase { at, text, heard });
-        self.prune(now);
-        self.save(now)
+        let at = now;
+        self.0.add(Phrase { at, text, heard }, now)
     }
 
     /// The phrase as the person corrected it; what was heard stays. An empty text changes nothing.
     pub fn fix(&mut self, at: Timestamp, text: &str) -> io::Result<()> {
         let text = text.trim();
-        let Some(p) = self.phrases.iter_mut().find(|p| p.at == at) else {
+        let Some(p) = self.0.find(at) else {
             return Ok(());
         };
         if text.is_empty() || p.text == text {
@@ -96,110 +83,33 @@ impl PhraseLog {
         }
         let was = std::mem::replace(&mut p.text, text.into());
         p.heard = p.heard.take().or(Some(was)).filter(|h| h != text);
-        self.save(Timestamp::now())
+        self.0.save(Timestamp::now())
     }
 
     pub fn remove(&mut self, at: Timestamp) -> io::Result<()> {
-        let all = self.phrases.len();
-        self.phrases.retain(|p| p.at != at);
-        if self.phrases.len() == all {
-            return Ok(());
-        }
-        self.save(Timestamp::now())
+        self.0.remove(at)
     }
 
     /// Forgets every phrase, those in a broken or half-written file too.
     pub fn clear(&mut self) -> io::Result<()> {
-        self.phrases.clear();
-        self.unread = false;
-        let files = [
-            self.file.clone(),
-            beside(&self.file, ".broken"),
-            beside(&self.file, ".new"),
-        ];
-        // Each is tried, whatever happened to the one before.
-        let gone = files.map(|f| match fs::remove_file(f) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        });
-        gone.into_iter().collect()
+        self.0.clear()
     }
 
-    /// Puts the file's phrases among those here. A name given out stays: the window may be showing it. One from the
-    /// file whose moment is taken moves back to the nearest free one.
-    fn merge(&mut self, mut found: Vec<Phrase>) {
-        // Whatever order the file had.
-        found.sort_by_key(|p| Reverse(p.at));
-        let mut taken: HashSet<Timestamp> = self.phrases.iter().map(|p| p.at).collect();
-        for mut p in found {
-            while taken.contains(&p.at) {
-                match p.at.checked_sub(SignedDuration::from_nanos(1)) {
-                    Ok(before) => p.at = before,
-                    // The beginning of time: the phrase is past its 30 days anyway.
-                    Err(_) => break,
-                }
-            }
-            if taken.insert(p.at) {
-                self.phrases.push(p);
-            }
-        }
-        self.phrases.sort_by_key(|p| Reverse(p.at));
-    }
-
-    fn prune(&mut self, now: Timestamp) {
-        self.phrases.retain(|p| now.duration_since(p.at) <= KEPT);
-        self.phrases.truncate(MOST);
-    }
-
-    fn save(&mut self, now: Timestamp) -> io::Result<()> {
-        self.read(now)?;
-        write_whole(&self.file, &serde_json::to_vec_pretty(&self.phrases)?)
-    }
-
-    /// Puts the file's phrases among those here, unless that is done.
-    fn read(&mut self, now: Timestamp) -> io::Result<()> {
-        if !self.unread {
-            return Ok(());
-        }
-        let bytes = match fs::read(&self.file) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(bytes) = bytes {
-            match serde_json::from_slice::<Vec<Value>>(plain(&bytes)) {
-                Ok(items) => {
-                    let good = items
-                        .into_iter()
-                        .filter_map(|i| serde_json::from_value(i).ok());
-                    self.merge(good.collect());
-                }
-                Err(_) => {
-                    let copy = beside(&self.file, ".broken");
-                    fs::rename(&self.file, &copy)?;
-                    forget_old_copy(&copy, now);
-                }
-            }
-        }
-        self.unread = false;
-        Ok(())
-    }
-}
-
-/// A broken log has phrases in it, so it is kept no longer than they are.
-fn forget_old_copy(copy: &Path, now: Timestamp) {
-    let written = fs::metadata(copy).and_then(|m| m.modified()).ok();
-    let written = written.and_then(|t| Timestamp::try_from(t).ok());
-    if written.is_some_and(|t| now.duration_since(t) > KEPT) {
-        // Failed, it is tried again at the next start.
-        let _ = fs::remove_file(copy);
+    /// The phrases of a backup that are not here; how many were added. One fixed since stays as the person fixed it.
+    /// A wrong item costs only itself.
+    pub fn merge(&mut self, items: Vec<Value>) -> io::Result<usize> {
+        self.0.merge(items, Timestamp::now())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::beside;
+    use jiff::SignedDuration;
     use serde_json::{Value, json};
+    use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const SECOND: SignedDuration = SignedDuration::from_secs(1);
@@ -504,5 +414,117 @@ mod tests {
             assert!(PhraseLog::load(&file).list().is_empty());
             assert_eq!(names(&dir), left);
         }
+    }
+
+    #[test]
+    fn a_backups_phrases_are_added_once_and_fixes_stay() {
+        let (_dir, file) = place();
+        let now = Timestamp::now();
+        let mut log = PhraseLog::load(&file);
+        log.add("открой тицц".into(), None).unwrap();
+        log.add("Tyts".into(), Some("тиц".into())).unwrap();
+        let mut backup = vec![json!(log.list()[0]), json!(log.list()[1])];
+        backup.extend([
+            json!({"at": now - DAY, "mode": "english", "text": "Hello", "heard": "Привет"}),
+            json!({"at": now - DAY * 31, "text": "old"}),
+            json!({"at": "never", "text": "x"}),
+        ]);
+        log.fix(log.list()[1].at, "открой Tyts").unwrap();
+        log.fix(log.list()[0].at, "Тиць").unwrap();
+        assert_eq!(log.merge(backup.clone()).unwrap(), 1);
+        assert_eq!(texts(&log), ["Тиць", "открой Tyts", "Hello"]);
+        assert_eq!(log.merge(backup).unwrap(), 0);
+        assert_eq!(PhraseLog::load(&file).list(), log.list());
+    }
+
+    #[test]
+    fn a_phrase_from_the_future_leaves_after_30_days_too() {
+        let (_dir, file) = place();
+        let items = json!([{"at": start() + DAY * 400, "text": "ahead"}]);
+        fs::write(&file, items.to_string()).unwrap();
+        let mut log = PhraseLog::load_at(&file, start());
+        log.add_at("new".into(), None, start() + SECOND).unwrap();
+        assert_eq!(texts(&log), ["new", "ahead"]);
+        let later = start() + DAY * 30 + SECOND;
+        assert_eq!(texts(&PhraseLog::load_at(&file, later)), ["new"]);
+    }
+
+    #[test]
+    fn phrases_heard_alike_are_all_read() {
+        // From the future both get the time of now; at one moment they are in the file already.
+        for (a, b) in [(DAY * 400, DAY * 401), (DAY * 400, DAY * 400), (-DAY, -DAY)] {
+            let (_dir, file) = place();
+            let items = json!([
+                {"at": start() + a, "text": "открой тицц"},
+                {"at": start() + b, "text": "открой Tyts", "heard": "открой тицц"},
+            ]);
+            fs::write(&file, items.to_string()).unwrap();
+            for _ in 0..3 {
+                let log = PhraseLog::load_at(&file, start());
+                let mut both = texts(&log);
+                both.sort();
+                assert_eq!(both, ["открой Tyts", "открой тицц"]);
+            }
+        }
+        // And when the clock is put right while Tyts runs.
+        let (_dir, file) = place();
+        let mut log = PhraseLog::load_at(&file, start());
+        let ahead = start() + DAY * 400;
+        log.add_at("тицц".into(), None, ahead).unwrap();
+        log.add_at("Tyts".into(), Some("тицц".into()), ahead + SECOND)
+            .unwrap();
+        log.add_at("now".into(), None, start()).unwrap();
+        assert_eq!(texts(&log), ["now", "Tyts", "тицц"]);
+    }
+
+    #[test]
+    fn the_same_backup_brings_a_phrase_once_whatever_its_time() {
+        let now = Timestamp::now();
+        for at in [now - DAY, now + DAY * 400] {
+            let (_dir, file) = place();
+            let mine = json!([{"at": at, "text": "mine"}]);
+            fs::write(&file, mine.to_string()).unwrap();
+            let backup = vec![
+                json!({"at": at, "text": "theirs"}),
+                json!({"at": at, "text": "their other"}),
+            ];
+            for added in [2, 0, 0] {
+                let mut log = PhraseLog::load(&file);
+                assert_eq!(log.merge(backup.clone()).unwrap(), added);
+                assert_eq!(log.list().len(), 3);
+                // Fixed here after the backup was made.
+                if added > 0 {
+                    let theirs = log.list().iter().find(|p| p.text == "theirs").unwrap().at;
+                    log.fix(theirs, "fixed").unwrap();
+                }
+                assert!(texts(&log).contains(&"fixed") && !texts(&log).contains(&"theirs"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_backup_from_the_future_keeps_what_was_heard_alike() {
+        let (_dir, file) = place();
+        let ahead = Timestamp::now() + DAY * 400;
+        let backup = vec![
+            json!({"at": ahead, "text": "тицц"}),
+            json!({"at": ahead + DAY, "text": "Tyts", "heard": "тицц"}),
+        ];
+        for added in [2, 0, 0] {
+            let mut log = PhraseLog::load(&file);
+            assert_eq!(log.merge(backup.clone()).unwrap(), added);
+            assert_eq!(texts(&log), ["Tyts", "тицц"]);
+        }
+    }
+
+    #[test]
+    fn a_phrase_said_again_another_day_is_another_phrase() {
+        let (_dir, file) = place();
+        let mut log = PhraseLog::load(&file);
+        log.add("yes".into(), None).unwrap();
+        let backup = vec![json!({"at": Timestamp::now() - DAY, "text": "yes"})];
+        assert_eq!(log.merge(backup.clone()).unwrap(), 1);
+        assert_eq!(log.merge(backup).unwrap(), 0);
+        assert_eq!(texts(&log), ["yes", "yes"]);
     }
 }
