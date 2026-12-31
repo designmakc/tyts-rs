@@ -21,6 +21,13 @@
 	<string></string>
 	<key>CFBundleVersion</key>
 	<string></string>
+	<!-- A setting of macOS nobody promised: without it Tyts only takes more. It is read as the program
+	     starts, and only when the system starts it as an app. -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocLargeCache</key>
+		<string>0</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.2</string>
 	<key>LSUIElement</key>

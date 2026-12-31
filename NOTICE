@@ -20,3 +20,6 @@ Common words (assets/layout/*.txt: the most frequent words of ten languages, whi
   From FrequencyWords by Hermit Dave (https://github.com/hermitdave/FrequencyWords), counted over the OpenSubtitles 2018
   corpus (https://opus.nlpl.eu/OpenSubtitles.php), Creative Commons Attribution-ShareAlike 4.0
   (https://creativecommons.org/licenses/by-sa/4.0/). The lists are a derived work and are shared under the same license.
+
+Libraries: THIRD-PARTY.txt lists every Rust library inside the program with its license, and the text of it where the
+  library brings one (scripts/third-party.py).
