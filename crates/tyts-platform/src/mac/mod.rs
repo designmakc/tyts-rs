@@ -6,6 +6,7 @@ mod front;
 mod hook;
 mod keyboards;
 mod keycodes;
+mod login;
 mod micusers;
 mod ocr;
 mod paste;
@@ -23,6 +24,7 @@ pub use field::field_kind;
 pub use front::{InFront, pointer};
 pub use hook::{Running, Waker, start};
 pub use keyboards::{Desktop, keyboards};
+pub use login::Login;
 pub use micusers::microphone_users;
 #[cfg(test)]
 pub use micusers::tells_who_listens;

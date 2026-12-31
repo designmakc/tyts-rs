@@ -23,7 +23,7 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFData", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGGeometry", "CGWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSFileManager", "NSGeometry", "NSDictionary", "NSNotification", "NSPathUtilities", "NSProcessInfo", "NSString", "NSURL", "NSUUID", "NSValue"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSFileManager", "NSGeometry", "NSDictionary", "NSNotification", "NSPathUtilities", "NSProcessInfo", "NSString", "NSURL", "NSUUID", "NSValue"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"] }
 

@@ -109,7 +109,7 @@ fn stopped(key: &Key, name: &str) -> Result<Option<u64>, Refused> {
     said(told, ERROR_SUCCESS, &GONE, time)
 }
 
-struct Key(HKEY);
+pub struct Key(pub HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
