@@ -26,7 +26,7 @@ pub use hook::{Running, Waker, start};
 pub use keyboards::{Desktop, keyboards};
 pub use login::Login;
 pub use micusers::microphone_users;
-pub use ocr::{read_picture_if_asked, recognize};
+pub use ocr::{read_picture_if_asked, recognize_while};
 pub use paste::{Pasting, front_window};
 pub use screens::{float_over, screens};
 pub use space::free_space;

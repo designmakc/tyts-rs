@@ -1,4 +1,4 @@
-//! `recognize` on a Mac: this program starts itself, as Tyts does.
+//! `recognize_while` on a Mac: this program starts itself, as Tyts does.
 //!
 //! `cargo test -p tyts-platform --test mac_ocr -- --ignored` reads text too: about a minute, as
 //! the system prepares its models for every new build.
@@ -15,6 +15,7 @@ fn main() {
     mac::the_answer_comes_from_another_process();
     mac::without_a_picture_nothing_is_done();
     if std::env::args().any(|arg| arg == "--ignored") {
+        mac::who_cancels_the_first_reading_does_not_wait();
         mac::text_is_read_and_its_memory_is_given_back();
         mac::a_reader_ends_with_the_one_who_asked();
     }
@@ -26,11 +27,12 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::cell::Cell;
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use tyts_platform::{OcrError, recognize};
+    use tyts_platform::{OcrError, recognize, recognize_while};
 
     use super::drawn::drawn;
 
@@ -74,6 +76,17 @@ mod mac {
             reader.stdin.take().unwrap().write_all(sent).unwrap();
             assert_eq!(answer(reader).len(), 0, "{} bytes sent", sent.len());
         }
+    }
+
+    /// With a new build the system is making its models ready at that time.
+    pub fn who_cancels_the_first_reading_does_not_wait() {
+        let png = drawn(600, 100, &[("Save the document", 28.0, 40.0, 30.0)]);
+        let looks = Cell::new(0);
+        let wanted = || looks.replace(looks.get() + 1) == 0;
+        let began = Instant::now();
+        assert!(recognize_while(&png, &codes(&["en"]), wanted).is_none());
+        println!("cancelled in {} ms", began.elapsed().as_millis());
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     pub fn text_is_read_and_its_memory_is_given_back() {

@@ -9,42 +9,82 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::ocr;
-use crate::ocr::size_of_png;
+use crate::ocr::{Readings, size_of_png};
 use crate::{OcrError, SeenLine};
 
 const ASKED: &str = "--read-picture";
-/// The first reading by a new build took up to 80 s.
+/// For all the readings of a picture. The first by a new build took up to 80 s.
 const MOST: Duration = Duration::from_secs(180);
+/// Vision's `VNErrorRequestCancelled`. We cancel nothing: it says so when the system is still
+/// making its model ready.
+const CANCELLED: i32 = 1;
+/// Before the picture is read again.
+const PAUSE: Duration = Duration::from_secs(1);
+/// How often to ask whether the picture is still wanted.
+const LOOK: Duration = Duration::from_millis(50);
 
-type Readings = Vec<(String, Vec<SeenLine>)>;
-
-pub fn recognize(
+pub fn recognize_while(
     png: &[u8],
     _size: (u32, u32),
     languages: &[String],
-) -> Result<Readings, OcrError> {
-    let program = std::env::current_exe().map_err(|e| system(&e))?;
-    ask(&program, MOST, png, languages)
+    wanted: &dyn Fn() -> bool,
+) -> Option<Result<Readings, OcrError>> {
+    match std::env::current_exe() {
+        Ok(program) => ask(&program, MOST, png, languages, wanted),
+        Err(e) => Some(Err(system(&e))),
+    }
 }
 
-/// `program` is ended after `most`.
+/// None when it is not wanted any more. `program` is ended after `most`, however many times it was
+/// started.
 fn ask(
     program: &Path,
     most: Duration,
     png: &[u8],
     languages: &[String],
-) -> Result<Readings, OcrError> {
+    wanted: &dyn Fn() -> bool,
+) -> Option<Result<Readings, OcrError>> {
+    let by = Instant::now() + most;
+    loop {
+        let answer = match ask_once(program, by, png, languages, wanted) {
+            Ok(answer) => answer?,
+            // Its number may be the same as Vision's, and means another thing.
+            Err(e) => return Some(Err(system(&e))),
+        };
+        let again = Instant::now() + PAUSE;
+        if !matches!(answer, Err(OcrError::System(CANCELLED))) || again >= by {
+            return Some(answer);
+        }
+        while Instant::now() < again {
+            if !wanted() {
+                return None;
+            }
+            thread::sleep(LOOK);
+        }
+    }
+}
+
+/// An error when the program did not start. None when it is not wanted any more.
+fn ask_once(
+    program: &Path,
+    by: Instant,
+    png: &[u8],
+    languages: &[String],
+    wanted: &dyn Fn() -> bool,
+) -> io::Result<Option<Result<Readings, OcrError>>> {
+    if !wanted() {
+        return Ok(None);
+    }
     let mut reader = Command::new(program)
         .arg(ASKED)
         .args(languages)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| system(&e))?;
+        .spawn()?;
     let pipes = reader.stdin.take().zip(reader.stdout.take());
     let (told, answer) = mpsc::channel();
     thread::scope(|scope| {
@@ -59,11 +99,19 @@ fn ask(
             };
             let _ = told.send(talk()); // no one waits any more
         });
-        let answer = answer.recv_timeout(most).ok().flatten();
+        let answer = loop {
+            let left = by.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(left.min(LOOK)) {
+                Ok(answer) => break Some(answer),
+                Err(_) if left.is_zero() => break Some(None),
+                Err(_) if !wanted() => break None,
+                Err(_) => {}
+            }
+        };
         // It has ended, or has to; then the thread is not held by its pipes either.
         let _ = reader.kill();
         let _ = reader.wait();
-        answer.unwrap_or(Err(OcrError::System(0)))
+        Ok(answer.map(|answer| answer.unwrap_or(Err(OcrError::System(0)))))
     })
 }
 
@@ -197,8 +245,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
 
     use super::*;
 
@@ -223,7 +271,39 @@ mod tests {
 
         fn asked(&self, most: Duration, png: &[u8]) -> Result<Readings, OcrError> {
             let languages = ["ru".into(), "en".into()];
-            ask(&self.0.join("program"), most, png, &languages)
+            let answer = ask(&self.0.join("program"), most, png, &languages, &|| true);
+            answer.expect("no one cancelled")
+        }
+
+        /// The person cancels as soon as `when` is true. How long the answer took from then.
+        fn cancelled(&self, when: impl Fn() -> bool + Sync) -> Duration {
+            let since = OnceLock::new();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let by = Instant::now() + LONG;
+                    while !when() && Instant::now() < by {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    since.set(Instant::now()).unwrap();
+                });
+                let wanted = || since.get().is_none();
+                let answer = ask(&self.0.join("program"), LONG, b"picture", &[], &wanted);
+                assert!(answer.is_none());
+                since.get().unwrap().elapsed()
+            })
+        }
+
+        /// How many times it was started, by a script that begins with `COUNTS`.
+        fn starts(&self) -> usize {
+            fs::read_to_string(self.0.join("id")).map_or(0, |ids| ids.lines().count())
+        }
+
+        fn is_gone(&self) -> bool {
+            let ids = String::from_utf8(self.file("id")).unwrap();
+            ids.lines().all(|id| {
+                let alive = Command::new("ps").args(["-p", id]).output();
+                !alive.unwrap().status.success()
+            })
         }
 
         fn file(&self, name: &str) -> Vec<u8> {
@@ -237,7 +317,14 @@ mod tests {
         }
     }
 
-    const LONG: Duration = Duration::from_secs(10);
+    const LONG: Duration = Duration::from_secs(20);
+    const COUNTS: &str = "echo $$ >> $HERE/id; ";
+    /// Busy as the computer may be; a reader that hangs would take longer.
+    const AT_ONCE: Duration = Duration::from_secs(2);
+
+    fn cancelled_by_the_system() -> Vec<u8> {
+        packed(&Err(OcrError::System(1)))
+    }
 
     fn some() -> Readings {
         let line = |text: &str, x| SeenLine {
@@ -319,7 +406,92 @@ mod tests {
 
     #[test]
     fn a_reader_that_does_not_start_is_an_error() {
-        let told = ask(Path::new("/none"), LONG, b"picture", &[]);
-        assert_eq!(told.err(), Some(OcrError::System(2)));
+        let told = ask(Path::new("/none"), LONG, b"picture", &[], &|| true);
+        assert_eq!(told.unwrap().err(), Some(OcrError::System(2)));
+    }
+
+    #[test]
+    fn a_reading_the_system_cancelled_is_begun_again() {
+        let script = format!(
+            "{COUNTS} head -c 15 > $HERE/got; \
+             [ $(wc -l < $HERE/id) = 3 ] && cat $HERE/last || cat $HERE/answer"
+        );
+        let fake = Fake::new(&script, &cancelled_by_the_system());
+        fs::write(fake.0.join("last"), packed(&Ok(some()))).unwrap();
+        let began = Instant::now();
+        assert!(fake.asked(LONG, b"picture") == Ok(some()));
+        assert_eq!(fake.starts(), 3);
+        assert!(began.elapsed() >= PAUSE * 2);
+        assert_eq!(fake.file("got"), b"\x07\0\0\0\0\0\0\0picture");
+    }
+
+    #[test]
+    fn a_reading_that_is_always_cancelled_is_refused_in_time() {
+        let script = format!("{COUNTS} head -c 15 > /dev/null; cat $HERE/answer");
+        let fake = Fake::new(&script, &cancelled_by_the_system());
+        let most = PAUSE * 5 / 2;
+        let began = Instant::now();
+        assert_eq!(
+            fake.asked(most, b"picture").err(),
+            Some(OcrError::System(1))
+        );
+        // No pause that nothing would follow.
+        assert!(began.elapsed() < most);
+        assert!((2..=3).contains(&fake.starts()));
+    }
+
+    /// The limit is of all the readings, not of each.
+    #[test]
+    fn a_reading_begun_again_has_only_the_time_that_is_left() {
+        let script = format!(
+            "{COUNTS} head -c 15 > /dev/null; \
+             [ $(wc -l < $HERE/id) = 2 ] && exec sleep 30; sleep 1; cat $HERE/answer"
+        );
+        let fake = Fake::new(&script, &cancelled_by_the_system());
+        let began = Instant::now();
+        let told = fake.asked(Duration::from_secs(4), b"picture");
+        assert_eq!(told.err(), Some(OcrError::System(0)));
+        assert_eq!(fake.starts(), 2);
+        assert!(began.elapsed() < Duration::from_millis(4900));
+        assert!(fake.is_gone());
+    }
+
+    #[test]
+    fn another_error_is_told_at_once() {
+        for error in [
+            OcrError::System(0),
+            OcrError::System(9),
+            OcrError::Picture,
+            OcrError::NoEngine,
+        ] {
+            let script = format!("{COUNTS} head -c 15 > /dev/null; cat $HERE/answer");
+            let fake = Fake::new(&script, &packed(&Err(error)));
+            assert_eq!(fake.asked(LONG, b"picture").err(), Some(error));
+            assert_eq!(fake.starts(), 1);
+        }
+    }
+
+    #[test]
+    fn who_cancels_does_not_wait_for_the_reader() {
+        let fake = Fake::new(&format!("{COUNTS} exec sleep 30"), &[]);
+        assert!(fake.cancelled(|| fake.starts() == 1) < AT_ONCE);
+        assert!(fake.is_gone());
+    }
+
+    #[test]
+    fn who_cancels_in_the_pause_does_not_wait_either() {
+        let script =
+            format!("{COUNTS} head -c 15 > /dev/null; cat $HERE/answer; echo > $HERE/told");
+        let fake = Fake::new(&script, &cancelled_by_the_system());
+        let told = fake.0.join("told");
+        let took = fake.cancelled(|| told.exists() && fake.is_gone());
+        assert!(took < PAUSE / 2, "{took:?}");
+        assert_eq!(fake.starts(), 1);
+    }
+
+    #[test]
+    fn what_is_not_wanted_from_the_start_is_not_begun() {
+        // It would fail to start.
+        assert!(ask(Path::new("/none"), LONG, b"picture", &[], &|| false).is_none());
     }
 }

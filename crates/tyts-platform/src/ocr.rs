@@ -24,23 +24,37 @@ pub enum OcrError {
     System(i32),
 }
 
+/// Each with its language.
+pub(crate) type Readings = Vec<(String, Vec<SeenLine>)>;
+
 /// Reads a PNG. `languages`: codes such as "ru", the most wanted first. Gives a reading for each
 /// engine, with its language. Windows has an engine for a language, of those the person has
 /// installed; a Mac has one for all, and its reading is named by the first language it knows.
 ///
 /// It takes up to seconds: not for the main thread, nor for the hook's. On a Mac the first reading
-/// by a new build of the program takes about a minute, and the program must begin with
-/// `read_picture_if_asked`.
-pub fn recognize(
+/// by a new build of the program takes about a minute, at most three, and the program must begin
+/// with `read_picture_if_asked`.
+///
+/// `None` when the person has cancelled: `wanted` is asked again and again on this thread, and once
+/// it is false the reading ends. Windows asks it only before the reading and after.
+pub fn recognize_while(
     png: &[u8],
     languages: &[String],
-) -> Result<Vec<(String, Vec<SeenLine>)>, OcrError> {
-    let size = size_of_png(png).ok_or(OcrError::Picture)?;
-    sys::recognize(png, size, languages)
+    wanted: impl Fn() -> bool,
+) -> Option<Result<Readings, OcrError>> {
+    let Some(size) = size_of_png(png) else {
+        return Some(Err(OcrError::Picture));
+    };
+    sys::recognize_while(png, size, languages, &wanted)
+}
+
+/// `recognize_while` that no one cancels.
+pub fn recognize(png: &[u8], languages: &[String]) -> Result<Readings, OcrError> {
+    recognize_while(png, languages, || true).unwrap_or(Err(OcrError::System(0)))
 }
 
 /// The first thing `main` does, before it looks for another Tyts, opens windows or writes a log.
-/// True when this process was started by `recognize` to read a picture: that is done, and `main`
+/// True when this process was started by `recognize_while` to read a picture: that is done, and `main`
 /// returns.
 ///
 /// On a Mac the system's recognition keeps some 40 MB for good, so it works in a process that ends.

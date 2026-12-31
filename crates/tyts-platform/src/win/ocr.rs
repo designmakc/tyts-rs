@@ -9,7 +9,7 @@ use windows::Media::Ocr::{OcrEngine, OcrLine, OcrResult};
 use windows::core::Result;
 
 use super::snip::stream_of;
-use crate::ocr::{chosen, enlarged, line_of};
+use crate::ocr::{Readings, chosen, enlarged, line_of};
 use crate::{OcrError, SeenLine};
 
 /// Only a Mac reads in a process of its own.
@@ -17,11 +17,25 @@ pub fn read_picture_if_asked() -> bool {
     false
 }
 
-pub fn recognize(
+/// The engines cannot be stopped, and take a second or so.
+pub fn recognize_while(
+    png: &[u8],
+    size: (u32, u32),
+    languages: &[String],
+    wanted: &dyn Fn() -> bool,
+) -> Option<std::result::Result<Readings, OcrError>> {
+    if !wanted() {
+        return None;
+    }
+    let readings = recognize(png, size, languages);
+    wanted().then_some(readings)
+}
+
+fn recognize(
     png: &[u8],
     (width, height): (u32, u32),
     languages: &[String],
-) -> std::result::Result<Vec<(String, Vec<SeenLine>)>, OcrError> {
+) -> std::result::Result<Readings, OcrError> {
     let engines = engines(languages).map_err(|e| system(&e))?;
     if engines.is_empty() {
         return Err(OcrError::NoEngine);
@@ -301,6 +315,17 @@ mod tests {
                 crate::recognize(&png, codes).err(),
                 Some(OcrError::NoEngine)
             );
+        }
+    }
+
+    #[test]
+    fn what_is_not_wanted_any_more_is_not_told() {
+        let png = drawn(300, 100, &[("Hello world", 24, 10, 10)]);
+        for looks in [0, 1] {
+            let looked = std::cell::Cell::new(0);
+            let wanted = || looked.replace(looked.get() + 1) < looks;
+            assert!(crate::recognize_while(&png, &["en".to_string()], wanted).is_none());
+            assert_eq!(looked.get(), looks + 1);
         }
     }
 }

@@ -42,7 +42,7 @@ pub use listen::{Listener, Sound, Source};
 pub use login::{AtLogin, at_login, mend_at_login, set_at_login, started_at_login};
 pub use microphone::{MicEnd, MicError, Microphone};
 pub use micusers::microphone_users;
-pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize};
+pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize, recognize_while};
 pub use paste::{Landed, PasteError, Paster, Rect, Replaced, Selection, front_window};
 pub use play::Player;
 pub use screens::{Screen, float_over, screens};

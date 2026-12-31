@@ -85,6 +85,9 @@ mod drawn;
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::drawn::drawn;
     use super::*;
     use crate::ocr::size_of_png;
@@ -92,7 +95,15 @@ mod tests {
     fn read(png: &[u8], languages: &[&str]) -> Result<Vec<(String, Vec<SeenLine>)>, OcrError> {
         let languages: Vec<_> = languages.iter().map(|&code| code.to_string()).collect();
         let size = size_of_png(png).ok_or(OcrError::Picture)?;
-        recognize(png, size, &languages)
+        // As `reader` does: the system says "cancelled" while it makes its model ready.
+        let by = Instant::now() + Duration::from_secs(180);
+        loop {
+            let answer = recognize(png, size, &languages);
+            if !matches!(answer, Err(OcrError::System(1))) || Instant::now() > by {
+                return answer;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 
     fn texts(lines: &[SeenLine]) -> Vec<&str> {
