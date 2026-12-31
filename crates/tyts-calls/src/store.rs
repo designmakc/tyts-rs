@@ -80,6 +80,8 @@ pub struct Call {
     pub state: State,
     /// What the person calls the two sides, by `Track`; None as Tyts calls them.
     pub names: [Option<String>; 2],
+    /// The person's file breaks off where this ends.
+    pub broken: bool,
 }
 
 /// What is transcribed so far.
@@ -132,6 +134,7 @@ impl Calls {
             seconds: 0.0,
             state: State::Recording,
             names: [None, None],
+            broken: false,
             id,
         };
         let folder = self.folder.join(&call.id);
@@ -296,11 +299,16 @@ impl Calls {
     }
 
     /// Puts in order what was going on when the program was killed: the calls that now wait to be transcribed. One
-    /// without any sound is `Failed`. Once, at the start, before anything is recorded.
+    /// without any sound is `Failed`, and a file that was being read is deleted: the person has it, whole. Once, at the start, before anything is recorded.
     pub fn recover(&self) -> Vec<String> {
         let mut waiting = Vec::new();
         for call in self.list() {
             if !matches!(call.state, State::Recording | State::Transcribing) {
+                continue;
+            }
+            if (call.kind, call.state) == (Kind::File, State::Recording) {
+                // Left behind, it is tried at the next start.
+                let _ = self.remove(&call.id);
                 continue;
             }
             let lengths = [Track::Microphone, Track::Computer].map(|track| {
@@ -443,6 +451,7 @@ fn call_of(id: &str, fields: &Map<String, Value>) -> Call {
             .filter(|_| !is_newer(fields))
             .unwrap_or(State::Failed),
         names: take(fields, "names").unwrap_or_default(),
+        broken: take(fields, "broken").unwrap_or_default(),
     }
 }
 
@@ -939,6 +948,41 @@ mod tests {
         );
         assert!(calls.recover().is_empty());
         assert_eq!(calls.list().len(), 6);
+    }
+
+    #[test]
+    fn a_file_half_read_is_gone_and_a_note_stays() {
+        let (dir, calls) = library();
+        let file = calls.create(Kind::File, "f", None).unwrap().id;
+        let read = calls.create(Kind::File, "f", None).unwrap().id;
+        let note = calls.create(Kind::Note, "n", None).unwrap().id;
+        for id in [&file, &read, &note] {
+            record(&calls, id, Track::Microphone, 1);
+        }
+        calls
+            .change(&read, |c| c.state = State::Transcribing)
+            .unwrap();
+        let mut back = calls.recover();
+        back.sort();
+        let mut kept = vec![read, note];
+        kept.sort();
+        assert_eq!(back, kept);
+        assert!(!dir.path().join("calls").join(&file).exists());
+        assert_eq!(calls.list().len(), 2);
+    }
+
+    #[test]
+    fn a_call_written_before_files_could_break_off_is_whole() {
+        let (_dir, calls) = library();
+        let id = calls.create(Kind::File, "f", None).unwrap().id;
+        let file = calls.folder(&id).unwrap().join(CALL);
+        let text = fs::read_to_string(&file).unwrap();
+        let earlier = text.replace(r#","broken":false"#, "");
+        assert_ne!(earlier, text);
+        fs::write(&file, earlier).unwrap();
+        assert!(!calls.list()[0].broken);
+        calls.change(&id, |c| c.broken = true).unwrap();
+        assert!(calls.list()[0].broken);
     }
 
     #[test]

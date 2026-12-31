@@ -1,28 +1,42 @@
 //! The settings window: what it shows, and what the person asks for in it.
 //! It lives while it is open: closed, it is dropped with everything it holds.
 
+use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use jiff::{Timestamp, tz::TimeZone};
 use slint::platform::WindowEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Model, ModelRc, PlatformError, SharedString, VecModel,
+    CloseRequestResponse, ComponentHandle, Global, Model, ModelRc, PlatformError, SharedString,
+    VecModel,
 };
-use tyts_core::{Found, Hotkey, Lang, Mod, Theme, phrase, phrases};
-use tyts_platform::Access;
+use tyts_core::{Found, Hotkey, Lang, Mod, Settings, Theme, Translated, phrase, phrases};
+use tyts_layout::{Learned, LearnedList};
+use tyts_platform::{Access, SystemKeyboard};
 
+use crate::Copying;
+use crate::calls::{self, CallsPage, Wish};
+use crate::card::{download_trouble, megabytes, progress};
+use crate::general::{self, General};
+use crate::jobs::Going;
 use crate::keys::{Action, Hearing};
+use crate::layout::hook::Fixing;
+use crate::layout::{Layouts, own_keys};
 use crate::phrases::{Phrases, when_said};
 use crate::state::{Problem, State, own_words};
+use crate::translate::{Hands, Want};
 use crate::{
-    AppWindow, Fields, FixLine, FixStep, KeyLine, NoticeLine, PairLine, PhraseLine, T, ThemeChoice,
-    WordLine,
+    AppWindow, CallsView, Fields, FixLine, FixStep, GeneralWish, KeyLine, LayoutLine, LayoutWish,
+    LearnedLine, NoticeLine, PairLine, PhraseLine, T, ThemeChoice, TranslateView, TranslateWish,
+    TranslationLine, TranslatorLine, WordLine,
 };
+use tyts_translate::ModelState;
 
 /// The person's wish. Whoever carries it out does so after the window's own call has ended:
 /// the wish may be to drop the window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Asked {
     Language(Lang),
     Theme(Theme),
@@ -35,7 +49,6 @@ pub enum Asked {
     /// The badge while dictating: shown or not.
     Badge,
     Microphone,
-    TakeOld,
     AddWord {
         word: String,
         heard: String,
@@ -54,8 +67,63 @@ pub enum Asked {
     Remember,
     RemovePhrase(Timestamp),
     ClearPhrases,
+    /// Of the page of the layouts, with what it is about.
+    Layout(LayoutWish, String),
+    /// Of the page of translation, with what it is about.
+    Translate(TranslateWish, String),
+    /// Of the page "General", with what is written for the report.
+    General(GeneralWish, String),
+    Calls(Wish),
+    /// Files dropped on the window.
+    Files(Vec<PathBuf>),
     /// A field wants the clipboard. The number is for the answer.
     Clipboard(Clip, i32),
+}
+
+// What the person writes is never printed.
+impl fmt::Debug for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = |text: &str| text.chars().count();
+        match self {
+            Asked::Language(lang) => write!(f, "Language({lang:?})"),
+            Asked::Theme(theme) => write!(f, "Theme({theme:?})"),
+            Asked::Native(code) => write!(f, "Native({code})"),
+            Asked::Record(action) => write!(f, "Record({action:?})"),
+            Asked::StopRecording => write!(f, "StopRecording"),
+            Asked::Clear(action) => write!(f, "Clear({action:?})"),
+            Asked::OpenAccess => write!(f, "OpenAccess"),
+            Asked::Closed => write!(f, "Closed"),
+            Asked::Badge => write!(f, "Badge"),
+            Asked::Microphone => write!(f, "Microphone"),
+            Asked::AddWord { word, heard } => {
+                write!(f, "AddWord({}, {} characters)", count(word), count(heard))
+            }
+            Asked::RemoveWord(word) => write!(f, "RemoveWord({} characters)", count(word)),
+            Asked::ClearWords => write!(f, "ClearWords"),
+            Asked::RemovePair(heard) => write!(f, "RemovePair({} characters)", count(heard)),
+            Asked::ClearPairs => write!(f, "ClearPairs"),
+            Asked::Copy(at) => write!(f, "Copy({at})"),
+            Asked::StartFix(at) => write!(f, "StartFix({at})"),
+            Asked::Fix(at, text) => write!(f, "Fix({at}, {} characters)", count(text)),
+            Asked::Write(at, text) => write!(f, "Write({at}, {} characters)", count(text)),
+            Asked::StopFix(at) => write!(f, "StopFix({at})"),
+            Asked::Remember => write!(f, "Remember"),
+            Asked::RemovePhrase(at) => write!(f, "RemovePhrase({at})"),
+            Asked::ClearPhrases => write!(f, "ClearPhrases"),
+            Asked::Layout(wish, about) => {
+                write!(f, "Layout({wish:?}, {} characters)", count(about))
+            }
+            Asked::Translate(wish, about) => {
+                write!(f, "Translate({wish:?}, {} characters)", count(about))
+            }
+            Asked::General(wish, about) => {
+                write!(f, "General({wish:?}, {} characters)", count(about))
+            }
+            Asked::Calls(wish) => write!(f, "Calls({wish:?})"),
+            Asked::Files(files) => write!(f, "Files({})", files.len()),
+            Asked::Clipboard(what, number) => write!(f, "Clipboard({what:?}, {number})"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,20 +140,69 @@ pub struct View<'a> {
     pub old_tyts: bool,
     pub phrases: &'a Phrases,
     pub microphone: Access,
-    /// How many words and corrections old Tyts has that are not here.
-    pub old_words: usize,
-    /// How many were taken over since the window opened.
-    pub taken_old: Option<usize>,
     /// The last word did not fit in the list.
     pub words_full: bool,
+    pub layouts: &'a Layouts,
+    pub translation: &'a Hands,
+    /// The newest first.
+    pub translations: &'a [Translated],
+    pub translations_not_saved: bool,
+    /// Whether Tyts may see the screen.
+    pub screen: Access,
+    /// What was copied last, and whether it is on the clipboard.
+    pub copied: Option<(Copying, bool)>,
+    /// A call is not recorded: neither an icon nor a panel would tell of it.
+    pub call_untold: bool,
+    pub general: &'a General,
+    /// The work with the disk that goes on.
+    pub going: Option<Going>,
+    pub calls: &'a CallsPage,
+    /// Tyts was asked to quit, and not everything is saved.
+    pub quit_loses: bool,
 }
 
-pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError> {
-    let ui = AppWindow::new()?;
+/// Gives a window the phrases.
+pub fn speak<'a, U: ComponentHandle>(ui: &'a U)
+where
+    T<'a>: Global<'a, U>,
+{
     ui.global::<T>()
         .on_t(|key, lang| say(&key, lang_at(lang)).into());
     ui.global::<T>()
         .on_fill(|key, lang, text| fill(&say(&key, lang_at(lang)), &text).into());
+}
+
+/// The language and the theme of a window, as the person has them.
+pub fn set_look<'a, U: ComponentHandle>(ui: &'a U, settings: &Settings)
+where
+    T<'a>: Global<'a, U>,
+    crate::Theme<'a>: Global<'a, U>,
+{
+    let lang = settings.ui_language;
+    let index = Lang::ALL.iter().position(|l| *l == lang);
+    ui.global::<T>().set_lang(index.unwrap_or_default() as i32);
+    ui.global::<crate::Theme>()
+        .set_choice(theme_choice(settings.theme));
+}
+
+/// What the fields of a window want of the clipboard; `use_clipboard` answers.
+pub fn ask_for_clipboard<'a, U: ComponentHandle>(ui: &'a U, ask: impl Fn(Clip, i32) + 'static)
+where
+    Fields<'a>: Global<'a, U>,
+{
+    ui.global::<Fields>().on_clipboard(move |what, number| {
+        let what = match what.as_str() {
+            "c" => Clip::Copy,
+            "x" => Clip::Cut,
+            _ => Clip::Paste,
+        };
+        ask(what, number);
+    });
+}
+
+pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError> {
+    let ui = AppWindow::new()?;
+    speak(&ui);
     let ask = Rc::new(ask);
     let asks = |wish: fn(usize) -> Option<Asked>| {
         let ask = ask.clone();
@@ -98,8 +215,8 @@ pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError>
     ui.on_language_chosen(asks(|i| Lang::ALL.get(i).copied().map(Asked::Language)));
     ui.on_theme_chosen(asks(|i| THEMES.get(i).map(|t| Asked::Theme(t.0))));
     ui.on_native_chosen(asks(|i| native_codes().nth(i).map(Asked::Native)));
-    ui.on_record(asks(|i| Action::ALL.get(i).copied().map(Asked::Record)));
-    ui.on_clear(asks(|i| Action::ALL.get(i).copied().map(Asked::Clear)));
+    ui.on_record(asks(|i| Action::at(i).map(Asked::Record)));
+    ui.on_clear(asks(|i| Action::at(i).map(Asked::Clear)));
     let on = |asked: Asked| {
         let ask = ask.clone();
         move || ask(asked.clone())
@@ -108,7 +225,6 @@ pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError>
     ui.on_open_access(on(Asked::OpenAccess));
     ui.on_badge_toggled(on(Asked::Badge));
     ui.on_microphone_asked(on(Asked::Microphone));
-    ui.on_old_taken(on(Asked::TakeOld));
     ui.on_words_cleared(on(Asked::ClearWords));
     ui.on_pairs_cleared(on(Asked::ClearPairs));
     ui.on_pair_remembered(on(Asked::Remember));
@@ -151,14 +267,19 @@ pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError>
         }
     });
     let asks = ask.clone();
-    ui.global::<Fields>().on_clipboard(move |what, number| {
-        let what = match what.as_str() {
-            "c" => Clip::Copy,
-            "x" => Clip::Cut,
-            _ => Clip::Paste,
-        };
-        asks(Asked::Clipboard(what, number));
+    ask_for_clipboard(&ui, move |what, number| {
+        asks(Asked::Clipboard(what, number))
     });
+    let asks = ask.clone();
+    ui.global::<TranslateView>()
+        .on_asked(move |wish, about| asks(Asked::Translate(wish, about.into())));
+    let asks = ask.clone();
+    ui.global::<crate::LayoutView>()
+        .on_asked(move |wish, about| asks(Asked::Layout(wish, about.into())));
+    let asks = ask.clone();
+    general::listen(&ui, move |asked| asks(asked));
+    let asks = ask.clone();
+    calls::listen(&ui, move |asked| asks(asked));
     let closed = on(Asked::Closed);
     ui.window().on_close_requested(move || {
         closed();
@@ -166,22 +287,47 @@ pub fn create(ask: impl Fn(Asked) + 'static) -> Result<AppWindow, PlatformError>
     });
     // The hook must not keep keys meant for another program.
     let left = on(Asked::StopRecording);
+    let over = ui.as_weak();
     ui.window().on_winit_window_event(move |_, event| {
-        if let winit::event::WindowEvent::Focused(false) = event {
-            left();
+        use winit::event::WindowEvent;
+        match event {
+            WindowEvent::Focused(false) => left(),
+            WindowEvent::HoveredFile(_) => drags(&over, true),
+            WindowEvent::HoveredFileCancelled => drags(&over, false),
+            // One at a time, however many were dropped.
+            WindowEvent::DroppedFile(file) => {
+                drags(&over, false);
+                ask(Asked::Files(vec![file.clone()]));
+            }
+            _ => {}
         }
         EventResult::Propagate
     });
     Ok(ui)
 }
 
+/// Files are held over the window.
+fn drags(ui: &slint::Weak<AppWindow>, over: bool) {
+    if let Some(ui) = ui.upgrade() {
+        ui.set_drags(over);
+    }
+}
+
 /// Opens the window or brings it to the front.
 pub fn bring_forward(ui: &AppWindow, theme: Theme) {
     ui.window().set_minimized(false);
     if let Err(e) = ui.show() {
-        eprintln!("tyts: the window did not open: {e}");
+        tyts_core::log!("the window did not open: {e}");
     }
     dress(ui, theme);
+    come_forward(ui);
+}
+
+/// A window of Tyts's, on the screen and with the keyboard.
+pub fn come_forward(ui: &impl ComponentHandle) {
+    if let Err(e) = ui.show() {
+        tyts_core::log!("the window did not open: {e}");
+    }
     // winit does this only for a window already on the screen, and a new one is not there yet.
     // The newer `activate` only asks the program in front to give way.
     #[cfg(target_os = "macos")]
@@ -192,16 +338,19 @@ pub fn bring_forward(ui: &AppWindow, theme: Theme) {
     take_keyboard(ui);
 }
 
-pub fn has_keyboard(ui: &AppWindow) -> bool {
+pub fn has_keyboard(ui: &impl ComponentHandle) -> bool {
     ui.window().with_winit_window(|w| w.has_focus()) == Some(true)
 }
 
-pub fn take_keyboard(ui: &AppWindow) {
+pub fn take_keyboard(ui: &impl ComponentHandle) {
     ui.window().with_winit_window(|w| w.focus_window());
 }
 
 /// Types into the field the person is in. False: they are in none.
-pub fn type_here(ui: &AppWindow, text: &str) -> bool {
+pub fn type_here<'a, U: ComponentHandle>(ui: &'a U, text: &str) -> bool
+where
+    Fields<'a>: Global<'a, U>,
+{
     let fields = ui.global::<Fields>();
     fields.set_written(false);
     press(ui, text);
@@ -210,7 +359,10 @@ pub fn type_here(ui: &AppWindow, text: &str) -> bool {
 
 /// The clipboard is free: the field that wanted it does so, if the person is still in it and
 /// nothing there has changed.
-pub fn use_clipboard(ui: &AppWindow, what: Clip, number: i32) {
+pub fn use_clipboard<'a, U: ComponentHandle>(ui: &'a U, what: Clip, number: i32)
+where
+    Fields<'a>: Global<'a, U>,
+{
     ui.global::<Fields>().set_answer(number);
     // In widgets.slint, TextField. No keyboard has these letters.
     press(
@@ -223,29 +375,39 @@ pub fn use_clipboard(ui: &AppWindow, what: Clip, number: i32) {
     );
 }
 
-fn press(ui: &AppWindow, text: &str) {
+fn press(ui: &impl ComponentHandle, text: &str) {
     let text = SharedString::from(text);
     let window = ui.window();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     window.dispatch_event(WindowEvent::KeyReleased { text });
 }
 
-/// What the person writes in the fields for a new word: it, and what it is heard as.
+/// What the person writes in the fields for a new word: it, and what it is heard as; and the one
+/// to be kept as typed.
 #[derive(Default)]
-pub struct NewWord(SharedString, SharedString);
+pub struct NewWord(SharedString, SharedString, SharedString);
 
 pub fn new_word(ui: &AppWindow) -> NewWord {
-    NewWord(ui.get_word(), ui.get_heard())
+    let kept = ui.global::<crate::LayoutView>().get_word();
+    NewWord(ui.get_word(), ui.get_heard(), kept)
 }
 
-pub fn write_word(ui: &AppWindow, NewWord(word, heard): NewWord) {
+pub fn write_word(ui: &AppWindow, NewWord(word, heard, kept): NewWord) {
     ui.set_word(word);
     ui.set_heard(heard);
+    ui.global::<crate::LayoutView>().set_word(kept);
 }
 
 /// The word is in the list: the fields are for the next one.
 pub fn word_taken(ui: &AppWindow) {
-    write_word(ui, NewWord::default());
+    ui.set_word(SharedString::new());
+    ui.set_heard(SharedString::new());
+}
+
+/// As `word_taken`, of the word to be kept as typed.
+pub fn kept_taken(ui: &AppWindow) {
+    ui.global::<crate::LayoutView>()
+        .set_word(SharedString::new());
 }
 
 /// The program that was in front before the window gets the keyboard again. Windows does it itself.
@@ -270,20 +432,19 @@ pub fn dress(ui: &AppWindow, theme: Theme) {
 pub fn show(ui: &AppWindow, view: &View) {
     let settings = &view.state.settings;
     let lang = settings.ui_language;
-    let index = Lang::ALL
-        .iter()
-        .position(|l| *l == lang)
-        .unwrap_or_default();
-    ui.global::<T>().set_lang(index as i32);
-    ui.global::<crate::Theme>()
-        .set_choice(theme_choice(settings.theme));
+    set_look(ui, settings);
     ui.set_native_names(model(
         native_codes().map(|code| SharedString::from(say(&format!("{NATIVE}{code}"), lang))),
     ));
     let native = native_codes().position(|code| code == settings.native);
     ui.set_native_index(native.map_or(-1, |i| i as i32));
-    ui.set_window_key(key_line(view.state, Action::OpenWindow));
-    ui.set_pause_key(key_line(view.state, Action::Pause));
+    ui.set_window_key(key_line(view, Action::OpenWindow));
+    ui.set_pause_key(key_line(view, Action::Pause));
+    ui.set_call_key(key_line(view, Action::Call));
+    let calls = ui.global::<CallsView>();
+    calls.set_key(key_line(view, Action::Call));
+    let number = Action::ALWAYS.iter().position(|a| *a == Action::Call);
+    calls.set_key_number(number.map_or(-1, |i| i as i32));
     ui.set_can_record(view.hearing == Hearing::Works);
     ui.set_old_tyts(view.old_tyts);
     let hint = match view.state.recording {
@@ -294,13 +455,262 @@ pub fn show(ui: &AppWindow, view: &View) {
     ui.set_hint(hint.into());
     ui.set_notices(model(notices(view).into_iter()));
     show_dictation(ui, view);
+    show_layouts(ui, view);
+    show_translate(ui, view);
+    general::show(ui, view);
+    calls::show(ui, view.calls, settings);
+}
+
+fn show_translate(ui: &AppWindow, view: &View) {
+    let page = ui.global::<TranslateView>();
+    let lang = view.state.settings.ui_language;
+    let key = |want| key_line(view, Action::Translate(want));
+    page.set_translate_key(key(Want::Translate));
+    page.set_in_place_key(key(Want::InPlace));
+    page.set_screen_key(key(Want::Screen));
+    page.set_type_key(key(Want::Type));
+    let denied = match view.screen {
+        Access::Allowed => String::new(),
+        Access::Denied | Access::NotAsked => say("card.screenDenied", lang),
+    };
+    page.set_screen_denied(denied.into());
+    page.set_pieces_kept(cfg!(windows));
+    page.set_not_saved(view.translations_not_saved);
+    let one = |a: &TranslatorLine, b: &TranslatorLine| a.code == b.code;
+    renew(&page.get_translators(), translators(view), one, |m| {
+        page.set_translators(m);
+    });
+
+    let (now, zone) = (Timestamp::now(), TimeZone::system());
+    let recent = view.translations.iter().map(|t| {
+        let copied = view.copied.filter(|c| c.0 == Copying::Translation(t.at));
+        TranslationLine {
+            name: t.at.to_string().into(),
+            when: format!(
+                "{} · {} – {}",
+                when_said(t.at, now, &zone, lang),
+                language(&t.from, lang),
+                language(&t.to, lang)
+            )
+            .into(),
+            text: t.text.as_str().into(),
+            translation: t.translation.as_str().into(),
+            copied: copied.is_some_and(|c| c.1),
+            not_copied: copied.is_some_and(|c| !c.1),
+        }
+    });
+    let one = |a: &TranslationLine, b: &TranslationLine| a.name == b.name;
+    renew(&page.get_recent(), recent.collect(), one, |m| {
+        page.set_recent(m);
+    });
+}
+
+/// The person's languages, and those with a translator here.
+fn translators(view: &View) -> Vec<TranslatorLine> {
+    let settings = &view.state.settings;
+    let lang = settings.ui_language;
+    let hands = view.translation;
+    let translating = &hands.translating;
+    let mut codes: Vec<&str> = Vec::new();
+    let own = [&settings.native].into_iter().chain(&settings.languages);
+    let there = hands.models.languages().into_iter().filter(|code| {
+        hands.models.state(code) == ModelState::Ready || translating.progress(code).is_some()
+    });
+    for code in own.map(String::as_str).chain(there) {
+        if code != "en" && !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    let line = |code: &str| {
+        let size = hands.models.size(code).unwrap_or(0);
+        let sized = |key: &str| fill(&say(key, lang), &megabytes(size));
+        let mut trouble = String::new();
+        let state = hands.models.state(code);
+        let (note, wish, button) = match (translating.progress(code), state) {
+            // In a moment it is gone.
+            _ if hands.removing.iter().any(|l| l == code) => {
+                (String::new(), TranslateWish::None, String::new())
+            }
+            (Some(got), _) => (
+                progress(got, size, lang),
+                TranslateWish::Stop,
+                say("common.cancel", lang),
+            ),
+            (None, ModelState::Ready) => {
+                if hands.not_removed.as_deref() == Some(code) {
+                    trouble = say("translate.removeFailed", lang);
+                }
+                (
+                    say("translate.readyNote", lang),
+                    TranslateWish::Remove,
+                    sized("translate.remove"),
+                )
+            }
+            (None, ModelState::Absent) => {
+                if let Some(why) = translating.failed.get(code) {
+                    trouble = download_trouble(*why, size, lang);
+                }
+                (
+                    say("translate.absentNote", lang),
+                    TranslateWish::Download,
+                    sized("download.start"),
+                )
+            }
+            (None, ModelState::Unsupported) => (
+                say("translate.unsupportedNote", lang),
+                TranslateWish::None,
+                String::new(),
+            ),
+        };
+        TranslatorLine {
+            code: code.into(),
+            name: language(code, lang).into(),
+            note: note.into(),
+            trouble: trouble.into(),
+            wish,
+            button: button.into(),
+        }
+    };
+    codes.into_iter().map(line).collect()
+}
+
+fn show_layouts(ui: &AppWindow, view: &View) {
+    let page = ui.global::<crate::LayoutView>();
+    let (state, layouts) = (view.state, view.layouts);
+    let settings = &state.settings;
+    let lang = settings.ui_language;
+    page.set_auto_fix(settings.auto_fix);
+    page.set_two_caps(settings.fix_two_caps);
+    page.set_caps_lock(settings.fix_caps_lock);
+    page.set_keep_caps(settings.keep_caps);
+    page.set_on_pause(settings.fix_on_pause);
+    page.set_full_screen(settings.quiet_full_screen);
+    page.set_learn(settings.learn);
+    let (typed, fixed) = match lang {
+        Lang::En => ("руддщ", "hello"),
+        Lang::Ru => ("ghbdtn", "привет"),
+        Lang::Uk => ("ghbdsn", "привіт"),
+    };
+    let note = say("layout.autoFixNote", lang)
+        .replace("{typed}", typed)
+        .replace("{fixed}", fixed);
+    page.set_auto_fix_note(note.into());
+
+    page.set_switch_key(key_line(view, Action::Switch));
+    page.set_fix_key(key_line(view, Action::Fix));
+    let one = |a: &LayoutLine, b: &LayoutLine| a.id == b.id;
+    let line = |k: &SystemKeyboard| LayoutLine {
+        id: k.id.as_str().into(),
+        name: k.name.as_str().into(),
+        ..LayoutLine::default()
+    };
+    let keys = layouts.keyboards.iter().zip(own_keys(state.layouts.len()));
+    let all = keys.map(|(k, (number, action))| LayoutLine {
+        number: number as i32,
+        key: key_line(view, action),
+        ..line(k)
+    });
+    renew(&page.get_all(), all.collect(), one, |m| page.set_all(m));
+    let cycle = layouts.cycle(settings);
+    let order = cycle.iter().map(|k| line(k));
+    renew(&page.get_order(), order.collect(), one, |m| {
+        page.set_order(m);
+    });
+    let others = layouts.keyboards.iter().filter(|k| !cycle.contains(k));
+    let names: Vec<SharedString> = others.clone().map(|k| k.name.as_str().into()).collect();
+    renew(&page.get_others(), others.map(line).collect(), one, |m| {
+        page.set_others(m);
+    });
+    renew(&page.get_other_names(), names, PartialEq::eq, |m| {
+        page.set_other_names(m);
+    });
+    page.set_own_order(layouts.is_own_order(settings));
+
+    let left_out = texts(&settings.left_out);
+    renew(&page.get_left_out(), left_out, PartialEq::eq, |m| {
+        page.set_left_out(m);
+    });
+    let programs = texts(layouts.to_leave_out(settings));
+    renew(&page.get_programs(), programs, PartialEq::eq, |m| {
+        page.set_programs(m);
+    });
+    // The newest first, as what is learned.
+    let kept = texts(settings.keep_words.iter().rev());
+    renew(&page.get_kept(), kept, PartialEq::eq, |m| page.set_kept(m));
+    page.set_kept_there(layouts.kept_there);
+
+    let fixed = layouts.learning.list(LearnedList::AlwaysFix).iter();
+    let fixed = fixed.map(|l| {
+        let into = fill(&say("layout.fixedInto", lang), &language(&l.lang, lang));
+        learned_line(l, format!("{} {into}", l.word))
+    });
+    let one = |a: &LearnedLine, b: &LearnedLine| a.word == b.word;
+    renew(&page.get_fixed(), fixed.collect(), one, |m| {
+        page.set_fixed(m);
+    });
+    let words = layouts.learning.list(LearnedList::MyWords);
+    let mut langs: Vec<String> = words.iter().map(|l| language(&l.lang, lang)).collect();
+    langs.sort_unstable();
+    langs.dedup();
+    page.set_words_note(fill(&say("layout.myWordNote", lang), &langs.join(", ")).into());
+    let words = words.iter().map(|l| learned_line(l, l.word.clone()));
+    renew(&page.get_words(), words.collect(), one, |m| {
+        page.set_words(m);
+    });
+
+    let notices = layout_notices(view).into_iter().map(SharedString::from);
+    page.set_notices(model(notices));
+}
+
+fn texts<'a>(texts: impl IntoIterator<Item = &'a String>) -> Vec<SharedString> {
+    texts.into_iter().map(SharedString::from).collect()
+}
+
+fn learned_line(learned: &Learned, text: String) -> LearnedLine {
+    LearnedLine {
+        word: learned.word.as_str().into(),
+        text: text.into(),
+    }
+}
+
+/// The name of a language; its code, when Tyts has no name for it.
+pub fn language(code: &str, lang: Lang) -> String {
+    phrase(&format!("{NATIVE}{code}"), lang)
+        .unwrap_or(code)
+        .to_owned()
+}
+
+fn layout_notices(view: &View) -> Vec<String> {
+    let lang = view.state.settings.ui_language;
+    let layouts = view.layouts;
+    let mut lines = Vec::new();
+    match layouts.fixing {
+        Fixing::Works => {}
+        Fixing::Waits => lines.push(say("layout.fixingPaused", lang)),
+        Fixing::Broken => lines.push(say("layout.fixingStopped", lang)),
+    }
+    if layouts.keys_lost {
+        lines.push(say("layout.keysLost", lang));
+    }
+    match &layouts.problem {
+        None => {}
+        Some(Problem::Broken { kept }) => {
+            let kept = kept.display().to_string();
+            lines.push(fill(&say("layout.learningBroken", lang), &kept));
+        }
+        Some(Problem::Unreadable) => lines.push(say("layout.learningUnreadable", lang)),
+    }
+    if layouts.save_failed {
+        lines.push(say("layout.learningNotSaved", lang));
+    }
+    lines
 }
 
 fn show_dictation(ui: &AppWindow, view: &View) {
     let settings = &view.state.settings;
     let lang = settings.ui_language;
-    ui.set_dictate_key(key_line(view.state, Action::Dictate));
-    ui.set_again_key(key_line(view.state, Action::Again));
+    ui.set_dictate_key(key_line(view, Action::Dictate));
+    ui.set_again_key(key_line(view, Action::Again));
     ui.set_badge(settings.dictation_badge);
     let (microphone, button) = match view.microphone {
         Access::Allowed => (String::new(), String::new()),
@@ -313,10 +723,6 @@ fn show_dictation(ui: &AppWindow, view: &View) {
     ui.set_microphone(microphone.into());
     ui.set_microphone_button(button.into());
     let counted = |key: &str, count: usize| fill(&say(key, lang), &count.to_string());
-    let take = (view.old_words > 0).then(|| counted("dictate.takeOld", view.old_words));
-    ui.set_take_old(take.unwrap_or_default().into());
-    let taken = view.taken_old.map(|n| counted("dictate.takenOld", n));
-    ui.set_taken_old(taken.unwrap_or_default().into());
     let full = view
         .words_full
         .then(|| counted("vocab.full", settings.vocabulary.len()));
@@ -340,7 +746,8 @@ fn show_dictation(ui: &AppWindow, view: &View) {
 
     let (now, zone) = (Timestamp::now(), TimeZone::system());
     let lines = view.phrases.lines().into_iter().map(|line| {
-        let copied = view.phrases.copied.filter(|c| c.0 == line.at).map(|c| c.1);
+        let copied = view.copied.filter(|c| c.0 == Copying::Phrase(line.at));
+        let copied = copied.map(|c| c.1);
         let phrase = line.phrase;
         let said = phrase.and_then(|p| p.heard.as_deref());
         PhraseLine {
@@ -361,7 +768,7 @@ fn show_dictation(ui: &AppWindow, view: &View) {
         ui.set_phrases(m);
     });
     ui.set_phrase_count(view.phrases.list().len() as i32);
-    ui.set_phrases_not_saved(view.phrases.save_failed);
+    ui.set_phrases_not_saved(view.phrases.is_unsaved());
     ui.set_fixing(fix_line(view.phrases, lang));
 }
 
@@ -389,6 +796,15 @@ fn fix_line(phrases: &Phrases, lang: Lang) -> FixLine {
         name: at.to_string().into(),
         text: text.into(),
     }
+}
+
+/// As `renew`, of texts.
+pub fn renew_texts(
+    now: &ModelRc<SharedString>,
+    new: Vec<SharedString>,
+    set: impl FnOnce(ModelRc<SharedString>),
+) {
+    renew(now, new, PartialEq::eq, set);
 }
 
 /// Puts `new` in the model, touching only the lines that changed: a line made anew loses the
@@ -453,14 +869,15 @@ pub fn say(key: &str, lang: Lang) -> String {
 }
 
 /// The phrase with its one {place} taken by `text`.
-fn fill(phrase: &str, text: &str) -> String {
+pub fn fill(phrase: &str, text: &str) -> String {
     match (phrase.find('{'), phrase.find('}')) {
         (Some(from), Some(to)) => [&phrase[..from], text, &phrase[to + 1..]].concat(),
         _ => phrase.to_owned(),
     }
 }
 
-fn key_line(state: &State, action: Action) -> KeyLine {
+fn key_line(view: &View, action: Action) -> KeyLine {
+    let state = view.state;
     let lang = state.settings.ui_language;
     let label = |key: Hotkey| key.label(cfg!(target_os = "macos"), lang);
     let taken = state.taken.as_ref().filter(|t| t.action == action);
@@ -480,6 +897,14 @@ fn key_line(state: &State, action: Action) -> KeyLine {
                     Action::Pause => say("keys.usePause", lang),
                     Action::Dictate => say("keys.useDictate", lang),
                     Action::Again => say("keys.useAgain", lang),
+                    Action::Switch => say("keys.useSwitch", lang),
+                    Action::Fix => say("keys.useFix", lang),
+                    Action::Translate(Want::Translate) => say("keys.useTranslate", lang),
+                    Action::Translate(Want::InPlace) => say("keys.useInPlace", lang),
+                    Action::Translate(Want::Screen) => say("keys.useText", lang),
+                    Action::Translate(Want::Type) => say("keys.useType", lang),
+                    Action::Call => say("keys.useCall", lang),
+                    Action::Layout(i) => fill(&say("keys.useLayout", lang), view.layouts.name(i)),
                 };
                 say("keys.taken", lang)
                     .replace("{key}", &label(t.hotkey.clone()))
@@ -506,6 +931,9 @@ fn notices(view: &View) -> Vec<NoticeLine> {
         button: SharedString::new(),
     };
     let mut lines = Vec::new();
+    if view.quit_loses {
+        lines.push(line(say("app.quitLoses", lang)));
+    }
     match view.hearing {
         Hearing::Works => {}
         Hearing::NotAllowed => lines.push(NoticeLine {
@@ -525,15 +953,19 @@ fn notices(view: &View) -> Vec<NoticeLine> {
     if view.state.save_failed {
         lines.push(line(say("settings.saveFailed", lang)));
     }
+    if view.call_untold {
+        lines.push(line(say("call.untold", lang)));
+    }
     lines
 }
 
 #[cfg(test)]
-pub use tests::{draw_to_memory, save as save_picture, size_in_memory};
+pub use tests::{draw_as, draw_to_memory, save as save_picture, size_in_memory};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CallsPlace;
     use std::cell::RefCell;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -542,9 +974,9 @@ mod tests {
     use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
     use slint::{LogicalPosition, LogicalSize, PhysicalSize, Rgba8Pixel, SharedPixelBuffer};
 
-    use tyts_core::{Correction, PhraseLog};
+    use tyts_core::{Correction, DownloadError, PhraseLog, TranslationLog};
 
-    use crate::Page;
+    use crate::{Page, layout};
 
     /// Draws to memory: no screen and no permission needed.
     struct NoScreen(Rc<MinimalSoftwareWindow>);
@@ -573,8 +1005,14 @@ mod tests {
 
     /// For the one window of a test.
     pub fn draw_to_memory() {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(NoScreen(window))).unwrap();
+        draw_as(RepaintBufferType::NewBuffer);
+    }
+
+    /// The same, for measuring: `ReusedBuffer` draws only what changed, as on the screen.
+    pub fn draw_as(what: RepaintBufferType) -> Rc<MinimalSoftwareWindow> {
+        let window = MinimalSoftwareWindow::new(what);
+        slint::platform::set_platform(Box::new(NoScreen(window.clone()))).unwrap();
+        window
     }
 
     pub fn size_in_memory(window: &slint::Window, width: u32, height: u32) {
@@ -591,9 +1029,17 @@ mod tests {
         old_tyts: bool,
         phrases: Phrases,
         microphone: Access,
-        old_words: usize,
-        taken_old: Option<usize>,
         words_full: bool,
+        layouts: Layouts,
+        translation: Hands,
+        translations: Option<TranslationLog>,
+        translations_not_saved: bool,
+        screen: Access,
+        copied: Option<(Copying, bool)>,
+        call_untold: bool,
+        general: General,
+        calls: CallsPage,
+        quit_loses: bool,
         asked: Rc<RefCell<Vec<Asked>>>,
     }
 
@@ -614,9 +1060,17 @@ mod tests {
                 old_tyts: false,
                 phrases: Phrases::default(),
                 microphone: Access::Allowed,
-                old_words: 0,
-                taken_old: None,
                 words_full: false,
+                layouts: Layouts::load(None),
+                translation: Hands::with("no models here".into()),
+                translations: None,
+                translations_not_saved: false,
+                screen: Access::Allowed,
+                copied: None,
+                call_untold: false,
+                general: General::default(),
+                calls: CallsPage::new(calls::play::no_player),
+                quit_loses: false,
                 asked,
             };
             desk.show();
@@ -630,9 +1084,18 @@ mod tests {
                 old_tyts: self.old_tyts,
                 phrases: &self.phrases,
                 microphone: self.microphone,
-                old_words: self.old_words,
-                taken_old: self.taken_old,
                 words_full: self.words_full,
+                layouts: &self.layouts,
+                translation: &self.translation,
+                translations: self.translations.as_ref().map_or(&[], |log| log.list()),
+                translations_not_saved: self.translations_not_saved,
+                screen: self.screen,
+                copied: self.copied,
+                call_untold: self.call_untold,
+                general: &self.general,
+                going: None,
+                calls: &self.calls,
+                quit_loses: self.quit_loses,
             }
         }
 
@@ -762,7 +1225,7 @@ mod tests {
         /// What clicks all over `page` ask for, each thing once, in the order of reading.
         fn clicks_ask(&self, page: Page) -> Vec<Asked> {
             let mut all = Vec::new();
-            for point in points() {
+            for point in points(self.height()) {
                 self.ui.set_page(page);
                 self.click(point);
                 for asked in self.asked() {
@@ -776,6 +1239,10 @@ mod tests {
             all
         }
 
+        fn height(&self) -> u32 {
+            self.ui.window().size().height / 2
+        }
+
         /// Where the list of languages opens: only there the keys after the click choose.
         fn list(&self) -> (u32, u32) {
             let opens = |point: &(u32, u32)| {
@@ -785,7 +1252,7 @@ mod tests {
                 self.press(Key::Return);
                 self.asked().iter().any(|a| matches!(a, Asked::Native(_)))
             };
-            points().find(opens).expect("the list")
+            points(self.height()).find(opens).expect("the list")
         }
 
         fn asked(&self) -> Vec<Asked> {
@@ -843,8 +1310,8 @@ mod tests {
     }
 
     /// Close enough together to hit the smallest thing there is to click.
-    fn points() -> impl Iterator<Item = (u32, u32)> {
-        (5..560)
+    fn points(height: u32) -> impl Iterator<Item = (u32, u32)> {
+        (5..height)
             .step_by(12)
             .flat_map(|y| (5..860).step_by(20).map(move |x| (x, y)))
     }
@@ -863,8 +1330,9 @@ mod tests {
     fn keys_in(folder: &str, before: &str) -> Vec<String> {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
         let mut keys = Vec::new();
-        for file in fs::read_dir(folder).unwrap() {
-            let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        let files = fs::read_dir(folder).unwrap().map(|f| f.unwrap().path());
+        for file in files.filter(|f| f.is_file()) {
+            let text = fs::read_to_string(file).unwrap();
             for line in text.lines().filter(|l| !l.trim().starts_with("//")) {
                 for rest in line.split(before).skip(1) {
                     keys.push(rest.split('"').next().unwrap().to_owned());
@@ -904,8 +1372,8 @@ mod tests {
     #[test]
     fn tab_reaches_everything_and_the_keyboard_works_it() {
         let d = Desk::new(860, 560);
-        // The three pages, then the interface's language.
-        for _ in 0..4 {
+        // The six pages, then the interface's language.
+        for _ in 0..7 {
             d.press(Key::Tab);
         }
         d.press(Key::RightArrow);
@@ -920,7 +1388,8 @@ mod tests {
         d.press(Key::Return);
         assert_eq!(d.asked(), [Asked::Native("ru")]);
 
-        for _ in 0..3 {
+        // The rest of the page has five more: see general.rs.
+        for _ in 0..5 + 6 {
             d.press(Key::Tab);
         }
         d.press(Key::Return);
@@ -960,8 +1429,14 @@ mod tests {
     #[test]
     fn a_click_works_everything_on_the_general_page() {
         let d = Desk::new(860, 560);
-        d.click((60, 141));
+        d.click((60, 249));
         assert_eq!(d.ui.get_page(), Page::Keys);
+        d.click((60, 213));
+        assert_eq!(d.ui.get_page(), Page::Calls);
+        d.click((60, 177));
+        assert_eq!(d.ui.get_page(), Page::Translate);
+        d.click((60, 141));
+        assert_eq!(d.ui.get_page(), Page::Layout);
         d.click((60, 105));
         assert_eq!(d.ui.get_page(), Page::Dictation);
         d.click((60, 70));
@@ -982,9 +1457,10 @@ mod tests {
 
     #[test]
     fn a_click_works_everything_on_the_keys_page() {
-        let mut d = Desk::new(860, 560);
+        let mut d = Desk::new(860, 760);
         d.state.settings.window_key = "F9".into();
         d.state.settings.pause_key = "F10".into();
+        d.state.settings.call_key = "F11".into();
         d.show();
         let buttons = [
             Asked::Record(Action::OpenWindow),
@@ -993,17 +1469,28 @@ mod tests {
             Asked::Clear(Action::Pause),
             Asked::Record(Action::Dictate),
             Asked::Record(Action::Again),
+            Asked::Record(Action::Switch),
+            Asked::Record(Action::Fix),
+            Asked::Record(Action::Translate(Want::Translate)),
+            Asked::Record(Action::Translate(Want::InPlace)),
+            Asked::Record(Action::Translate(Want::Screen)),
+            Asked::Record(Action::Translate(Want::Type)),
+            Asked::Record(Action::Call),
+            Asked::Clear(Action::Call),
         ];
         let mut asked = d.clicks_ask(Page::Keys);
-        asked.retain(|a| *a != Asked::StopRecording);
+        // The menu leads to the calls too, which ask for what they show.
+        let calls = |a: &Asked| matches!(a, Asked::Calls(_));
+        asked.retain(|a| *a != Asked::StopRecording && !calls(a));
         assert_eq!(asked, buttons);
 
         // The one being recorded has Cancel alone.
         d.state.record(Action::OpenWindow);
         d.show();
-        let asked = d.clicks_ask(Page::Keys);
+        let mut asked = d.clicks_ask(Page::Keys);
+        asked.retain(|a| !calls(a));
         assert!(asked.contains(&Asked::StopRecording));
-        assert_eq!(asked[asked.len() - 4..], buttons[2..]);
+        assert_eq!(asked[asked.len() - 12..], buttons[2..]);
         assert!(!asked.contains(&buttons[0]) && !asked.contains(&buttons[1]));
 
         d.state.give_up_recording();
@@ -1053,7 +1540,7 @@ mod tests {
         d.hearing = Hearing::NotAllowed;
         d.ui.set_page(Page::Keys);
         d.show();
-        for _ in 0..4 {
+        for _ in 0..7 {
             d.press(Key::Tab);
             d.press(Key::Space);
         }
@@ -1073,6 +1560,8 @@ mod tests {
             kept: PathBuf::from("settings.json.broken"),
         });
         assert_eq!(told(&d), 3);
+        d.call_untold = true;
+        assert_eq!(told(&d), 4);
     }
 
     #[test]
@@ -1261,10 +1750,10 @@ mod tests {
     fn a_copy_is_told_when_it_is_made() {
         let (_dir, mut d) = Desk::dictation(&["one", "two"]);
         let usual = d.picture();
-        d.phrases.copied = Some((d.at(1), true));
+        d.copied = Some((Copying::Phrase(d.at(1)), true));
         let made = d.picture();
         assert_ne!(usual.as_bytes(), made.as_bytes());
-        d.phrases.copied = Some((d.at(1), false));
+        d.copied = Some((Copying::Phrase(d.at(1)), false));
         assert_ne!(made.as_bytes(), d.picture().as_bytes());
         assert!(d.ui.get_phrases().row_data(1).unwrap().not_copied);
         assert!(!d.ui.get_phrases().row_data(0).unwrap().not_copied);
@@ -1459,7 +1948,7 @@ mod tests {
         }
 
         // Another window.
-        write_word(&d.ui, NewWord("half".into(), "hal".into()));
+        write_word(&d.ui, NewWord("half".into(), "hal".into(), "kept".into()));
         let word = new_word(&d.ui);
         let ui = create(|_| {}).unwrap();
         write_word(&ui, word);
@@ -1535,20 +2024,6 @@ mod tests {
     }
 
     #[test]
-    fn the_words_of_old_tyts_are_offered_with_their_number() {
-        let (_dir, mut d) = Desk::dictation(&[]);
-        assert!(!d.page_asks().contains(&Asked::TakeOld));
-        d.old_words = 12;
-        d.show();
-        assert!(d.ui.get_take_old().ends_with("12"));
-        assert!(d.page_asks().contains(&Asked::TakeOld));
-        (d.old_words, d.taken_old) = (0, Some(12));
-        d.show();
-        assert_eq!(d.ui.get_taken_old(), "Added: 12");
-        assert!(!d.page_asks().contains(&Asked::TakeOld));
-    }
-
-    #[test]
     fn tab_brings_into_sight_what_it_reaches() {
         let mut d = Desk::new(860, 560);
         let _dir = d.say(&["a phrase"; 8]);
@@ -1564,6 +2039,405 @@ mod tests {
         let row = 860 * 2;
         let title = 40 * row..90 * row;
         assert_ne!(above[title.clone()], below.as_slice()[title]);
+    }
+
+    /// The page of the layouts, high enough to be seen whole, with something in every list.
+    fn layout_page(words: &[&str]) -> Desk {
+        let mut d = Desk::new(860, 2200);
+        d.state.settings.left_out = vec!["game".into()];
+        d.state.settings.switch_key = "F8".into();
+        d.state.settings.fix_key = "F9".into();
+        d.layouts = layout::tests::full(&mut d.state, words);
+        d.state.set_key(Action::Layout(1), "F7".into());
+        d.ui.set_page(Page::Layout);
+        d.show();
+        d
+    }
+
+    /// Everything on it but the lists that open.
+    fn layout_buttons() -> Vec<Asked> {
+        let wish = |wish, about: &str| Asked::Layout(wish, about.into());
+        let mut all: Vec<Asked> = [
+            LayoutWish::AutoFix,
+            LayoutWish::TwoCaps,
+            LayoutWish::CapsLock,
+            LayoutWish::KeepCaps,
+            LayoutWish::OnPause,
+            LayoutWish::FullScreen,
+            LayoutWish::Learn,
+            LayoutWish::ForgetAll,
+        ]
+        .map(|w| wish(w, ""))
+        .into();
+        all.extend([
+            wish(LayoutWish::Later, "us"),
+            wish(LayoutWish::LeaveOut, "us"),
+            wish(LayoutWish::Earlier, "russian"),
+            wish(LayoutWish::LeaveOut, "russian"),
+            wish(LayoutWish::TakeProgram, "game"),
+            wish(LayoutWish::Unkeep, "kept1"),
+            wish(LayoutWish::ForgetFix, "ghbdtn"),
+            wish(LayoutWish::ForgetWord, "myghbdtn"),
+        ]);
+        let keys = [Action::Switch, Action::Fix];
+        all.extend(
+            keys.into_iter()
+                .chain((0..3).map(Action::Layout))
+                .map(Asked::Record),
+        );
+        all.extend([keys[0], keys[1], Action::Layout(1)].map(Asked::Clear));
+        all
+    }
+
+    #[test]
+    fn a_click_works_everything_on_the_page_of_the_layouts() {
+        let d = layout_page(&["ghbdtn"]);
+        let mut asked = Vec::new();
+        for y in (5..2200).step_by(12) {
+            for x in (250..860).step_by(20) {
+                d.click((x, y));
+                asked.extend(d.asked());
+            }
+        }
+        for wanted in layout_buttons() {
+            assert!(asked.contains(&wanted), "{wanted:?}");
+        }
+        // They are not there: the first goes no earlier, a layout without a key has none to clear.
+        for (wish, id) in [(LayoutWish::Earlier, "us"), (LayoutWish::Later, "russian")] {
+            assert!(!asked.contains(&Asked::Layout(wish, id.into())));
+        }
+        assert!(!asked.contains(&Asked::Clear(Action::Layout(0))));
+    }
+
+    #[test]
+    fn the_keyboard_works_everything_on_the_page_of_the_layouts() {
+        let d = layout_page(&["ghbdtn"]);
+        let mut asked = Vec::new();
+        for _ in 0..45 {
+            d.press(Key::Tab);
+            d.press(Key::Return);
+            let mut now = d.asked();
+            if now.is_empty() {
+                // A list is open.
+                d.press(Key::Return);
+                now = d.asked();
+            }
+            asked.extend(now);
+            d.ui.set_page(Page::Layout);
+        }
+        let lists = [
+            Asked::Layout(LayoutWish::Add, "german".into()),
+            Asked::Layout(LayoutWish::LeaveProgram, "notes".into()),
+        ];
+        for wanted in layout_buttons().into_iter().chain(lists) {
+            assert!(asked.contains(&wanted), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_to_be_kept_as_typed_is_written_and_added() {
+        let mut d = layout_page(&[]);
+        let page = |d: &Desk| d.ui.global::<crate::LayoutView>().get_word();
+        for _ in 0..45 {
+            d.press(Key::Tab);
+            d.press("w");
+            if page(&d) == "w" {
+                break;
+            }
+        }
+        d.press("g");
+        d.asked();
+        d.press(Key::Return);
+        assert_eq!(d.asked(), [Asked::Layout(LayoutWish::Keep, "wg".into())]);
+        // What is written outlives the page and the window.
+        d.ui.set_page(Page::General);
+        d.ui.set_page(Page::Layout);
+        d.show();
+        assert_eq!(page(&d), "wg");
+        let word = new_word(&d.ui);
+        kept_taken(&d.ui);
+        assert_eq!(page(&d), "");
+        write_word(&d.ui, word);
+        assert_eq!(page(&d), "wg");
+
+        assert!(!d.tells_too_late());
+        d.layouts.kept_there = true;
+        assert!(d.tells_too_late(), "in red that it is there");
+    }
+
+    #[test]
+    fn what_is_wrong_with_the_layouts_is_told() {
+        let mut d = layout_page(&[]);
+        d.layouts.problem = None;
+        let told = |d: &Desk| layout_notices(&d.view());
+        assert_eq!(told(&d), [""; 0]);
+        d.layouts.fixing = Fixing::Waits;
+        d.layouts.save_failed = true;
+        d.layouts.problem = Some(Problem::Broken {
+            kept: "kept.here".into(),
+        });
+        assert_eq!(told(&d).len(), 3);
+        assert!(told(&d)[1].ends_with("kept.here"));
+        let one = told(&d)[0].clone();
+        d.layouts.fixing = Fixing::Broken;
+        assert_ne!(told(&d)[0], one);
+        d.layouts.keys_lost = true;
+        assert_eq!(told(&d).len(), 4);
+    }
+
+    #[test]
+    fn a_busy_key_names_the_layout_that_has_it() {
+        let mut d = layout_page(&[]);
+        d.state.record(Action::OpenWindow);
+        d.state.recorded("F7".parse_key());
+        d.show();
+        let note = d.ui.get_window_key().note;
+        assert!(note.contains("going to german by name"), "{note}");
+    }
+
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn layout_pictures() {
+        let folder = PathBuf::from(std::env::var_os("TYTS_SHOTS").expect("TYTS_SHOTS=<folder>"));
+        let long = "слово".repeat(20);
+        let mut d = layout_page(&["ghbdtn", "vbh", &long]);
+        d.old_tyts = true;
+        d.state.settings.auto_fix = true;
+        size_in_memory(d.ui.window(), 720, 2300);
+        for lang in Lang::ALL {
+            d.state.settings.ui_language = lang;
+            for (theme, name) in SHOT_THEMES {
+                d.state.settings.theme = theme;
+                save(
+                    &d.picture(),
+                    &folder.join(format!("layout-{name}-{}.png", lang.code())),
+                );
+            }
+        }
+        d.state.settings = tyts_core::Settings::default();
+        d.layouts = Layouts::load(None);
+        d.layouts.fixing = Fixing::Broken;
+        save(&d.picture(), &folder.join("layout-empty.png"));
+    }
+
+    /// cargo test --release -p tyts-app a_full_page_of_the_layouts -- --ignored --nocapture
+    #[test]
+    #[ignore = "measures"]
+    fn a_full_page_of_the_layouts_is_quick() {
+        let words: Vec<String> = (0..200).map(|i| format!("word{i}")).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let mut d = layout_page(&words);
+        size_in_memory(d.ui.window(), 860, 560);
+        for what in ["first picture", "the same again"] {
+            let began = std::time::Instant::now();
+            d.picture();
+            println!("{what}: {:?}", began.elapsed());
+        }
+        d.state.settings.learn = !d.state.settings.learn;
+        let began = std::time::Instant::now();
+        d.picture();
+        println!("a switch: {:?}", began.elapsed());
+    }
+
+    /// Files as large as a language's models, with nothing in them.
+    fn put_models(folder: &Path, code: &str) {
+        let list = include_str!("../../../assets/mt-manifest.json");
+        let list: serde_json::Value = serde_json::from_str(list).unwrap();
+        let folder = folder.join(code);
+        fs::create_dir_all(&folder).unwrap();
+        let ways = list["languages"][code].as_object().unwrap().values();
+        for file in ways.flat_map(|files| files.as_array().unwrap()) {
+            let (hash, name) = (file["sha256"].as_str(), file["name"].as_str());
+            let name = format!("{}-{}", &hash.unwrap()[..12], name.unwrap());
+            let made = fs::File::create(folder.join(name)).unwrap();
+            made.set_len(file["size"].as_u64().unwrap()).unwrap();
+        }
+    }
+
+    /// The page of translation, high enough to be seen whole: a language that is here, two that are not
+    /// and one that is being downloaded.
+    fn translate_page(texts: &[(&str, &str)]) -> (tempfile::TempDir, Desk) {
+        let mut d = Desk::new(860, 1700);
+        let dir = tempfile::tempdir().unwrap();
+        put_models(dir.path(), "ru");
+        d.translation = Hands::with(dir.path().into());
+        d.translation.translating.download("de");
+        d.translation.translating.downloading("de", 7_000_000);
+        d.state.settings.native = "uk".into();
+        d.state.settings.languages = vec!["ru".into(), "pl".into()];
+        d.state.settings.translate_key = "Control+C*2".into();
+        d.state.settings.type_key = "F9".into();
+        let mut log = TranslationLog::load(&dir.path().join("translations.json"));
+        for (text, translation) in texts {
+            log.add("en", "uk", text, translation).unwrap();
+        }
+        d.translations = Some(log);
+        d.ui.set_page(Page::Translate);
+        d.show();
+        (dir, d)
+    }
+
+    /// Everything the page has to press, and no more.
+    fn translate_buttons(d: &Desk) -> Vec<Asked> {
+        let mut all: Vec<Asked> = [Want::Translate, Want::InPlace, Want::Screen, Want::Type]
+            .map(|want| Asked::Record(Action::Translate(want)))
+            .into();
+        all.extend([Want::Translate, Want::Type].map(|w| Asked::Clear(Action::Translate(w))));
+        let wish = |wish, about: &str| Asked::Translate(wish, about.into());
+        all.extend([
+            wish(TranslateWish::Download, "uk"),
+            wish(TranslateWish::Download, "pl"),
+            wish(TranslateWish::Remove, "ru"),
+            wish(TranslateWish::Stop, "de"),
+            wish(TranslateWish::ForgetAll, ""),
+        ]);
+        for one in d.translations.iter().flat_map(TranslationLog::list) {
+            let at = one.at.to_string();
+            all.extend([TranslateWish::Copy, TranslateWish::Forget].map(|w| wish(w, &at)));
+        }
+        all
+    }
+
+    fn each_is_there(asked: &[Asked], wanted: &[Asked]) {
+        for one in wanted {
+            assert!(asked.contains(one), "{one:?}");
+        }
+        for one in asked {
+            assert!(wanted.contains(one), "{one:?} is more than asked for");
+        }
+    }
+
+    #[test]
+    fn a_click_works_everything_on_the_page_of_translation() {
+        let (_dir, d) = translate_page(&[("Good morning", "Доброго ранку"), ("Rain", "Дощ")]);
+        let mut asked = Vec::new();
+        for y in (5..1700).step_by(12) {
+            // The buttons are on the right.
+            for x in (500..860).step_by(16) {
+                d.click((x, y));
+                asked.extend(d.asked());
+            }
+        }
+        each_is_there(&asked, &translate_buttons(&d));
+    }
+
+    #[test]
+    fn the_keyboard_works_everything_on_the_page_of_translation() {
+        let (_dir, d) = translate_page(&[("Good morning", "Доброго ранку")]);
+        let mut asked = Vec::new();
+        for _ in 0..24 {
+            d.press(Key::Tab);
+            d.press(Key::Return);
+            asked.extend(d.asked());
+            d.ui.set_page(Page::Translate);
+        }
+        // The menu leads to the calls too.
+        asked.retain(|a| *a != Asked::StopRecording && !matches!(a, Asked::Calls(_)));
+        each_is_there(&asked, &translate_buttons(&d));
+    }
+
+    #[test]
+    fn each_translator_says_how_it_is() {
+        let (_dir, mut d) = translate_page(&[]);
+        d.state.settings.languages.push("tlh".into());
+        let line = |d: &Desk, code: &str| {
+            let all = translators(&d.view());
+            all.into_iter().find(|l| l.code == code).unwrap()
+        };
+        let codes: Vec<_> = translators(&d.view()).into_iter().map(|l| l.code).collect();
+        assert_eq!(codes, ["uk", "ru", "pl", "tlh", "de"]);
+        assert_eq!(line(&d, "uk").wish, TranslateWish::Download);
+        assert!(line(&d, "uk").button.ends_with(" MB"));
+        assert_eq!(line(&d, "ru").wish, TranslateWish::Remove);
+        assert!(line(&d, "de").note.starts_with("7 of "));
+        assert_eq!(line(&d, "tlh").button, "");
+
+        let gone = Err(DownloadError::Offline);
+        d.translation.translating.downloaded("de", gone);
+        // It is not among the person's languages, and not here.
+        assert!(translators(&d.view()).iter().all(|l| l.code != "de"));
+        d.translation.translating.download("pl");
+        d.translation.translating.downloaded("pl", gone);
+        assert_eq!(line(&d, "pl").wish, TranslateWish::Download);
+        assert_ne!(line(&d, "pl").trouble, "");
+        assert_eq!(line(&d, "ru").trouble, "");
+        d.translation.not_removed = Some("ru".into());
+        assert_ne!(line(&d, "ru").trouble, "");
+        // Being deleted: there is nothing to press.
+        d.translation.removing.push("ru".into());
+        assert_eq!(line(&d, "ru").button, "");
+    }
+
+    #[test]
+    fn what_is_wrong_with_translation_is_told() {
+        let (_dir, mut d) = translate_page(&[]);
+        let red = |d: &Desk| {
+            let page = d.ui.global::<TranslateView>();
+            (page.get_screen_denied() != "", page.get_not_saved())
+        };
+        assert_eq!(red(&d), (false, false));
+        let usual = d.picture();
+        d.screen = Access::Denied;
+        assert!(usual.as_bytes() != d.picture().as_bytes());
+        assert_eq!(red(&d), (true, false));
+        let asked = d.clicks_ask(Page::Translate);
+        let allow = Asked::Translate(TranslateWish::AllowScreen, String::new());
+        assert!(asked.contains(&allow));
+        d.translations_not_saved = true;
+        d.show();
+        assert_eq!(red(&d), (true, true));
+    }
+
+    /// TYTS_SHOTS=<folder> cargo test -p tyts-app translate_pictures -- --ignored
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn translate_pictures() {
+        let folder = PathBuf::from(std::env::var_os("TYTS_SHOTS").expect("TYTS_SHOTS=<folder>"));
+        let word = "слово".repeat(20);
+        let (_dir, mut d) = translate_page(&[
+            (
+                "The heron stands in the reeds and waits.\nIt is not in a hurry.",
+                "Чапля стоїть в очереті й чекає.\nВона не поспішає.",
+            ),
+            (&word, &word),
+            ("Rain", "Дощ"),
+        ]);
+        size_in_memory(d.ui.window(), 720, 1700);
+        let failed = Err(DownloadError::Offline);
+        d.translation.translating.download("pl");
+        d.translation.translating.downloaded("pl", failed);
+        d.translation.translating.downloading("de", 7_000_000);
+        d.screen = Access::Denied;
+        for lang in Lang::ALL {
+            d.state.settings.ui_language = lang;
+            for (theme, name) in SHOT_THEMES {
+                d.state.settings.theme = theme;
+                let file = format!("translate-{name}-{}.png", lang.code());
+                save(&d.picture(), &folder.join(file));
+            }
+        }
+    }
+
+    /// cargo test --release -p tyts-app a_full_page_of_translation -- --ignored --nocapture
+    #[test]
+    #[ignore = "measures"]
+    fn a_full_page_of_translation_is_quick() {
+        let texts: Vec<String> = (0..200)
+            .map(|i| format!("{i} heron. ").repeat(60))
+            .collect();
+        let texts: Vec<_> = texts.iter().map(|t| (t.as_str(), t.as_str())).collect();
+        let (_dir, mut d) = translate_page(&texts);
+        size_in_memory(d.ui.window(), 860, 560);
+        for what in ["first picture", "the same again"] {
+            let began = std::time::Instant::now();
+            d.picture();
+            println!("{what}: {:?}", began.elapsed());
+        }
+        let last = d.translations.as_ref().unwrap().list()[0].at;
+        d.translations.as_mut().unwrap().remove(last).unwrap();
+        let began = std::time::Instant::now();
+        d.picture();
+        println!("one less: {:?}", began.elapsed());
     }
 
     #[test]
@@ -1599,6 +2473,54 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
+    #[test]
+    fn it_is_told_that_quitting_loses_something() {
+        let mut d = Desk::new(860, 560);
+        assert!(notices(&d.view()).is_empty());
+        d.quit_loses = true;
+        let told = notices(&d.view());
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].text, say("app.quitLoses", Lang::En));
+    }
+
+    /// The disk that does not answer has not read the calls either.
+    #[test]
+    fn a_notice_over_calls_not_read_yet_is_as_low_as_ever() {
+        let mut d = Desk::new(860, 560);
+        d.ui.set_page(Page::Calls);
+        d.quit_loses = true;
+        d.show();
+        for place in [CallsPlace::List, CallsPlace::Call] {
+            d.ui.global::<CallsView>().set_place(place);
+            let picture = d.ui.window().take_snapshot().unwrap();
+            let at =
+                |x: u32, y: u32| picture.as_slice()[(y * 2 * picture.width() + x * 2) as usize];
+            let page = at(215, 500);
+            assert_ne!(at(700, 40), page, "the notice");
+            assert_eq!(at(700, 400), page, "{place:?}");
+        }
+    }
+
+    /// TYTS_SHOTS=<folder> cargo test -p tyts-app quit_pictures -- --ignored
+    #[test]
+    #[ignore = "draws the page for a person to look at"]
+    fn quit_pictures() {
+        let folder = PathBuf::from(std::env::var_os("TYTS_SHOTS").expect("TYTS_SHOTS=<folder>"));
+        let mut d = Desk::new(860, 560);
+        d.quit_loses = true;
+        for (page, title) in [(Page::General, "general"), (Page::Calls, "calls")] {
+            d.ui.set_page(page);
+            for (theme, name) in SHOT_THEMES {
+                for lang in Lang::ALL {
+                    d.state.settings.theme = theme;
+                    d.state.settings.ui_language = lang;
+                    let file = format!("quit-{title}-{name}-{}.png", lang.code());
+                    save(&d.picture(), &folder.join(file));
+                }
+            }
+        }
+    }
+
     /// TYTS_SHOTS=<folder> cargo test -p tyts-app pictures -- --ignored
     #[test]
     #[ignore = "draws the pages for a person to look at"]
@@ -1619,7 +2541,7 @@ mod tests {
         }
         d.ui.set_page(Page::General);
         d.picture();
-        for _ in 0..5 {
+        for _ in 0..8 {
             d.press(Key::Tab);
         }
         d.press(Key::Return);
@@ -1693,11 +2615,11 @@ mod tests {
             d.state.settings.corrections = vec![pair("sloan", "Slint"), pair("heroin", "heron")];
             let said = invented(lang);
             let _dir = d.say(&said.each_ref().map(String::as_str));
-            (d.old_tyts, d.old_words, d.microphone) = (true, 12, Access::Denied);
+            (d.old_tyts, d.microphone) = (true, Access::Denied);
             let _ = d.phrases.take_pair();
             let file = |step: &str| folder.join(format!("{step}-{name}-{}.png", lang.code()));
             save(&d.picture(), &file("dictation"));
-            (d.old_tyts, d.old_words, d.microphone) = (false, 0, Access::Allowed);
+            (d.old_tyts, d.microphone) = (false, Access::Allowed);
             let at = d.at(0);
             d.phrases.start_fix(at);
             save(&d.picture(), &file("fix"));
@@ -1717,7 +2639,7 @@ mod tests {
             let was = d.phrases.text(at).unwrap().to_owned();
             let first = was.split(' ').nth(1).unwrap().to_owned();
             d.phrases.fix(at, &was.replacen(&first, "Slint", 1));
-            d.phrases.copied = Some((d.at(1), false));
+            d.copied = Some((Copying::Phrase(d.at(1)), false));
             d.words_full = true;
             save(&d.picture(), &file("remember"));
             d.words_full = false;
@@ -1797,5 +2719,24 @@ mod tests {
             }
             d.state.give_up_recording();
         }
+    }
+
+    #[test]
+    fn what_is_printed_of_it_has_no_texts() {
+        let (secret, at) = (|| "secret".to_string(), Timestamp::UNIX_EPOCH);
+        let all = [
+            Asked::AddWord {
+                word: secret(),
+                heard: secret(),
+            },
+            Asked::RemoveWord(secret()),
+            Asked::RemovePair(secret()),
+            Asked::Fix(at, secret()),
+            Asked::Write(at, secret()),
+            Asked::Layout(LayoutWish::default(), secret()),
+            Asked::General(GeneralWish::Agree, secret()),
+        ];
+        let printed = format!("{all:?}");
+        assert!(!printed.contains("secret"), "{printed}");
     }
 }

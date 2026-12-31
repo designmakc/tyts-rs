@@ -101,19 +101,6 @@ fn fetch_within(
     put_whole(file, answer.into_body().into_reader(), target, progress)
 }
 
-/// Copies `source` to `target` when it is just the file `file` tells of; false when it is not, or cannot be read.
-pub fn copy_pinned(file: &Pinned, source: &Path, target: &Path) -> io::Result<bool> {
-    let Ok(source) = File::open(source) else {
-        return Ok(false);
-    };
-    match put_whole(file, source, target, |_| true) {
-        Ok(()) => Ok(true),
-        Err(DownloadError::NoSpace) => Err(io::ErrorKind::StorageFull.into()),
-        Err(DownloadError::Disk(why)) => Err(why.into()),
-        Err(_) => Ok(false),
-    }
-}
-
 /// Through `<target>.part`, which takes the place of `target` once its size and hash are right.
 fn put_whole(
     file: &Pinned,
@@ -402,23 +389,5 @@ mod tests {
         let file = pinned("http://someone:secret@127.0.0.1:1/file".into());
         let why = fetch_within(&file, &target, SOON, |_| true).unwrap_err();
         assert!(!format!("{why} {why:?}").contains("secret"));
-    }
-
-    #[test]
-    fn a_copy_is_checked_as_a_download_is() {
-        let (dir, target) = place();
-        let source = dir.path().join("old.bin");
-        let file = pinned(String::new());
-        assert!(!copy_pinned(&file, &source, &target).unwrap());
-        for wrong in [&b"another file"[..], &vec![0; body().len()]] {
-            fs::write(&source, wrong).unwrap();
-            assert!(!copy_pinned(&file, &source, &target).unwrap());
-            assert_eq!(left(&target), [""; 0]);
-        }
-        fs::write(&source, body()).unwrap();
-        assert!(copy_pinned(&file, &source, &target).unwrap());
-        assert_eq!(left(&target), ["file.bin"]);
-        assert_eq!(fs::read(&target).unwrap(), body());
-        assert_eq!(fs::read(&source).unwrap(), body());
     }
 }

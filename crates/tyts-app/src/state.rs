@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tyts_core::{Binding, Hotkey, Lang, LoadProblem, Settings, add_word, word_entries};
+use tyts_core::{Binding, Hotkey, Lang, LoadProblem, Mod, Settings, add_word, word_entries};
 
 use crate::dictation::{Dictation, Do, put_right};
 use crate::keys::{Action, Bound, ESC, Heard, Order};
+use crate::translate::Want;
 use crate::worker::Told;
 
 /// How long a recording may last: it keeps every key from the programs.
@@ -22,6 +23,8 @@ pub struct State {
     pub save_failed: bool,
     /// Not kept between runs.
     pub paused: bool,
+    /// The system's layouts, by their ids: `Action::Layout` counts in these.
+    pub layouts: Vec<String>,
     pub dictation: Dictation,
     pub recording: Option<Recording>,
     /// The key just recorded and what it is already for; nothing was changed.
@@ -64,6 +67,18 @@ pub fn own_words(settings: &Settings) -> impl Iterator<Item = (String, String)> 
     entries.map(|e| (e.word, e.heard.join(", ")))
 }
 
+/// None: Shift is in it, or it is no key with modifiers.
+fn with_shift(hotkey: Hotkey) -> Option<Hotkey> {
+    match hotkey {
+        Hotkey::Key { mut mods, vk } if !mods.contains(&Mod::Shift) => {
+            mods.push(Mod::Shift);
+            mods.sort_unstable();
+            Some(Hotkey::Key { mods, vk })
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Added {
     Yes,
@@ -86,6 +101,7 @@ impl State {
             }),
             save_failed: false,
             paused: false,
+            layouts: Vec::new(),
             dictation: Dictation::new(),
             recording: None,
             taken: None,
@@ -100,6 +116,19 @@ impl State {
         }
         let saved = self.file.as_ref().map(|f| self.settings.save(f));
         self.save_failed = !matches!(saved, Some(Ok(())));
+    }
+
+    /// Where the settings may be written. None: nowhere, or the file may be good and is to stay.
+    pub fn file(&self) -> Option<&Path> {
+        let file = self.file.as_deref();
+        file.filter(|_| self.problem != Some(Problem::Unreadable))
+    }
+
+    /// Where the settings of before a replacing are.
+    pub fn earlier(&self) -> Option<PathBuf> {
+        let mut name = self.file.clone()?.into_os_string();
+        name.push(".earlier");
+        Some(name.into())
     }
 
     pub fn set_native(&mut self, code: &str) {
@@ -136,16 +165,58 @@ impl State {
             Action::Pause => &self.settings.pause_key,
             Action::Dictate => &self.settings.dictate_key,
             Action::Again => &self.settings.again_key,
+            Action::Switch => &self.settings.switch_key,
+            Action::Fix => &self.settings.fix_key,
+            Action::Translate(Want::Translate) => &self.settings.translate_key,
+            Action::Translate(Want::InPlace) => &self.settings.in_place_key,
+            Action::Translate(Want::Screen) => &self.settings.text_key,
+            Action::Translate(Want::Type) => &self.settings.type_key,
+            Action::Call => &self.settings.call_key,
+            Action::Layout(i) => {
+                let id = self.layouts.get(usize::from(i))?;
+                self.settings.layout_keys.get(id)?
+            }
         })
     }
 
-    fn set_key(&mut self, action: Action, key: String) {
+    pub fn set_key(&mut self, action: Action, key: String) {
+        let layout = match action {
+            Action::Layout(i) => self.layouts.get(usize::from(i)).cloned(),
+            _ => None,
+        };
         self.change(|s| match action {
             Action::OpenWindow => s.window_key = key,
             Action::Pause => s.pause_key = key,
             Action::Dictate => s.dictate_key = key,
             Action::Again => s.again_key = key,
+            Action::Switch => s.switch_key = key,
+            Action::Fix => s.fix_key = key,
+            Action::Translate(Want::Translate) => s.translate_key = key,
+            Action::Translate(Want::InPlace) => s.in_place_key = key,
+            Action::Translate(Want::Screen) => s.text_key = key,
+            Action::Translate(Want::Type) => s.type_key = key,
+            Action::Call => s.call_key = key,
+            Action::Layout(_) => {
+                if let Some(id) = layout {
+                    if key.is_empty() {
+                        s.layout_keys.remove(&id);
+                    } else {
+                        s.layout_keys.insert(id, key);
+                    }
+                }
+            }
         });
+    }
+
+    /// All that may have a key, whether or not it has one.
+    pub fn actions(&self) -> impl Iterator<Item = Action> + use<> {
+        Action::all(self.layouts.len())
+    }
+
+    /// Whether any key switches or fixes the layout.
+    pub fn has_layout_key(&self) -> bool {
+        self.actions()
+            .any(|a| a.act().is_some() && self.hotkey(a).is_some())
     }
 
     pub fn clear_key(&mut self, action: Action) {
@@ -171,8 +242,14 @@ impl State {
                 }
                 Told::Failed(why) => d.failed(why),
                 Told::Typed(landed) => d.typed(landed),
-                // Of the clipboard, not of a phrase.
-                Told::Copied(_) | Told::GivenBack => vec![],
+                // Of the clipboard or a call, not of a phrase.
+                Told::Copied(_)
+                | Told::GivenBack
+                | Told::Progress(_)
+                | Told::Transcribed(_)
+                | Told::Converted(_)
+                | Told::Selected(_)
+                | Told::Replaced(_) => vec![],
             },
             _ => vec![],
         }
@@ -208,15 +285,23 @@ impl State {
         if let Some(Recording { until, .. }) = self.recording {
             return Order::Record { until };
         }
-        let keys = Action::ALL
-            .into_iter()
-            .filter(|a| !self.paused || *a == Action::Pause);
-        let bind = |action| {
-            Some(Binding {
-                action: Bound::Does(action),
-                hotkey: self.hotkey(action)?,
-                hold: action == Action::Dictate,
+        let keys = || {
+            self.actions()
+                .filter(|a| !self.paused || *a == Action::Pause)
+                .filter_map(|a| Some((a, self.hotkey(a)?)))
+        };
+        let switches = |vk| {
+            keys().any(|(a, key)| {
+                matches!(a, Action::Switch | Action::Layout(_)) && key == Hotkey::Tap(vk)
             })
+        };
+        let bind = |(action, hotkey)| Binding {
+            action: match hotkey {
+                Hotkey::Double(vk) if switches(vk) => Bound::Twice(action),
+                _ => Bound::Does(action),
+            },
+            hotkey,
+            hold: action == Action::Dictate,
         };
         // First: it wins over any other use of Esc.
         let esc = self.dictation.takes_esc().then(|| Binding {
@@ -227,7 +312,17 @@ impl State {
             },
             hold: false,
         });
-        Order::Match(esc.into_iter().chain(keys.filter_map(bind)).collect())
+        // Shift is held still after a selection made with it. Last: any other key wins.
+        let fix = keys().find(|(action, _)| *action == Action::Fix);
+        let shifted = fix.and_then(|(action, hotkey)| {
+            Some(Binding {
+                action: Bound::Does(action),
+                hotkey: with_shift(hotkey)?,
+                hold: false,
+            })
+        });
+        let own = esc.into_iter().chain(keys().map(bind));
+        Order::Match(own.chain(shifted).collect())
     }
 
     pub fn record(&mut self, action: Action) {
@@ -318,8 +413,8 @@ impl State {
     }
 
     fn keep(&mut self, action: Action, hotkey: Hotkey) {
-        let by = Action::ALL
-            .into_iter()
+        let by = self
+            .actions()
             .find(|&a| a != action && self.hotkey(a).as_ref() == Some(&hotkey));
         match by {
             Some(by) => self.taken = Some(Taken { action, hotkey, by }),
@@ -354,11 +449,11 @@ mod tests {
             Order::Match(keys) => keys
                 .into_iter()
                 .filter_map(|k| match k.action {
-                    Bound::Does(action) => Some(action),
+                    Bound::Does(action) | Bound::Twice(action) => Some(action),
                     Bound::Escape => None,
                 })
                 .collect(),
-            Order::Record { .. } => panic!("recording"),
+            Order::Record { .. } | Order::Layout(..) => panic!("no keys"),
         }
     }
 
@@ -458,6 +553,75 @@ mod tests {
     }
 
     #[test]
+    fn the_fix_key_works_with_shift_too_unless_another_has_it() {
+        let (_dir, _file, mut state) = fresh();
+        let keys = |s: &State| match s.order() {
+            Order::Match(keys) => keys
+                .into_iter()
+                .map(|k| (k.action, k.hotkey.to_string()))
+                .collect::<Vec<_>>(),
+            _ => panic!("no keys"),
+        };
+        state.set_key(Action::Fix, "Control+F9".into());
+        state.set_key(Action::Pause, "Control+Shift+F9".into());
+        let fix = Bound::Does(Action::Fix);
+        assert_eq!(
+            keys(&state),
+            [
+                (Bound::Does(Action::Pause), "Control+Shift+F9".into()),
+                (fix, "Control+F9".into()),
+                (fix, "Control+Shift+F9".into()),
+            ]
+        );
+        for alone in ["Shift+F9", "RightAlt", "Control+C*2"] {
+            state.set_key(Action::Fix, alone.into());
+            assert_eq!(keys(&state).len(), 2, "{alone}");
+        }
+    }
+
+    #[test]
+    fn a_double_of_the_key_that_switches_takes_the_switch_back() {
+        let (_dir, _file, mut state) = fresh();
+        let window = |s: &State| match s.order() {
+            Order::Match(keys) => keys[0].action,
+            _ => panic!("no keys"),
+        };
+        state.layouts = vec!["us".into()];
+        state.set_key(Action::OpenWindow, "LeftControl*2".into());
+        assert_eq!(window(&state), Bound::Does(Action::OpenWindow));
+        for action in [Action::Switch, Action::Layout(0)] {
+            state.set_key(action, "LeftControl".into());
+            assert_eq!(window(&state), Bound::Twice(Action::OpenWindow));
+            state.set_key(action, "RightControl".into());
+            assert_eq!(window(&state), Bound::Does(Action::OpenWindow));
+        }
+    }
+
+    #[test]
+    fn a_layout_that_is_gone_keeps_its_key() {
+        let (_dir, file, mut state) = fresh();
+        state.layouts = vec!["us".into(), "russian".into()];
+        state.set_key(Action::Layout(1), "F8".into());
+        assert!(state.has_layout_key());
+        state.layouts = vec!["us".into()];
+        assert!(!state.has_layout_key());
+        assert_eq!(state.hotkey(Action::Layout(1)), None);
+        // Of a layout that is not there: nothing is written.
+        state.set_key(Action::Layout(1), "F7".into());
+        let mut state = State::load(Some(&file));
+        // In another place, but the same layout.
+        state.layouts = vec!["russian".into(), "us".into()];
+        assert_eq!(state.hotkey(Action::Layout(0)), Some(key("F8")));
+        // Its key is busy, and the key says by what.
+        state.record(Action::Switch);
+        assert!(state.recorded(key("F8")));
+        let by = state.taken.as_ref().map(|t| t.by);
+        assert_eq!(by, Some(Action::Layout(0)));
+        state.clear_key(Action::Layout(0));
+        assert!(state.settings.layout_keys.is_empty());
+    }
+
+    #[test]
     fn a_pause_leaves_only_its_own_key() {
         let (_dir, _file, mut state) = fresh();
         assert!(bound(&state).is_empty());
@@ -465,7 +629,21 @@ mod tests {
         state.set_key(Action::Pause, "F9".into());
         state.set_key(Action::Dictate, "F10".into());
         state.set_key(Action::Again, "F11".into());
-        assert_eq!(bound(&state), Action::ALL);
+        state.layouts = vec!["us".into(), "russian".into()];
+        state.set_key(Action::Switch, "LeftControl".into());
+        state.set_key(Action::Fix, "Shift+F6".into());
+        for (want, key) in [
+            (Want::Translate, "F1"),
+            (Want::InPlace, "F2"),
+            (Want::Screen, "F3"),
+            (Want::Type, "F7"),
+        ] {
+            state.set_key(Action::Translate(want), key.into());
+        }
+        state.set_key(Action::Call, "F12".into());
+        state.set_key(Action::Layout(0), "F5".into());
+        state.set_key(Action::Layout(1), "F4".into());
+        assert_eq!(bound(&state), Action::all(2).collect::<Vec<_>>());
         state.paused = true;
         assert_eq!(bound(&state), [Action::Pause]);
     }

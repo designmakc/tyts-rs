@@ -18,15 +18,6 @@ fn locate(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathB
     }
 }
 
-/// Old Tyts's folder, never written to; it may not exist.
-pub fn old_tyts_dir() -> Option<PathBuf> {
-    locate_old(cfg!(windows), |name| std::env::var_os(name))
-}
-
-fn locate_old(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    Some(beside_others(windows, &var)?.join("Tyts"))
-}
-
 /// Where the downloaded models are: what is big does not travel with the profile from one Windows to another.
 pub fn models_dir() -> Option<PathBuf> {
     locate_models(cfg!(windows), |name| std::env::var_os(name))
@@ -65,20 +56,6 @@ fn locate_cache(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option
         None => full(&var, "HOME")?.join("Library/Caches").join(FOLDER),
     };
     Some(caches.join("translator"))
-}
-
-/// Old Tyts's translation models, never written to; the folder may not exist.
-pub fn old_models_dir() -> Option<PathBuf> {
-    locate_old_models(cfg!(windows), |name| std::env::var_os(name))
-}
-
-fn locate_old_models(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let local = if windows {
-        full(&var, "LOCALAPPDATA")?
-    } else {
-        full(&var, "HOME")?.join("Library/Local")
-    };
-    Some(local.join("Tyts").join("models"))
 }
 
 /// Where the system has every program keep its folder.
@@ -141,25 +118,6 @@ mod tests {
     }
 
     #[test]
-    fn old_tyts_stays_where_it_was() {
-        let set = &[
-            ("HOME", "/Users/a"),
-            ("APPDATA", "C:/a"),
-            ("TYTS_RS_HOME", "/tmp/b"),
-        ];
-        let mac = locate_old(false, vars(set)).unwrap();
-        assert_eq!(
-            mac,
-            PathBuf::from("/Users/a/Library/Application Support/Tyts")
-        );
-        assert_eq!(
-            locate_old(true, vars(set)),
-            Some(PathBuf::from("C:/a").join("Tyts"))
-        );
-        assert_eq!(locate_old(true, vars(&[])), None);
-    }
-
-    #[test]
     fn what_is_big_does_not_travel_with_the_windows_profile() {
         let win = &[
             ("APPDATA", "roaming"),
@@ -178,10 +136,6 @@ mod tests {
             locate_cache(true, vars(win)),
             Some(own.join("cache").join("translator"))
         );
-        assert_eq!(
-            locate_old_models(true, vars(win)),
-            Some(PathBuf::from("local").join("Tyts").join("models"))
-        );
 
         let mac = |path: &str| Some(PathBuf::from("/Users/a/Library").join(path));
         assert_eq!(
@@ -192,10 +146,6 @@ mod tests {
             locate_cache(false, vars(win)),
             mac("Caches/Tyts RS/translator")
         );
-        assert_eq!(
-            locate_old_models(false, vars(win)),
-            mac("Local/Tyts/models")
-        );
 
         for windows in [false, true] {
             assert_eq!(
@@ -203,7 +153,6 @@ mod tests {
                 None
             );
             assert_eq!(locate_cache(windows, vars(&[("APPDATA", "roaming")])), None);
-            assert_eq!(locate_old_models(windows, vars(&[])), None);
         }
     }
 
@@ -223,10 +172,6 @@ mod tests {
             assert_eq!(
                 locate_cache(windows, vars(set)),
                 Some(check.join("cache").join("translator"))
-            );
-            assert_ne!(
-                locate_old_models(windows, vars(set)),
-                Some(check.join("models"))
             );
         }
     }

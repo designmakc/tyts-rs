@@ -34,6 +34,7 @@ use crate::{convert_text, next_layout, type_in};
 use auto::AutoFixed;
 pub use fixkey::convert_selection;
 use fixkey::{Converting, Cycling};
+pub use hold::HOLD_MS;
 use hold::Hold;
 use learn::{Erased, Lesson, Question};
 use run::{Run, Typed};

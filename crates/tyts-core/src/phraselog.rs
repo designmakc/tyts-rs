@@ -44,6 +44,7 @@ impl Entry for Phrase {
 ///
 /// A change that could not be written is an error, and holds all the same: the list has it, and the next change that
 /// can be written brings it to the disk. The errors say nothing of the phrases or of where they are kept.
+#[derive(Clone)]
 pub struct PhraseLog(Recent<Phrase>);
 
 impl PhraseLog {
@@ -99,6 +100,21 @@ impl PhraseLog {
     /// A wrong item costs only itself.
     pub fn merge(&mut self, items: Vec<Value>) -> io::Result<usize> {
         self.0.merge(items, Timestamp::now())
+    }
+
+    /// An error: there is a file that cannot be read, and nothing is written until it can be.
+    pub fn ready(&mut self) -> io::Result<()> {
+        self.0.ready(Timestamp::now())
+    }
+
+    /// Writes the list as it is here, whatever the file has.
+    pub fn write_back(&mut self) -> io::Result<()> {
+        self.0.save(Timestamp::now())
+    }
+
+    /// The last change is not on the disk.
+    pub fn is_unsaved(&self) -> bool {
+        self.0.is_unsaved()
     }
 }
 
@@ -526,5 +542,20 @@ mod tests {
         assert_eq!(log.merge(backup.clone()).unwrap(), 1);
         assert_eq!(log.merge(backup).unwrap(), 0);
         assert_eq!(texts(&log), ["yes", "yes"]);
+    }
+
+    #[test]
+    fn it_knows_that_it_is_not_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dictation.json");
+        let mut log = PhraseLog::load(&file);
+        assert!(!log.is_unsaved());
+        let new = dir.path().join("dictation.json.new");
+        fs::create_dir_all(new.join("full")).unwrap();
+        assert!(log.add("one".into(), None).is_err() && log.is_unsaved());
+        assert!(log.write_back().is_err() && log.is_unsaved());
+        fs::remove_dir_all(new).unwrap();
+        assert!(log.write_back().is_ok() && !log.is_unsaved());
+        assert_eq!(PhraseLog::load(&file).list()[0].text, "one");
     }
 }

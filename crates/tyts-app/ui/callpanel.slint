@@ -1,0 +1,205 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import { Button, IconButton, CrossButton, LinkButton, Quiet } from "widgets.slint";
+
+export enum CallWish {
+    // The recording.
+    pause, resume, stop, hide, go-on, discard,
+    // The answers to a question.
+    record, later, quit, stay,
+    copy-phrase, settings,
+}
+
+export struct CallButton {
+    text: string,
+    wish: CallWish,
+    primary: bool,
+}
+
+// A recording of a call, over the other programs. src/callpanel.rs gives it its place and height.
+export component CallWindow inherits Window {
+    // The line of a recording; without it there is a question, or what went wrong.
+    in property <bool> running;
+    // It is a voice note, and not a call.
+    in property <bool> voice-note;
+    property <string> name: root.voice-note ? T.t("note.panel", T.lang) : T.t("call.panel", T.lang);
+    // The time, or what is being done.
+    in property <string> time;
+    in property <bool> live;
+    // Changes with every second of the recording.
+    in property <bool> beat;
+    in property <bool> paused;
+    in property <bool> can-pause;
+    in property <bool> can-stop;
+    in property <bool> can-hide;
+    // It is over: the panel closes, and is not only hidden.
+    in property <bool> over;
+    in property <string> panel-title;
+    in property <string> about;
+    in property <string> note;
+    in property <[CallButton]> buttons;
+    in property <[CallButton]> links;
+    callback asked(CallWish);
+    callback outgrown();
+
+    // How high it is with everything in sight.
+    out property <length> wanted: body.preferred-height;
+    changed wanted => { root.outgrown(); }
+    // For the tests: nothing is wider than the panel.
+    out property <bool> fits: body.min-width <= root.width;
+
+    title: root.name;
+    icon: @image-url("../assets/icon.png");
+    no-frame: true;
+    background: Theme.surface;
+    default-font-family: Theme.font;
+    default-font-size: Theme.small;
+    preferred-width: 360px;
+    min-width: 360px;
+    max-width: 360px;
+    min-height: 44px;
+
+    body := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        alignment: start;
+        if root.running: HorizontalLayout {
+            height: 48px;
+            padding-left: 16px;
+            padding-right: 10px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.live ? Theme.recording : Theme.muted;
+                    opacity: root.live && root.beat ? 0.4 : 1;
+                }
+            }
+            Text {
+                text: root.paused ? T.t("call.paused", T.lang) : root.name;
+                color: Theme.strong;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.time;
+                color: Theme.text;
+                font-family: root.can-pause ? Theme.mono : Theme.font;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                if root.can-pause: IconButton {
+                    label: root.paused ? T.t("call.resume", T.lang) : T.t("call.pause", T.lang);
+                    commands: root.paused ? "M 5 3 L 12.5 8 L 5 13 Z" : "M 5.5 3 V 13 M 10.5 3 V 13";
+                    lit: root.paused;
+                    clicked => { root.asked(root.paused ? CallWish.resume : CallWish.pause); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                if root.can-stop: Button {
+                    height: 30px;
+                    primary: true;
+                    text: T.t("call.stopShort", T.lang);
+                    label: root.voice-note ? T.t("note.stop", T.lang) : T.t("call.stop", T.lang);
+                    clicked => { root.asked(CallWish.stop); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                if root.can-hide: IconButton {
+                    label: T.t("call.hide", T.lang);
+                    commands: "M 3.5 6 L 8 10.5 L 12.5 6";
+                    clicked => { root.asked(CallWish.hide); }
+                }
+            }
+        }
+        if !root.running && root.panel-title != "": HorizontalLayout {
+            padding: 16px;
+            padding-right: root.over ? 10px : 16px;
+            padding-bottom: 0px;
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.panel-title;
+                color: Theme.strong;
+                font-size: Theme.body;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            if root.over: VerticalLayout {
+                alignment: start;
+                CrossButton {
+                    label: T.t("common.close", T.lang);
+                    clicked => { root.asked(CallWish.hide); }
+                }
+            }
+        }
+        if !root.running && root.about != "": HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 6px;
+            Quiet { text: root.about; }
+        }
+        if root.running && root.note != "": VerticalLayout {
+            Rectangle { height: 1px; background: Theme.border-soft; }
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                spacing: 8px;
+                VerticalLayout {
+                    padding-top: 5px;
+                    alignment: start;
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.amber;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.note;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        for link in root.links: HorizontalLayout {
+            padding-left: root.running ? 22px : 8px;
+            padding-top: 4px;
+            alignment: start;
+            LinkButton {
+                text: link.text;
+                clicked => { root.asked(link.wish); }
+            }
+        }
+        if root.buttons.length > 0: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 12px;
+            spacing: 8px;
+            alignment: end;
+            for button in root.buttons: Button {
+                text: button.text;
+                primary: button.primary;
+                clicked => { root.asked(button.wish); }
+            }
+        }
+        if !root.running || root.note != "": Rectangle {
+            height: root.links.length > 0 && root.buttons.length == 0 ? 8px : 14px;
+        }
+    }
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.r-md;
+    }
+}

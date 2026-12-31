@@ -1,5 +1,6 @@
 //! How a phrase goes from the key to the text. What happens comes in, what to do comes out: no system in it.
 
+use std::fmt;
 use std::time::Instant;
 
 use tyts_core::{PhraseLog, Settings, apply_corrections, spell, word_entries};
@@ -29,9 +30,13 @@ pub enum Trouble {
     NotTyped,
     NotKept,
     NoModel,
+    /// There is no text to translate.
+    NothingSelected,
+    /// Another window came forward before the text was taken from the one where the key was pressed.
+    Moved,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub enum Do {
     Open,
     /// Look for the words in what was recorded.
@@ -54,6 +59,23 @@ pub enum Do {
     Quit,
 }
 
+// What the person said is never printed.
+impl fmt::Debug for Do {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = |text: &str| text.chars().count();
+        match self {
+            Do::Open => write!(f, "Open"),
+            Do::Finish => write!(f, "Finish"),
+            Do::Drop => write!(f, "Drop"),
+            Do::Type { text, .. } => write!(f, "Type({} characters)", count(text)),
+            Do::Paste(text) => write!(f, "Paste({} characters)", count(text)),
+            Do::Keep { text, .. } => write!(f, "Keep({} characters)", count(text)),
+            Do::Say(why) => write!(f, "Say({why:?})"),
+            Do::Quit => write!(f, "Quit"),
+        }
+    }
+}
+
 pub struct Dictation {
     phase: Phase,
     /// When the key that began the phrase went down, by the hook's clock, while it is held.
@@ -63,6 +85,8 @@ pub struct Dictation {
     /// The text is on its way to the program: nothing can be taken back.
     typing: bool,
     not_kept: bool,
+    /// It goes into the log alone, whatever comes after: see `only_keep`.
+    kept_only: bool,
     /// Tyts ends as soon as the phrase is safe.
     leaving: bool,
 }
@@ -75,6 +99,7 @@ impl Dictation {
             over: false,
             typing: false,
             not_kept: false,
+            kept_only: false,
             leaving: false,
         }
     }
@@ -83,9 +108,14 @@ impl Dictation {
         self.phase
     }
 
+    /// It is said, and its words are not known yet: no one has the text.
+    pub fn recognizes(&self) -> bool {
+        self.phase == Phase::Working && !self.typing
+    }
+
     /// Esc is Tyts's own while there is a phrase to throw away.
     pub fn takes_esc(&self) -> bool {
-        self.phase != Phase::Idle && !self.typing && !self.leaving
+        self.phase != Phase::Idle && !self.typing && !self.kept_only && !self.leaving
     }
 
     /// `at_ms`, here and in `released`: the hook's clock, as this thread may hear of both late.
@@ -169,7 +199,7 @@ impl Dictation {
         if text.trim().is_empty() {
             return self.end(vec![Do::Say(Trouble::NothingHeard)]);
         }
-        if self.leaving {
+        if self.leaving || self.kept_only {
             return self.end(vec![Do::Keep { text, heard }]);
         }
         self.typing = true;
@@ -198,6 +228,12 @@ impl Dictation {
         self.phase = Phase::Working;
         self.typing = true;
         vec![Do::Paste(last.to_owned())]
+    }
+
+    /// The person is about to be somewhere else: a phrase already said, but not recognized yet, is
+    /// not to be typed there.
+    pub fn only_keep(&mut self) {
+        self.kept_only = self.recognizes();
     }
 
     /// Tyts is to end. A phrase already said is waited for; one still being said is thrown away.
@@ -493,6 +529,24 @@ mod tests {
     }
 
     #[test]
+    fn a_phrase_only_to_be_kept_is_not_typed_and_the_next_one_is() {
+        let mut d = working();
+        d.only_keep();
+        assert!(!d.takes_esc());
+        let (text, heard) = ("a".to_owned(), "a".to_owned());
+        let does = d.recognized(text.clone(), heard.clone());
+        assert_eq!(does, [Do::Keep { text, heard }]);
+        assert_eq!(d.phase(), Phase::Idle);
+        // With no phrase there is nothing to remember.
+        d.only_keep();
+        d.pressed(1);
+        d.opened(Instant::now());
+        d.finish();
+        let does = d.recognized("b".into(), "b".into());
+        assert!(matches!(does[..], [Do::Type { .. }]));
+    }
+
+    #[test]
     fn leaving_has_a_limit() {
         for mut d in [working(), typing()] {
             d.leave();
@@ -549,5 +603,21 @@ mod tests {
             assert_eq!(typed.take().as_deref(), Some("a "));
         }
         assert_eq!(log.list()[0].text, "a", "still in the list");
+    }
+
+    #[test]
+    fn what_is_printed_of_it_has_no_texts() {
+        let secret = || "secret".to_string();
+        let (text, heard) = (secret(), secret());
+        let all = [
+            Do::Type { text, heard },
+            Do::Paste(secret()),
+            Do::Keep {
+                text: secret(),
+                heard: secret(),
+            },
+        ];
+        let printed = format!("{all:?}");
+        assert!(!printed.contains("secret"), "{printed}");
     }
 }

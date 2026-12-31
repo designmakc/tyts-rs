@@ -148,7 +148,7 @@ fn serve(place: Place, leaves_in: Duration, open: Arc<impl Fn() -> bool + Send +
         let listener = match listener {
             Ok(listener) => listener,
             Err(e) => {
-                return eprintln!("tyts: a second start may not open this one's window: {e}");
+                return tyts_core::log!("a second start may not open this one's window: {e}");
             }
         };
         for asking in listener.incoming().flatten() {
@@ -156,7 +156,7 @@ fn serve(place: Place, leaves_in: Duration, open: Arc<impl Fn() -> bool + Send +
             // Each on its own: one that says nothing keeps no other waiting.
             let answers = std::thread::Builder::new().spawn(move || answer(asking, &*open));
             if let Err(e) = answers {
-                eprintln!("tyts: a second start is not answered: {}", e.kind());
+                tyts_core::log!("a second start is not answered: {}", e.kind());
             }
         }
     });

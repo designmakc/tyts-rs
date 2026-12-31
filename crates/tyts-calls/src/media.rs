@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{cell::Cell, fmt, panic};
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -25,7 +25,8 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::units::{self, TimeBase};
 use symphonia::default;
 
-use crate::TrackWriter;
+use crate::recorder::{TO_BEGIN, TO_GO_ON};
+use crate::{Calls, Kind, State, TrackWriter};
 
 mod mp4;
 
@@ -96,6 +97,76 @@ pub fn import(
         Err(MediaError::Unknown) => read(file, true, &mut write, &mut go_on),
         answer => answer,
     }
+}
+
+/// How often the free space is looked at while a file is read.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// A file of the person's that waits to be transcribed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub id: String,
+    /// The file breaks off: what came before is there.
+    pub broken: bool,
+}
+
+/// Reads a file into the library, as a call that waits to be transcribed. When that does not work, or `go_on` stops
+/// it, nothing is left there. `free`: how much space there is, if the system says.
+pub fn take_file(
+    calls: &Calls,
+    file: &Path,
+    title: &str,
+    free: impl Fn() -> Option<u64>,
+    go_on: impl FnMut(f64) -> bool,
+) -> Result<Taken, MediaError> {
+    let disk = |e: io::Error| MediaError::Disk(e.kind());
+    if free().is_some_and(|free| free < TO_BEGIN) {
+        return Err(MediaError::Disk(io::ErrorKind::StorageFull));
+    }
+    let id = calls.create(Kind::File, title, None).map_err(disk)?.id;
+    let taken = fill(calls, &id, file, &free, go_on);
+    if taken.is_err() {
+        // What is left behind goes at the next start: see `Calls::recover`.
+        let _ = calls.remove(&id);
+    }
+    taken.map(|broken| Taken { id, broken })
+}
+
+/// Whether the file breaks off.
+fn fill(
+    calls: &Calls,
+    id: &str,
+    file: &Path,
+    free: &dyn Fn() -> Option<u64>,
+    mut go_on: impl FnMut(f64) -> bool,
+) -> Result<bool, MediaError> {
+    let disk = |e: io::Error| MediaError::Disk(e.kind());
+    let track = calls.track(id, crate::Track::Microphone).map_err(disk)?;
+    let mut track = TrackWriter::create(&track).map_err(disk)?;
+    let (mut looked, mut full) = (None::<Instant>, false);
+    let answer = import(file, &mut track, |share| {
+        if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            looked = Some(Instant::now());
+            full = free().is_some_and(|free| free < TO_GO_ON);
+        }
+        !full && go_on(share)
+    });
+    let broken = match answer {
+        Ok(_) => false,
+        Err(MediaError::Broken { .. }) => true,
+        Err(MediaError::Cancelled) if full => {
+            return Err(MediaError::Disk(io::ErrorKind::StorageFull));
+        }
+        Err(e) => return Err(e),
+    };
+    let seconds = track.finish().map_err(disk)?.as_secs_f64();
+    let done = calls.change(id, |call| {
+        call.seconds = seconds;
+        call.broken = broken;
+        call.state = State::Waiting;
+    });
+    done.map_err(disk)?;
+    Ok(broken)
 }
 
 type Write<'a> = &'a mut dyn FnMut(Duration, &[f32]) -> io::Result<()>;

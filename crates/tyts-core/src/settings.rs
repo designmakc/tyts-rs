@@ -1,15 +1,15 @@
 //! The person's settings: settings.json in Tyts's folder.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::Path;
+use std::{fs, io, mem};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::corrections::correction_list;
-use crate::files::{Earlier, LoadProblem, load_fields, write_whole};
+use crate::files::{Earlier, LoadProblem, beside, load_fields, write_whole};
 use crate::words::vocabulary_lines;
 use crate::{Correction, Lang};
 
@@ -149,12 +149,25 @@ impl Settings {
         (Settings::from_fields(fields), problem)
     }
 
+    /// All as it came, but for the person's languages and what they wrote or taught.
+    pub fn reset(&mut self) {
+        *self = Settings {
+            ui_language: self.ui_language,
+            native: mem::take(&mut self.native),
+            languages: mem::take(&mut self.languages),
+            vocabulary: mem::take(&mut self.vocabulary),
+            corrections: mem::take(&mut self.corrections),
+            keep_words: mem::take(&mut self.keep_words),
+            ..Settings::default()
+        };
+    }
+
     pub fn save(&self, file: &Path) -> io::Result<()> {
         write_whole(file, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Field by field: a wrong value costs only its own field.
-    fn from_fields(mut fields: Map<String, Value>) -> Settings {
+    pub(crate) fn from_fields(mut fields: Map<String, Value>) -> Settings {
         let usual = Settings::default();
         Settings {
             ui_language: take(&mut fields, "uiLanguage").unwrap_or(usual.ui_language),
@@ -205,6 +218,16 @@ impl Settings {
                 .unwrap_or(usual.call_consent_seen),
             unknown: fields,
         }
+    }
+}
+
+/// Copies the settings to `settings.json.earlier`, in place of an earlier copy, before others replace them. Nothing to
+/// copy is no error.
+pub fn keep_earlier(settings_file: &Path) -> io::Result<()> {
+    match fs::read(settings_file) {
+        Ok(bytes) => write_whole(&beside(settings_file, ".earlier"), &bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -272,7 +295,6 @@ pub fn add_kept(words: &mut Vec<String>, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -685,5 +707,52 @@ mod tests {
             let got = serde_json::to_value(loaded(&json.to_string())).unwrap();
             assert_eq!(got, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_reset_keeps_the_languages_and_what_the_person_wrote_or_taught() {
+        let mut s = loaded(LAYOUTS);
+        let kept = r#"{"uiLanguage": "ru", "native": "pl", "languages": ["pl", "de"],
+            "vocabulary": ["Vorkle"], "corrections": [{"heard": "a", "right": "b"}], "keepWords": ["jwt"]"#;
+        assert_ne!(s, Settings::default());
+        s = Settings {
+            theme: Theme::Dark,
+            window_key: "F8".into(),
+            call_auto: CallAuto::Record,
+            left_out: s.left_out,
+            layout_keys: s.layout_keys,
+            ..loaded(&format!(
+                r#"{kept}, "future": 1, "autoFix": true, "callConsentSeen": true}}"#
+            ))
+        };
+        s.reset();
+        assert_eq!(s, loaded(&format!("{kept}}}")));
+        let once = s.clone();
+        s.reset();
+        assert_eq!(s, once);
+    }
+
+    #[test]
+    fn the_earlier_settings_are_kept_beside_and_only_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        keep_earlier(&file).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "there were none"
+        );
+        for text in [r#"{"theme": "dark"}"#, "{}"] {
+            fs::write(&file, text).unwrap();
+            keep_earlier(&file).unwrap();
+            let kept = fs::read_to_string(dir.path().join("settings.json.earlier"));
+            assert_eq!(kept.unwrap(), text);
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(
+            keep_earlier(dir.path()).is_err(),
+            "what cannot be read is no copy"
+        );
     }
 }

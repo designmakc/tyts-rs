@@ -13,8 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 tyts-core.workspace = true
+tyts-calls = { path = "../tyts-calls" }
+tyts-layout = { path = "../tyts-layout" }
 tyts-platform = { path = "../tyts-platform" }
 tyts-speech = { path = "../tyts-speech" }
+tyts-translate = { path = "../tyts-translate" }
 # The recognizer is no faster on more threads than there are real cores, and std knows only the others.
 num_cpus = "1.17"
 # "accessibility": the windows are read by a screen reader. "unstable-winit-030": without it
@@ -26,6 +29,8 @@ tray-icon = { version = "0.29", default-features = false }
 # A socket on a Mac, a named pipe on Windows, with no unsafe code of ours.
 interprocess = "2.4"
 png = "0.18"
+# The system's window for picking a file. The usual features are for Linux alone.
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # To give the front back when the window closes.

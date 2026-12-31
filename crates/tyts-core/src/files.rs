@@ -95,15 +95,37 @@ pub fn write_whole(file: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut out = File::create_new(&new)?;
+    put(File::create_new(&new)?, &new, file, bytes)
+}
+
+fn put(mut out: File, new: &Path, file: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = out.write_all(bytes).and_then(|()| out.sync_all());
     drop(out);
-    let done = written.and_then(|()| fs::rename(&new, file));
+    let done = written.and_then(|()| fs::rename(new, file));
     if done.is_err() {
         // It may hold the person's phrases.
-        let _ = fs::remove_file(&new);
+        let _ = fs::remove_file(new);
     }
     done
+}
+
+/// How many names are tried for the file written first.
+const NAMES: u32 = 1000;
+
+/// As `write_whole`, for a file the person picked: the folder is theirs, so none is made, and nothing that is in it
+/// is touched but the file itself.
+pub fn write_picked(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    for number in 1..=NAMES {
+        let new = dir.join(format!(".tyts-{number}.new"));
+        match File::create_new(&new) {
+            Ok(out) => return put(out, &new, file, bytes),
+            // Windows says otherwise of a folder with that name.
+            Err(_) if fs::symlink_metadata(&new).is_ok() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(test)]
@@ -152,6 +174,65 @@ mod tests {
             fs::read(beside(&file, ".broken")).unwrap(),
             b"an earlier one"
         );
+    }
+
+    #[test]
+    fn the_neighbours_of_a_picked_file_stay_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copy.json");
+        fs::write(&file, "before").unwrap();
+        let mut theirs = vec!["copy.json.new".to_owned()];
+        theirs.extend((1..4).map(|n| format!(".tyts-{n}.new")));
+        for name in &theirs {
+            fs::write(dir.path().join(name), "theirs").unwrap();
+        }
+        // A folder has a name too.
+        fs::create_dir(dir.path().join(".tyts-4.new")).unwrap();
+        let before = names(dir.path());
+        write_picked(&file, b"whole").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"whole");
+        assert_eq!(names(dir.path()), before);
+        for name in &theirs {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"theirs");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_beside_a_picked_file_stays_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copy.json");
+        for name in ["copy.json.new", ".tyts-1.new"] {
+            // One of them leads nowhere.
+            std::os::unix::fs::symlink(dir.path().join("none"), dir.path().join(name)).unwrap();
+        }
+        let before = names(dir.path());
+        write_picked(&file, b"whole").unwrap();
+        assert_eq!(names(dir.path()).len(), before.len() + 1);
+        assert!(!dir.path().join("none").exists());
+        for name in ["copy.json.new", ".tyts-1.new"] {
+            let link = fs::symlink_metadata(dir.path().join(name)).unwrap();
+            assert!(link.is_symlink());
+        }
+    }
+
+    #[test]
+    fn a_picked_file_that_cannot_be_written_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("copy.json.new"), "theirs").unwrap();
+        // A folder in the file's place: everything goes well but the last step.
+        let file = dir.path().join("copy.json");
+        fs::create_dir_all(file.join("full")).unwrap();
+        write_picked(&file, b"whole").unwrap_err();
+        assert_eq!(names(dir.path()), ["copy.json", "copy.json.new"]);
+    }
+
+    #[test]
+    fn no_folder_is_made_for_a_picked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gone").join("copy.json");
+        assert!(write_picked(&file, b"whole").is_err());
+        assert!(names(dir.path()).is_empty());
     }
 
     #[test]

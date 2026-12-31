@@ -14,12 +14,12 @@ pub use fix::{
     CaseSlip, Reading, Slip, best_layout, case_slip, choose_fix, learnable, meant_there,
     words_meant,
 };
-pub use learning::{LearnedList, Learning, OldLearning, old_learning};
+pub use learning::{LearnedList, Learning};
 pub use lexicon::Lexicon;
 pub use table::{
     KeyTable, Stroke, convert_text, layouts_after, next_layout, source_layout, type_in,
 };
 pub use typist::{
-    Desk, Do, Field, Front, Keyboard, Known, Learned, Pointer, Press, Rules, Told, Typist,
+    Desk, Do, Field, Front, HOLD_MS, Keyboard, Known, Learned, Pointer, Press, Rules, Told, Typist,
     convert_selection,
 };

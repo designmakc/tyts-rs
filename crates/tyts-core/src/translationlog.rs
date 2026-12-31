@@ -42,6 +42,7 @@ impl Entry for Translated {
 ///
 /// A change that could not be written is an error, and holds all the same: the list has it, and the next change that
 /// can be written brings it to the disk. The errors say nothing of the texts or of where they are kept.
+#[derive(Clone)]
 pub struct TranslationLog(Recent<Translated>);
 
 impl TranslationLog {
@@ -95,6 +96,21 @@ impl TranslationLog {
     /// The translations of a backup that are not here; how many were added. A wrong item costs only itself.
     pub fn merge(&mut self, items: Vec<Value>) -> io::Result<usize> {
         self.0.merge(items, Timestamp::now())
+    }
+
+    /// An error: there is a file that cannot be read, and nothing is written until it can be.
+    pub fn ready(&mut self) -> io::Result<()> {
+        self.0.ready(Timestamp::now())
+    }
+
+    /// Writes the list as it is here, whatever the file has.
+    pub fn write_back(&mut self) -> io::Result<()> {
+        self.0.save(Timestamp::now())
+    }
+
+    /// The last change is not on the disk.
+    pub fn is_unsaved(&self) -> bool {
+        self.0.is_unsaved()
     }
 }
 
@@ -296,7 +312,7 @@ mod tests {
     // Tyts's own.
 
     #[test]
-    fn a_full_log_takes_from_a_backup_only_what_is_newer() {
+    fn a_full_log_takes_from_a_backup_only_what_has_room() {
         let (_dir, file) = place();
         let now = Timestamp::now();
         let mine: Vec<Value> = (0..199)
@@ -305,9 +321,32 @@ mod tests {
         fs::write(&file, json!(mine).to_string()).unwrap();
         let mut log = TranslationLog::load(&file);
         let backup = vec![item(now - DAY * 2, "older"), item(now, "a"), item(now, "b")];
-        assert_eq!(log.merge(backup).unwrap(), 2);
-        assert_eq!(texts(&log)[..3], ["a", "b", "mine 0"]);
-        assert_eq!(texts(&log)[199], "mine 197");
+        assert_eq!(log.merge(backup).unwrap(), 1);
+        assert_eq!(texts(&log)[..2], ["a", "mine 0"]);
+        assert_eq!(texts(&log)[199], "mine 198");
+    }
+
+    #[test]
+    fn a_log_read_late_keeps_its_own_before_a_backups() {
+        let (_dir, file) = place();
+        let now = Timestamp::now();
+        let mut mine: Vec<Value> = (0..199)
+            .map(|i| item(now - DAY - SECOND * i, &format!("mine {i}")))
+            .collect();
+        mine[5] = item(now - DAY - SECOND * 5, "both");
+        // It cannot be read: a folder has its name.
+        fs::create_dir(&file).unwrap();
+        let mut log = TranslationLog::load(&file);
+        let backup = vec![item(now, "a"), item(now - SECOND, "b"), item(now, "both")];
+        assert!(log.merge(backup).is_err());
+        assert_eq!(log.list().len(), 3);
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, json!(mine).to_string()).unwrap();
+        log.remove(log.list()[0].at).unwrap();
+        let own = texts(&log).iter().filter(|t| t.starts_with("mine")).count();
+        assert_eq!((own, log.list().len()), (198, 200));
+        assert_eq!(texts(&log).iter().filter(|t| **t == "both").count(), 1);
+        assert_eq!(texts(&log)[6], "both", "the one of the file");
     }
 
     #[test]

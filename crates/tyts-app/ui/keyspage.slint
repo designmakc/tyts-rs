@@ -1,0 +1,81 @@
+import { T } from "phrases.slint";
+import { Card, Notice, PageTitle, Quiet } from "widgets.slint";
+import { KeyRow, KeyLine } from "keys.slint";
+import { LayoutKeys } from "layout.slint";
+import { TranslateKeys } from "translate.slint";
+
+export component KeysPage inherits VerticalLayout {
+    in property <KeyLine> window-key;
+    in property <KeyLine> pause-key;
+    in property <KeyLine> dictate-key;
+    in property <KeyLine> again-key;
+    in property <KeyLine> call-key;
+    in property <bool> can-record;
+    in property <bool> old-tyts;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+
+    alignment: start;
+    spacing: 16px;
+    if root.old-tyts: Notice { text: T.t("keys.oldTyts", T.lang); }
+    PageTitle { text: T.t("nav.keys", T.lang); }
+    Card {
+        KeyRow {
+            first: true;
+            text: T.t("keys.window", T.lang);
+            line: root.window-key;
+            can-record: root.can-record;
+            record => { root.record(0); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(0); }
+        }
+        KeyRow {
+            text: T.t("keys.pause", T.lang);
+            line: root.pause-key;
+            can-record: root.can-record;
+            record => { root.record(1); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(1); }
+        }
+        KeyRow {
+            text: T.t("dictate.key", T.lang);
+            line: root.dictate-key;
+            can-record: root.can-record;
+            record => { root.record(2); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(2); }
+        }
+        KeyRow {
+            text: T.t("dictate.again", T.lang);
+            line: root.again-key;
+            can-record: root.can-record;
+            record => { root.record(3); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(3); }
+        }
+        LayoutKeys {
+            can-record: root.can-record;
+            record(i) => { root.record(i); }
+            cancel => { root.cancel(); }
+            clear(i) => { root.clear(i); }
+        }
+        TranslateKeys {
+            can-record: root.can-record;
+            record(i) => { root.record(i); }
+            cancel => { root.cancel(); }
+            clear(i) => { root.clear(i); }
+        }
+        KeyRow {
+            text: T.t("call.record", T.lang);
+            about: T.t("call.keyNote", T.lang);
+            line: root.call-key;
+            can-record: root.can-record;
+            record => { root.record(10); }
+            cancel => { root.cancel(); }
+            clear => { root.clear(10); }
+        }
+    }
+    if root.hint != "": Quiet { text: root.hint; }
+}

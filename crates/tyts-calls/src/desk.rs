@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tyts_core::CallAuto;
 
 use crate::recorder::{Ended, NoSource, Recorded, Wanted, Why};
-use crate::{Act, Began, KEEP, MicUser, Quiet, Seen, Track, Watch, quiet};
+use crate::{Act, Began, KEEP, Kind, MicUser, Quiet, Seen, Track, Watch, quiet};
 
 /// The computer gives no sound for this long at the start: the panel says so. A Mac without the permission gives
 /// silence and no error.
@@ -38,6 +38,8 @@ pub enum CallDo {
 /// The window at the bottom of the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Panel {
+    /// `Kind::Note` when it is a voice note that is recorded.
+    pub kind: Kind,
     pub stage: PanelStage,
     /// Recorded so far, without the pauses.
     pub seconds: u64,
@@ -111,7 +113,7 @@ pub enum Note {
 enum Now {
     Idle,
     /// What went wrong with the last recording, until the person has seen it.
-    Over(Note),
+    Over(Note, Kind),
     Consent(Option<&'static str>),
     Asks(&'static str),
     Running(Run),
@@ -126,6 +128,7 @@ enum Step {
 }
 
 struct Run {
+    kind: Kind,
     began: Began,
     step: Step,
     id: Option<String>,
@@ -137,6 +140,8 @@ struct Run {
     /// Until when the others may be silent before the panel says so; None once they were heard.
     silent_at: Option<Instant>,
     silent: bool,
+    /// Of a note: how loud it is.
+    level: f32,
     /// Seconds left to answer "still there?".
     left: Option<u32>,
     /// The person deletes the call while it is recorded.
@@ -154,6 +159,7 @@ impl Run {
         self.before = self.length(now);
         self.since = None;
         self.left = None;
+        self.level = 0.0;
         self.step = step;
     }
 
@@ -209,11 +215,17 @@ impl CallDesk {
 
     /// None: there is no window.
     pub fn panel(&self, now: Instant) -> Option<Panel> {
-        if self.hidden {
-            return None;
-        }
+        if self.hidden { None } else { self.state(now) }
+    }
+
+    /// What the panel would show if the person had hidden none of it.
+    pub fn state(&self, now: Instant) -> Option<Panel> {
         let still = |stage, note| {
             Some(Panel {
+                kind: match self.now {
+                    Now::Over(_, kind) => kind,
+                    _ => Kind::Call,
+                },
                 stage,
                 seconds: 0,
                 live: false,
@@ -222,13 +234,14 @@ impl CallDesk {
         };
         match &self.now {
             Now::Idle => None,
-            Now::Over(note) => still(PanelStage::Over, *note),
+            Now::Over(note, _) => still(PanelStage::Over, *note),
             Now::Consent(_) => still(PanelStage::Consent, Note::Nothing),
             Now::Asks(app) => {
                 let (app, consent) = (*app, !self.consent_seen);
                 still(PanelStage::Asks { app, consent }, Note::Nothing)
             }
             Now::Running(run) => Some(Panel {
+                kind: run.kind,
                 stage: match run.step {
                     Step::Starting => PanelStage::Starting,
                     Step::Recording => PanelStage::Recording,
@@ -252,6 +265,14 @@ impl CallDesk {
         match &self.now {
             Now::Running(run) => run.id.as_deref(),
             _ => None,
+        }
+    }
+
+    /// How loud the note being recorded is (RMS); 0 when none is, and in a pause.
+    pub fn level(&self) -> f32 {
+        match &self.now {
+            Now::Running(run) => run.level,
+            _ => 0.0,
         }
     }
 
@@ -291,15 +312,24 @@ impl CallDesk {
             }
             // The panel reminds of the consent, and the key is an answer to it.
             Now::Asks(asked) => self.agreed(Began::Person, app.or(Some(asked)), None, now),
-            Now::Idle | Now::Over(_) if self.consent_seen => {
-                self.begin(Began::Person, app, None, now)
+            Now::Idle | Now::Over(..) if self.consent_seen => {
+                self.begin(Kind::Call, Began::Person, app, None, now)
             }
-            Now::Idle | Now::Over(_) => {
+            Now::Idle | Now::Over(..) => {
                 self.now = Now::Consent(app);
                 self.hidden = false;
                 Vec::new()
             }
         }
+    }
+
+    /// Records a voice note: only the person is in it, so there is nobody to ask. Nothing while something is
+    /// recorded.
+    pub fn note(&mut self, now: Instant) -> Vec<CallDo> {
+        if self.busy() {
+            return Vec::new();
+        }
+        self.begin(Kind::Note, Began::Person, None, None, now)
     }
 
     /// The answer to the question on the panel.
@@ -365,7 +395,7 @@ impl CallDesk {
     /// The recording goes on, a question stays unanswered. It shows itself again when there is something to say.
     pub fn hide(&mut self) {
         match self.now {
-            Now::Over(_) | Now::Consent(_) => self.now = Now::Idle,
+            Now::Over(..) | Now::Consent(_) => self.now = Now::Idle,
             _ => self.hidden = true,
         }
     }
@@ -425,7 +455,9 @@ impl CallDesk {
         });
         match act {
             Act::Nothing => Vec::new(),
-            Act::Start { app, title } => self.begin(Began::Itself, Some(app), title, now),
+            Act::Start { app, title } => {
+                self.begin(Kind::Call, Began::Itself, Some(app), title, now)
+            }
             Act::Ask { app, .. } => {
                 self.now = Now::Asks(app);
                 self.hidden = false;
@@ -461,7 +493,7 @@ impl CallDesk {
                     run.step = Step::Recording;
                     run.since = Some(now);
                     run.last_heard = now;
-                    run.silent_at = Some(now + SILENT);
+                    run.silent_at = (run.kind == Kind::Call).then_some(now + SILENT);
                     self.ticked = Some(now);
                 }
             }
@@ -473,6 +505,8 @@ impl CallDesk {
                     run.silent = false;
                 }
             }
+            Recorded::Level(level) if run.step == Step::Recording => run.level = level,
+            Recorded::Level(_) => {}
             Recorded::Missing(track, why) => {
                 run.missing[track as usize] = Some(why);
                 self.hidden = false;
@@ -523,12 +557,13 @@ impl CallDesk {
         if !std::mem::replace(&mut self.consent_seen, true) {
             todo.push(CallDo::ConsentSeen);
         }
-        todo.extend(self.begin(began, app, title, now));
+        todo.extend(self.begin(Kind::Call, began, app, title, now));
         todo
     }
 
     fn begin(
         &mut self,
+        kind: Kind,
         began: Began,
         app: Option<&'static str>,
         title: Option<String>,
@@ -537,6 +572,7 @@ impl CallDesk {
         self.number += 1;
         self.hidden = false;
         self.now = Now::Running(Run {
+            kind,
             began,
             step: Step::Starting,
             id: None,
@@ -546,11 +582,13 @@ impl CallDesk {
             last_heard: now,
             silent_at: None,
             silent: false,
+            level: 0.0,
             left: None,
             delete: false,
         });
         let mut todo = vec![CallDo::Start(Wanted {
             number: self.number,
+            kind,
             title,
             app,
         })];
@@ -594,7 +632,7 @@ impl CallDesk {
             Ended::Disk(_) => Some(Note::Disk),
         };
         if let Some(note) = trouble {
-            self.now = Now::Over(note);
+            self.now = Now::Over(note, run.kind);
             self.hidden = false;
         }
         todo

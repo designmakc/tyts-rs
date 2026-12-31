@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tyts_calls::Kind;
 use tyts_core::Lang;
 
 use crate::window::say;
@@ -11,16 +12,18 @@ use crate::window::say;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     Open,
+    Call,
     Pause,
     Quit,
 }
 
 impl Pick {
-    const ALL: [Pick; 3] = [Pick::Open, Pick::Pause, Pick::Quit];
+    const ALL: [Pick; 4] = [Pick::Open, Pick::Call, Pick::Pause, Pick::Quit];
 
     fn id(self) -> &'static str {
         match self {
             Pick::Open => "open",
+            Pick::Call => "call",
             Pick::Pause => "pause",
             Pick::Quit => "quit",
         }
@@ -49,6 +52,7 @@ impl Look {
 pub struct Tray {
     icon: TrayIcon,
     open: MenuItem,
+    call: MenuItem,
     pause: MenuItem,
     quit: MenuItem,
 }
@@ -59,8 +63,9 @@ impl Tray {
     /// On the main thread, once the event loop runs: a Mac shows no icon made earlier.
     pub fn new(picked: impl Fn(Pick) + Send + Sync + 'static) -> Result<Tray, Failed> {
         let item = |pick: Pick| MenuItem::with_id(pick.id(), "", true, None);
-        let (open, pause, quit) = (item(Pick::Open), item(Pick::Pause), item(Pick::Quit));
-        let menu = Menu::with_items(&[&open, &pause, &PredefinedMenuItem::separator(), &quit])?;
+        let [open, call, pause, quit] = Pick::ALL.map(item);
+        let line = PredefinedMenuItem::separator();
+        let menu = Menu::with_items(&[&open, &call, &pause, &line, &quit])?;
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if let Some(pick) = Pick::of(e.id()) {
                 picked(pick);
@@ -70,14 +75,16 @@ impl Tray {
         Ok(Tray {
             icon,
             open,
+            call,
             pause,
             quit,
         })
     }
 
-    pub fn show(&self, look: Look, lang: Lang) {
-        let paused = look == Look::Paused;
+    /// `calling`: what is recorded, a call or a note.
+    pub fn show(&self, look: Look, paused: bool, calling: Option<Kind>, lang: Lang) {
         self.open.set_text(say("tray.open", lang));
+        self.call.set_text(say(call_line(calling), lang));
         self.pause.set_text(if paused {
             say("tray.resume", lang)
         } else {
@@ -100,6 +107,15 @@ impl Tray {
             }
             let _ = self.icon.set_icon(Some(picture));
         }
+    }
+}
+
+/// What the line of the calls does now: a phrase.
+fn call_line(calling: Option<Kind>) -> &'static str {
+    match calling {
+        None => "call.record",
+        Some(Kind::Note) => "note.stop",
+        Some(_) => "call.stop",
     }
 }
 
@@ -154,6 +170,13 @@ mod tests {
     fn only_the_red_dot_keeps_its_color_on_a_mac() {
         assert!(Look::Usual.is_template() && Look::Paused.is_template());
         assert!(!Look::Recording.is_template());
+    }
+
+    #[test]
+    fn the_line_of_the_calls_stops_what_is_recorded() {
+        assert_eq!(call_line(None), "call.record");
+        assert_eq!(call_line(Some(Kind::Call)), "call.stop");
+        assert_eq!(call_line(Some(Kind::Note)), "note.stop");
     }
 
     #[test]

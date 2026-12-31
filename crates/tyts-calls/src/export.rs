@@ -495,6 +495,7 @@ mod tests {
             seconds: 125.0,
             state: crate::State::Done,
             names: [None, None],
+            broken: false,
         }
     }
 

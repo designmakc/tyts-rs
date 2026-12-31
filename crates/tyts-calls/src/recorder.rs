@@ -1,4 +1,4 @@
-//! The thread that records one call: takes the sound of both sides and puts it on the disk.
+//! The thread that records one call or a voice note: takes the sound of its sides and puts it on the disk.
 //!
 //! The program opens the devices: this crate does not know them.
 
@@ -11,13 +11,13 @@ use std::{fmt, io, thread};
 use jiff::Zoned;
 use tyts_core::Lang;
 
-use crate::{Calls, Kind, State, Track, TrackWriter, call_title};
+use crate::{Calls, Kind, State, Track, TrackWriter, call_title, note_title};
 
 const RATE: f64 = 16_000.0;
 /// A recording does not begin with less than this free on the disk.
-const TO_BEGIN: u64 = 500_000_000;
+pub(crate) const TO_BEGIN: u64 = 500_000_000;
 /// And stops with less than this: the call itself is still to be written.
-const TO_GO_ON: u64 = 50_000_000;
+pub(crate) const TO_GO_ON: u64 = 50_000_000;
 /// How often the free space is looked at.
 const LOOK: Duration = Duration::from_secs(10);
 /// How often the sound is taken: all that has come goes to the disk.
@@ -37,6 +37,8 @@ const SIDES: [Track; 2] = [Track::Microphone, Track::Computer];
 pub struct Wanted {
     /// Comes back with everything that is told of the recording.
     pub number: u64,
+    /// A call, or a note: of a note only the microphone is recorded.
+    pub kind: Kind,
     /// None: named by the program and the time.
     pub title: Option<String>,
     pub app: Option<&'static str>,
@@ -69,7 +71,7 @@ pub enum NoSource {
 }
 
 /// What the thread tells.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Recorded {
     /// The call is on the disk and grows: a side has opened.
     Began { id: String },
@@ -79,6 +81,8 @@ pub enum Recorded {
     Heard(Track),
     /// The side is gone; the other one is recorded on.
     Lost(Track),
+    /// Of a note: how loud each portion of it is (RMS), a few times in a second.
+    Level(f32),
     /// The last word.
     Ended(Ended),
 }
@@ -316,7 +320,11 @@ impl<M: Send + 'static> Desk<'_, M> {
             return Ended::NoSpace;
         }
         let open = Arc::new(open);
-        let mut sides = SIDES.map(|track| Self::open(track, Arc::clone(&open)));
+        let kind = wanted.kind;
+        let mut sides = SIDES.map(|track| match (kind, track) {
+            (Kind::Note, Track::Computer) => Side::Closed,
+            _ => Self::open(track, Arc::clone(&open)),
+        });
         let since = Instant::now();
         let mut clock = Clock::new(zero);
         let mut missing = [None, None];
@@ -324,16 +332,19 @@ impl<M: Send + 'static> Desk<'_, M> {
         let id = loop {
             self.settle(&mut sides, &mut missing, since);
             if sides.iter().any(|side| matches!(side, Side::Open { .. })) {
-                let title = wanted
-                    .title
-                    .unwrap_or_else(|| call_title(wanted.app, &Zoned::now(), lang));
-                match self.calls.create(Kind::Call, &title, wanted.app) {
+                let title = wanted.title.unwrap_or_else(|| match kind {
+                    Kind::Note => note_title(&Zoned::now(), lang),
+                    _ => call_title(wanted.app, &Zoned::now(), lang),
+                });
+                match self.calls.create(kind, &title, wanted.app) {
                     Ok(call) => break call.id,
                     Err(e) => return Ended::Disk(e.kind()),
                 }
             }
-            if let [Some(mine), Some(theirs)] = missing {
-                return Ended::NoSources([mine, theirs]);
+            match (kind, missing) {
+                (_, [Some(mine), Some(theirs)]) => return Ended::NoSources([mine, theirs]),
+                (Kind::Note, [Some(mine), None]) => return Ended::NoSources([mine, mine]),
+                _ => {}
             }
             let order = self.orders.recv_timeout(PACE);
             if follow(order.into_iter().chain(self.ordered()), &mut clock).is_some() {
@@ -341,7 +352,7 @@ impl<M: Send + 'static> Desk<'_, M> {
             }
         };
         (self.tell)(Recorded::Began { id: id.clone() });
-        self.fill(id, sides, missing, since, clock)
+        self.fill(id, kind, sides, missing, since, clock)
     }
 
     /// Opens a side in a thread of its own. When nobody waits any more, the device closes there.
@@ -395,6 +406,7 @@ impl<M: Send + 'static> Desk<'_, M> {
     fn fill<L>(
         &self,
         id: String,
+        kind: Kind,
         mut sides: [Side<M, L>; 2],
         mut missing: [Option<NoSource>; 2],
         since: Instant,
@@ -424,7 +436,7 @@ impl<M: Send + 'static> Desk<'_, M> {
             let mut failed = None;
             for (i, sounds) in sounds.into_iter().enumerate() {
                 if let Side::Open { .. } = sides[i]
-                    && let Err(e) = self.take(&id, SIDES[i], &mut taken[i], &sounds, &clock)
+                    && let Err(e) = self.take(&id, kind, SIDES[i], &mut taken[i], &sounds, &clock)
                 {
                     failed = Some(e.kind());
                 }
@@ -485,6 +497,7 @@ impl<M: Send + 'static> Desk<'_, M> {
     fn take(
         &self,
         id: &str,
+        kind: Kind,
         track: Track,
         taken: &mut Option<Taken>,
         sounds: &[Sound],
@@ -504,8 +517,12 @@ impl<M: Send + 'static> Desk<'_, M> {
             };
             for (place, part) in clock.parts(*at, samples) {
                 taken.writer.write(place, part)?;
+                let loudness = loudness(part);
+                if kind == Kind::Note {
+                    (self.tell)(Recorded::Level(loudness));
+                }
                 let quiet = taken.told.is_some_and(|told| told.elapsed() < SECOND);
-                if !quiet && loudness(part) > HEARD {
+                if !quiet && loudness > HEARD {
                     taken.told = Some(Instant::now());
                     (self.tell)(Recorded::Heard(taken.track));
                 }

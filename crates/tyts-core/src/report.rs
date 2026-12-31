@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-use crate::files::write_whole;
+use crate::files::write_picked;
 use crate::log::{LOG, OLD_LOG, flush_log};
 use crate::{CallAuto, Hotkey, Lang, Settings, Theme};
 
@@ -66,7 +66,7 @@ pub fn make_report(report: &Report, dir: &Path, out: &Path) -> io::Result<()> {
         }
     }
     files.insert(0, ("report.txt", text));
-    write_whole(out, &zipped(&files, report.at)?)
+    write_picked(out, &zipped(&files, report.at)?)
 }
 
 fn zipped(files: &[(&str, String)], at: &Zoned) -> io::Result<Vec<u8>> {
@@ -118,7 +118,7 @@ impl Report<'_> {
 const NOT_SHOWN: &str = "not shown";
 
 /// The languages a setting may name; another word in its place is the person's.
-const LANGUAGES: [&str; 35] = [
+pub(crate) const LANGUAGES: [&str; 35] = [
     "en", "es", "de", "fr", "it", "pt", "ru", "uk", "pl", "cs", "nl", "sv", "nb", "da", "fi", "el",
     "tr", "ro", "hu", "bg", "sr", "hr", "ka", "hy", "kk", "ar", "he", "fa", "hi", "zh", "ja", "ko",
     "vi", "th", "id",
@@ -495,7 +495,7 @@ mod tests {
     /// The files of a report, by name.
     fn made(report: &Report, dir: &Path) -> BTreeMap<String, String> {
         let out = tempfile::tempdir().unwrap();
-        let out = out.path().join("Reports").join(report_name(report.at));
+        let out = out.path().join(report_name(report.at));
         for _ in 0..2 {
             // The second goes in place of the first.
             make_report(report, dir, &out).unwrap();

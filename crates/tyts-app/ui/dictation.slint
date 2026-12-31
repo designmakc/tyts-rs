@@ -200,9 +200,6 @@ export component DictationPage inherits VerticalLayout {
     // What the microphone needs, and the button for it.
     in property <string> microphone;
     in property <string> microphone-button;
-    // The words of old Tyts: the button, or how many were taken.
-    in property <string> take-old;
-    in property <string> taken-old;
     in property <bool> not-saved;
     in property <[WordLine]> words;
     // Why the last word was not added.
@@ -219,7 +216,6 @@ export component DictationPage inherits VerticalLayout {
     callback clear(int);
     callback badge-toggled();
     callback microphone-asked();
-    callback old-taken();
     callback word-added();
     callback word-removed(string);
     callback words-cleared();
@@ -336,14 +332,6 @@ export component DictationPage inherits VerticalLayout {
                 removed => { root.word-removed(line.word); }
             }
         }
-        if root.take-old != "": HorizontalLayout {
-            alignment: start;
-            Button {
-                text: root.take-old;
-                clicked => { root.old-taken(); }
-            }
-        }
-        if root.taken-old != "": Quiet { text: root.taken-old; }
     }
 
     if root.learned.length > 0: VerticalLayout {

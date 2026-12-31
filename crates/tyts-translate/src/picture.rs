@@ -4,16 +4,31 @@
 //! reads it best. One engine is not enough: a Russian one turns many English words into Cyrillic look-alikes
 //! ("can" → "сап"), an English one turns Russian into Latin rubbish ("Кнопки" → "KHonKb1").
 
+use std::fmt;
+
 use unicode_script::{Script, UnicodeScript as _};
 
 /// A line of the picture and its box; `y` grows downwards.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Seen {
     pub text: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+/// Without the words: they are from the person's screen.
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seen")
+            .field("letters", &self.text.chars().count())
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("w", &self.w)
+            .field("h", &self.h)
+            .finish()
+    }
 }
 
 /// Letters of other scripts a recognizer writes for Latin ones: Cyrillic and Greek look-alikes, and the shapes
@@ -344,6 +359,16 @@ mod tests {
             })
             .collect()
     });
+
+    #[test]
+    fn a_line_is_never_told_with_its_words() {
+        let told = format!("{:?}", seen("чапля heron", 1.0, 2.5, 30.0, 4.0));
+        assert!(!told.contains("чапля") && !told.contains("heron"));
+        assert_eq!(
+            told,
+            "Seen { letters: 11, x: 1.0, y: 2.5, w: 30.0, h: 4.0 }"
+        );
+    }
 
     fn known(word: &str) -> bool {
         WORDS.contains(word)

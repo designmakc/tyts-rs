@@ -42,14 +42,25 @@ pub fn only_app<'a>(processes: impl IntoIterator<Item = &'a str>) -> Option<&'st
 
 /// "Call 6 November 14:30", or "Zoom · 6 November 14:30".
 pub fn call_title(app: Option<&str>, at: &Zoned, lang: Lang) -> String {
-    let month = words(lang).months[usize::from(at.month().unsigned_abs()) - 1];
-    let when = format!("{} {month} {:02}:{:02}", at.day(), at.hour(), at.minute());
     match app {
-        Some(app) => format!("{app} · {when}"),
-        None => phrase("call.title", lang)
-            .unwrap_or("{when}")
-            .replace("{when}", &when),
+        Some(app) => format!("{app} · {}", when(at, lang)),
+        None => titled("call.title", at, lang),
     }
+}
+
+/// "Note 6 November 14:30".
+pub fn note_title(at: &Zoned, lang: Lang) -> String {
+    titled("note.title", at, lang)
+}
+
+fn titled(key: &str, at: &Zoned, lang: Lang) -> String {
+    let title = phrase(key, lang).unwrap_or("{when}");
+    title.replace("{when}", &when(at, lang))
+}
+
+fn when(at: &Zoned, lang: Lang) -> String {
+    let month = words(lang).months[usize::from(at.month().unsigned_abs()) - 1];
+    format!("{} {month} {:02}:{:02}", at.day(), at.hour(), at.minute())
 }
 
 /// The file of a process without its folder and ".exe", in lower case.
@@ -142,6 +153,9 @@ mod tests {
             call_title(Some("Zoom"), &at, Lang::Ru),
             "Zoom · 6 ноября 14:30"
         );
+        assert_eq!(note_title(&at, Lang::En), "Note 6 November 14:30");
+        assert_eq!(note_title(&at, Lang::Uk), "Нотатка 6 листопада 14:30");
+        assert_eq!(note_title(&at, Lang::Ru), "Заметка 6 ноября 14:30");
     }
 
     #[test]

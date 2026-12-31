@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use super::run::Typed;
 use super::{Desk, Do, Field, Last, Press, Typist, VK_BACK};
 
-/// With a tick each 100 ms, half a second at most.
-const HOLD_MS: u64 = 400;
+/// With a tick each 100 ms, half a second at most. What is pressed later may come after newer keys.
+pub const HOLD_MS: u64 = 400;
 /// Marks overdue for so many ticks are taken for lost.
 const LOST_TICKS: u32 = 50;
 

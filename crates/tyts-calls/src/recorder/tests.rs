@@ -47,6 +47,15 @@ fn bench(opens: [Opens; 2]) -> Bench {
 }
 
 fn bench_with(opens: [Opens; 2], free: u64, spoil: impl FnOnce(&TempDir)) -> Bench {
+    bench_of(Kind::Call, opens, free, spoil)
+}
+
+fn note(opens: Opens) -> Bench {
+    // Opened, the other side would be on the disk too.
+    bench_of(Kind::Note, [opens, Opens::Well], u64::MAX, |_| {})
+}
+
+fn bench_of(kind: Kind, opens: [Opens; 2], free: u64, spoil: impl FnOnce(&TempDir)) -> Bench {
     let dir = tempfile::tempdir().unwrap();
     spoil(&dir);
     let calls = Arc::new(Calls::new(dir.path().join("calls")));
@@ -61,6 +70,7 @@ fn bench_with(opens: [Opens; 2], free: u64, spoil: impl FnOnce(&TempDir)) -> Ben
         Arc::clone(&calls),
         Wanted {
             number: 5,
+            kind,
             title: Some("t".into()),
             app: Some("Zoom"),
         },
@@ -680,6 +690,78 @@ fn somebody_heard_is_told_once_a_second_and_a_hum_is_not() {
         }
     }
     assert_eq!(heard, [1, 1]);
+}
+
+#[test]
+fn of_a_note_there_is_one_side_and_its_loudness() {
+    let b = note(Opens::Well);
+    let id = b.began();
+    b.say(Track::Microphone, 0, 200, 0.1);
+    b.say(Track::Microphone, 200, 200, 0.0);
+    b.settle();
+    assert_eq!(b.open.load(Ordering::SeqCst), 1);
+    b.order(Order::Stop(b.at(400)));
+    let mut told = vec![];
+    let ended = loop {
+        match b.next() {
+            Recorded::Ended(ended) => break ended,
+            what => told.push(what),
+        }
+    };
+    let [
+        Recorded::Level(loud),
+        Recorded::Heard(Track::Microphone),
+        Recorded::Level(quiet),
+    ] = told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert!((loud - 0.1).abs() < 0.001 && quiet == 0.0, "{loud} {quiet}");
+    assert_eq!(ended, saved(&id, Why::Asked));
+    let call = b.call();
+    assert!(call.kind == Kind::Note && call.state == State::Waiting);
+    assert!((call.seconds - 0.4).abs() < 0.001, "{}", call.seconds);
+    let other = b.calls.track(&id, Track::Computer).unwrap();
+    assert!(!other.exists());
+}
+
+#[test]
+fn a_note_without_a_microphone_does_not_begin() {
+    let b = note(Opens::Not(NoSource::NotAllowed));
+    assert_eq!(b.ended(), Ended::NoSources([NoSource::NotAllowed; 2]));
+    assert!(b.calls.list().is_empty());
+}
+
+#[test]
+fn a_note_whose_microphone_is_gone_is_saved() {
+    let b = note(Opens::Well);
+    let id = b.began();
+    b.say(Track::Microphone, 0, 200, 0.1);
+    b.lines.lock().unwrap()[0] = None;
+    assert_eq!(b.ended(), saved(&id, Why::SourcesLost));
+}
+
+#[test]
+fn a_note_thrown_away_leaves_nothing() {
+    let b = note(Opens::Well);
+    b.began();
+    b.say(Track::Microphone, 0, 200, 0.1);
+    b.settle();
+    b.order(Order::Discard);
+    assert_eq!(b.ended(), Ended::Nothing);
+    assert!(b.calls.list().is_empty());
+}
+
+#[test]
+fn a_note_killed_at_any_moment_is_found() {
+    let b = note(Opens::Well);
+    let id = b.began();
+    b.say(Track::Microphone, 0, 500, 0.1);
+    b.settle();
+    // As the next start of a Tyts that was killed.
+    assert_eq!(b.calls.recover(), [id]);
+    let call = b.call();
+    assert!(call.state == State::Waiting && call.seconds == 0.5);
 }
 
 #[test]

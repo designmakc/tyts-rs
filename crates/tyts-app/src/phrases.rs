@@ -27,10 +27,6 @@ pub struct Phrases {
     pub begun: Option<Timestamp>,
     /// What came of the last correction.
     pub outcome: Option<(Timestamp, Found)>,
-    /// The last change is not on the disk.
-    pub save_failed: bool,
-    /// The one the person copied last, and whether it is on the clipboard.
-    pub copied: Option<(Timestamp, bool)>,
 }
 
 impl Phrases {
@@ -44,6 +40,11 @@ impl Phrases {
     /// The newest first.
     pub fn list(&self) -> &[Phrase] {
         self.log.as_ref().map_or(&[], PhraseLog::list)
+    }
+
+    /// The last change is not on the disk.
+    pub fn is_unsaved(&self) -> bool {
+        self.log.as_ref().is_some_and(PhraseLog::is_unsaved)
     }
 
     fn phrase(&self, at: Timestamp) -> Option<&Phrase> {
@@ -137,7 +138,8 @@ impl Phrases {
 
     fn change(&mut self, change: impl FnOnce(&mut PhraseLog) -> std::io::Result<()>) {
         if let Some(log) = &mut self.log {
-            self.save_failed = change(log).is_err();
+            // The log knows that it is not on the disk.
+            let _ = change(log);
         }
     }
 }
@@ -301,11 +303,11 @@ mod tests {
         fs::create_dir(&block).unwrap();
         let one = at(&p, "one two");
         p.fix(one, "one four");
-        assert!(p.save_failed);
+        assert!(p.is_unsaved());
         assert_eq!(p.list()[1].text, "one four");
         fs::remove_dir(&block).unwrap();
         p.remove(at(&p, "three"));
-        assert!(!p.save_failed);
+        assert!(!p.is_unsaved());
     }
 
     #[test]

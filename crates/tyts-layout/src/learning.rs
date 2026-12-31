@@ -14,13 +14,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tyts_core::{
-    Earlier, LoadProblem, add_kept, load_fields, old_tyts_dir, read_fields, write_whole,
-};
+use tyts_core::{Earlier, LoadProblem, add_kept, load_fields, write_whole};
 
 use crate::{Known, Learned, Told};
 
@@ -48,7 +46,7 @@ struct Lists {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Seen(u32, i64);
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Data {
     salt: String,
     #[serde(flatten)]
@@ -60,28 +58,13 @@ struct Data {
 }
 
 /// Times are days since 1970.
+#[derive(Clone)]
 pub struct Learning {
     /// None when there is a file that could not be read: it may be good, so nothing is written.
     file: Option<PathBuf>,
     data: Data,
     today: i64,
     changed: bool,
-}
-
-/// What old Tyts had learned.
-#[derive(Clone)]
-pub struct OldLearning(Lists);
-
-/// None: there is no old Tyts, or it learned nothing. Its file is only read.
-pub fn old_learning() -> Option<OldLearning> {
-    learning_in(&old_tyts_dir()?)
-}
-
-fn learning_in(folder: &Path) -> Option<OldLearning> {
-    let lists = Lists::from_fields(&mut read_fields(&folder.join("learning.json"))?);
-    let any =
-        !lists.fixed_once.is_empty() || !lists.always_fix.is_empty() || !lists.my_words.is_empty();
-    any.then_some(OldLearning(lists))
 }
 
 impl Learning {
@@ -212,14 +195,18 @@ impl Learning {
         self.changed = true;
     }
 
-    /// How many words `take_over` would add.
-    pub fn new_in(&self, old: &OldLearning) -> usize {
-        self.data.lists.clone().add(old.clone())
+    /// The words for a backup, without the fingerprints and the salt: those are of this computer alone.
+    pub fn for_backup(&self) -> Map<String, Value> {
+        match serde_json::to_value(&self.data.lists) {
+            Ok(Value::Object(lists)) => lists,
+            _ => Map::new(),
+        }
     }
 
-    /// Adds what old Tyts learned, but for the words that are in some list here; how many.
-    pub fn take_over(&mut self, old: OldLearning) -> usize {
-        let added = self.data.lists.add(old);
+    /// Adds the words of a backup, but for those that are in some list here; how many. `Typist` is to be configured
+    /// again.
+    pub fn add_backup(&mut self, mut lists: Map<String, Value>) -> usize {
+        let added = self.data.lists.add(Lists::from_fields(&mut lists));
         self.changed |= added > 0;
         added
     }
@@ -234,6 +221,12 @@ impl Learning {
         write_whole(&file, &serde_json::to_vec_pretty(&self.data)?)?;
         self.changed = false;
         Ok(())
+    }
+
+    /// Writes what is here, whatever the file has.
+    pub fn write_back(&mut self) -> io::Result<()> {
+        self.changed = true;
+        self.save()
     }
 
     /// Fingerprints not seen for too long go, and past the limit the oldest.
@@ -271,18 +264,18 @@ impl Lists {
     }
 
     /// Adds to the end of each list the words that are in none; how many.
-    fn add(&mut self, OldLearning(old): OldLearning) -> usize {
+    fn add(&mut self, others: Lists) -> usize {
         let all = [&self.fixed_once, &self.always_fix, &self.my_words];
         let mut known: HashSet<String> =
             all.into_iter().flatten().map(|l| l.word.clone()).collect();
         let mut added = 0;
-        for (list, old) in [
-            (&mut self.my_words, old.my_words),
-            (&mut self.always_fix, old.always_fix),
-            (&mut self.fixed_once, old.fixed_once),
+        for (list, others) in [
+            (&mut self.my_words, others.my_words),
+            (&mut self.always_fix, others.always_fix),
+            (&mut self.fixed_once, others.fixed_once),
         ] {
             let before = list.len();
-            list.extend(old.into_iter().filter(|l| known.insert(l.word.clone())));
+            list.extend(others.into_iter().filter(|l| known.insert(l.word.clone())));
             added += list.len() - before;
         }
         let extra = self.fixed_once.len().saturating_sub(ONCE_MOST);
@@ -310,6 +303,7 @@ fn new_salt() -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
     use tempfile::TempDir;
 
     const TODAY: i64 = 100;
@@ -672,43 +666,40 @@ mod tests {
     }
 
     #[test]
-    fn what_old_tyts_learned_is_added_unless_a_list_here_has_the_word() {
-        let old = tempfile::tempdir().unwrap();
-        let there = old.path().join("learning.json");
-        let text = r#"{"salt": "old", "tally": {"a": [2, 99]}, "fixedOnce": "junk",
-            "alwaysFix": [{"word": "ghbdtn", "lang": "ru"}, {"word": "tyts", "lang": "ru"}],
-            "myWords": [{"word": "figma", "lang": "en"}]}"#;
-        fs::write(&there, text).unwrap();
-        let found = learning_in(old.path()).unwrap();
-        assert_eq!(fs::read_to_string(&there).unwrap(), text, "only read");
-        assert_eq!(fs::read_dir(old.path()).unwrap().count(), 1);
+    fn a_backup_has_the_words_alone() {
+        let (_dir, _, mut s) = holding(
+            r#"{"salt": "a salt", "tally": {"hash": [2, 99]}, "future": 1,
+                "alwaysFix": [{"word": "ghbdtn", "lang": "ru"}], "myWords": [{"word": "figma", "lang": "en"}]}"#,
+        );
+        s.hear(&by_hand("vs", "uk"), &mut vec![], TODAY);
+        let words = serde_json::json!({
+            "fixedOnce": [{"word": "vs", "lang": "uk"}], "alwaysFix": [{"word": "ghbdtn", "lang": "ru"}],
+            "myWords": [{"word": "figma", "lang": "en"}],
+        });
+        assert_eq!(Value::Object(s.for_backup()), words);
+        let (_dir, file, mut empty) = fresh();
+        assert_eq!(empty.add_backup(s.for_backup()), 3);
+        assert_eq!(empty.add_backup(s.for_backup()), 0);
+        assert_eq!(empty.for_backup(), s.for_backup());
+        assert_ne!(empty.known().salt, "a salt");
+        empty.save().unwrap();
+        assert_eq!(json(&file)["myWords"][0]["word"], "figma");
+    }
 
-        let (_dir, file, mut s) = fresh();
+    #[test]
+    fn words_of_a_backup_are_added_unless_a_list_here_has_them() {
+        let (_dir, _, mut s) = fresh();
         s.hear(&tally("h", 3, Some(word("tyts", "en"))), &mut vec![], TODAY);
-        assert_eq!(s.new_in(&found), 2);
-        assert_eq!(s.take_over(found.clone()), 2);
-        assert_eq!((s.new_in(&found), s.take_over(found)), (0, 0));
+        let backup = serde_json::json!({
+            "fixedOnce": "junk", "alwaysFix": [{"word": "ghbdtn", "lang": "ru"}, {"word": "tyts", "lang": "ru"}, 5],
+            "myWords": [{"word": "figma", "lang": "en"}, {"word": ""}], "tally": {"a": [2, 99]}, "salt": "other",
+        });
+        assert_eq!(s.add_backup(backup.as_object().unwrap().clone()), 2);
         assert_eq!(pairs(s.list(LearnedList::AlwaysFix)), [("ghbdtn", "ru")]);
         assert_eq!(
             pairs(s.list(LearnedList::MyWords)),
             [("tyts", "en"), ("figma", "en")]
         );
-        assert!(s.known().tally.is_empty() && s.known().salt != "old");
-        s.save().unwrap();
-        assert_eq!(Learning::load(file, TODAY).0.known().words.len(), 2);
-    }
-
-    #[test]
-    fn nothing_is_taken_where_nothing_was_learned() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(learning_in(&dir.path().join("nothing")).is_none());
-        for text in [
-            "{",
-            r#"{"salt": "a", "alwaysFix": [], "tally": {"a": [1, 99]}}"#,
-        ] {
-            fs::write(dir.path().join("learning.json"), text).unwrap();
-            assert!(learning_in(dir.path()).is_none());
-        }
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(s.known().tally.is_empty() && s.known().salt != "other");
     }
 }

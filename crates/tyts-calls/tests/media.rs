@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use signal::{LONG, data, speechlike, wav, wav_around};
 use tempfile::TempDir;
-use tyts_calls::{MediaError, TrackReader, TrackWriter, import};
+use tyts_calls::{
+    Calls, Kind, MediaError, State, Taken, Track, TrackReader, TrackWriter, import, take_file,
+};
 
 const RATE: usize = 16_000;
 
@@ -591,4 +593,79 @@ fn the_file_is_only_read() {
     b.whole(&file);
     assert_eq!(fs::read(&file).unwrap(), bytes);
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+}
+
+/// A library beside the files.
+fn library(b: &Bench) -> Calls {
+    Calls::new(b.dir.path().join("calls"))
+}
+
+/// What is in the folder of the calls: nothing, when what was begun is gone.
+fn left(b: &Bench) -> usize {
+    fs::read_dir(b.dir.path().join("calls")).map_or(0, Iterator::count)
+}
+
+#[test]
+fn a_file_becomes_a_call_that_waits() {
+    let b = bench();
+    let calls = library(&b);
+    let bytes = fs::read(data("sound.m4a")).unwrap();
+    let file = b.file("a.m4a", &bytes);
+    let Taken { id, broken } = take_file(&calls, &file, "My film", || None, |_| true).unwrap();
+    assert!(!broken);
+    let call = calls.list().remove(0);
+    assert!(call.id == id && call.kind == Kind::File && call.state == State::Waiting);
+    assert!(call.title == "My film" && call.app.is_none() && !call.broken);
+    let track = calls.track(&id, Track::Microphone).unwrap();
+    let long = TrackReader::open(&track).unwrap().length().as_secs_f64();
+    assert!(long > 1.0 && call.seconds == long);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn a_file_that_breaks_off_is_kept_and_says_so() {
+    let b = bench();
+    let calls = library(&b);
+    let mut bytes = wav(RATE, 1, &speechlike(RATE).repeat(4));
+    bytes.truncate(bytes.len() / 2);
+    let file = b.file("a.wav", &bytes);
+    assert!(
+        take_file(&calls, &file, "f", || None, |_| true)
+            .unwrap()
+            .broken
+    );
+    let call = calls.list().remove(0);
+    assert!(call.broken && call.state == State::Waiting && call.seconds > 1.0);
+}
+
+#[test]
+fn a_file_that_gives_nothing_leaves_nothing() {
+    let b = bench();
+    let calls = library(&b);
+    let good = b.file("a.wav", &wav(RATE, 1, &speechlike(RATE).repeat(10)));
+    let text = b.file("b.mp3", b"no sound at all");
+    let full = MediaError::Disk(ErrorKind::StorageFull);
+    let gone = b.dir.path().join("gone.wav");
+    let take = |file: &Path, free: &dyn Fn() -> Option<u64>, most: usize| {
+        let mut asked = 0;
+        take_file(&calls, file, "f", free, |_| {
+            asked += 1;
+            asked < most
+        })
+    };
+    let much = || Some(u64::MAX);
+    let missing = Err(MediaError::Disk(ErrorKind::NotFound));
+    assert_eq!(take(&text, &much, 9), Err(MediaError::Unknown));
+    assert_eq!(take(&gone, &much, 9), missing);
+    assert!(take(b.dir.path(), &much, 9).is_err());
+    assert_eq!(take(&good, &much, 5), Err(MediaError::Cancelled));
+    assert_eq!(take(&good, &|| Some(499_999_999), 99), Err(full));
+    // It fills up on the way.
+    let looks = std::cell::Cell::new(0);
+    let fills = || {
+        looks.set(looks.get() + 1);
+        Some(if looks.get() == 1 { 500_000_000 } else { 1 })
+    };
+    assert_eq!(take(&good, &fills, 99), Err(full));
+    assert_eq!((left(&b), calls.list().len()), (0, 0));
 }

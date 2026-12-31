@@ -2,9 +2,8 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io, mem};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -33,12 +32,17 @@ pub(crate) trait Entry: Serialize + DeserializeOwned {
 
 /// A change that could not be written is an error, and holds all the same: the list has it, and the next change that
 /// can be written brings it to the disk. The errors say nothing of the entries or of where they are kept.
+#[derive(Clone)]
 pub(crate) struct Recent<T> {
     file: PathBuf,
     /// The newest first.
     entries: Vec<T>,
     /// The file is there but could not be read: it is not written over until it can be.
     unread: bool,
+    /// The names of those of a backup that came while the file was unread: its own go before them.
+    brought: Vec<Timestamp>,
+    /// What is here did not get to the disk when it was last to.
+    unsaved: bool,
 }
 
 impl<T: Entry> Recent<T> {
@@ -49,13 +53,16 @@ impl<T: Entry> Recent<T> {
             file: file.into(),
             entries: Vec::new(),
             unread: true,
+            brought: Vec::new(),
+            unsaved: false,
         };
         if let Ok(changed) = recent.read(now) {
             let all = recent.entries.len();
             recent.prune(now);
             if changed || recent.entries.len() < all {
-                // Failed, it is done again at the next change.
+                // Failed, it is done again at the next change, and nothing is lost.
                 let _ = recent.save(now);
+                recent.unsaved = false;
             }
         }
         recent
@@ -107,28 +114,51 @@ impl<T: Entry> Recent<T> {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         });
-        gone.into_iter().collect()
+        let gone: io::Result<()> = gone.into_iter().collect();
+        self.unsaved = gone.is_err();
+        gone
     }
 
-    /// The entries of a backup that are not here; how many were added. A wrong item costs only itself.
+    /// The entries of a backup that are not here, the newest first, as far as there is room; how many were added.
+    /// None here goes for them. A wrong item costs only itself.
     pub fn merge(&mut self, items: Vec<Value>, now: Timestamp) -> io::Result<usize> {
         let _ = self.read(now);
         self.prune(now);
         let before: HashSet<Timestamp> = self.entries.iter().map(T::at).collect();
-        let new = self.not_here(good(items), now);
-        self.put(new, now);
-        self.prune(now);
-        let new = |e: &&T| !before.contains(&e.at());
-        let added = self.entries.iter().filter(new).count();
+        self.bring(good(items), now);
+        let names = self.entries.iter().map(T::at);
+        let new: Vec<Timestamp> = names.filter(|at| !before.contains(at)).collect();
+        let added = new.len();
+        if self.unread {
+            self.brought.extend(new);
+        }
         if added > 0 {
             self.save(now)?;
         }
         Ok(added)
     }
 
+    fn bring(&mut self, found: Vec<T>, now: Timestamp) {
+        let new = self.not_here(found, now);
+        self.put(new, now);
+        self.prune(now);
+    }
+
+    /// An error: the file is there and cannot be read, so nothing may be written.
+    pub fn ready(&mut self, now: Timestamp) -> io::Result<()> {
+        self.read(now).map(drop)
+    }
+
     pub fn save(&mut self, now: Timestamp) -> io::Result<()> {
+        self.unsaved = true;
         self.read(now)?;
-        write_whole(&self.file, &serde_json::to_vec_pretty(&self.entries)?)
+        write_whole(&self.file, &serde_json::to_vec_pretty(&self.entries)?)?;
+        self.unsaved = false;
+        Ok(())
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        self.unsaved
     }
 
     /// Puts the file's entries among those here, unless that is done. True when what came of them is not what the
@@ -148,9 +178,18 @@ impl<T: Entry> Recent<T> {
                 Ok(items) => {
                     let mut found: Vec<T> = good(items);
                     let said: Vec<Timestamp> = found.iter().map(T::at).collect();
+                    let brought = mem::take(&mut self.brought);
+                    let (brought, own) = mem::take(&mut self.entries)
+                        .into_iter()
+                        .partition(|e| brought.contains(&e.at()));
+                    self.entries = own;
                     // Read late: what was added since is newer.
                     found.retain(|e| !(T::ONCE && self.entries.iter().any(|here| here.same(e))));
                     self.put(found, now);
+                    if !brought.is_empty() {
+                        self.prune(now);
+                        self.bring(brought, now);
+                    }
                     changed = !self.entries.iter().map(T::at).eq(said);
                 }
                 Err(_) => {
@@ -161,6 +200,7 @@ impl<T: Entry> Recent<T> {
             }
         }
         self.unread = false;
+        self.brought.clear();
         Ok(changed)
     }
 
@@ -168,10 +208,10 @@ impl<T: Entry> Recent<T> {
     /// entry from another that says the same.
     fn not_here(&self, mut found: Vec<T>, now: Timestamp) -> Vec<T> {
         found.sort_by_key(|e| Reverse(e.at()));
+        let room = MOST.saturating_sub(self.entries.len());
         let mut new: Vec<T> = Vec::new();
         for e in found {
-            // The rest are older than all that can stay.
-            if new.len() == MOST {
+            if new.len() == room {
                 break;
             }
             // A time ahead of the clock says nothing: the entry got another when it was brought before.

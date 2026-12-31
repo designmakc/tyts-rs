@@ -11,6 +11,7 @@ use tyts_core::Settings;
 use tyts_platform::{Rect, Screen, float_over, screens};
 
 use crate::dictation::{Phase, Trouble};
+use crate::place::{Place, screen_of};
 use crate::window::{self, say};
 use crate::{BadgeFace, BadgeWindow};
 
@@ -22,9 +23,11 @@ pub const TICK: Duration = Duration::from_millis(50);
 /// The last 3 seconds.
 const WAVE: usize = 60;
 /// In points, as in ui/badge.slint.
-const SIZE: (f64, f64) = (360.0, 44.0);
+pub const SIZE: (f64, f64) = (360.0, 44.0);
 /// Above the bottom of the screen's free part.
-const GAP: f64 = 12.0;
+pub const GAP: f64 = 12.0;
+/// Where a window begins that stands over the badge.
+pub const ABOVE: f64 = GAP + SIZE.1 + GAP;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Face {
@@ -130,29 +133,50 @@ enum Stands {
 }
 
 thread_local! {
-    /// The window being made is this one: the settings window must take the keyboard, this must not.
-    static MAKING: Cell<bool> = const { Cell::new(false) };
+    /// The window being made. None: the settings window, which is as any other.
+    static MAKING: Cell<Option<Making>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Making {
+    /// Whether it may take the keyboard.
+    active: bool,
+}
+
+fn making<A>(what: Making, make: impl FnOnce() -> A) -> A {
+    MAKING.set(Some(what));
+    let made = make();
+    MAKING.set(None);
+    made
+}
+
+/// Makes a window that has no button on the taskbar.
+pub fn without_a_button<A>(make: impl FnOnce() -> A) -> A {
+    making(Making { active: true }, make)
+}
+
+/// Makes a window that has no button on the taskbar either, and does not take the keyboard when it is shown.
+pub fn without_the_keyboard<A>(make: impl FnOnce() -> A) -> A {
+    making(Making { active: false }, make)
 }
 
 /// For each window of Tyts's before it is made.
 pub fn attributes(window: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    if !MAKING.get() {
+    let Some(Making { active }) = MAKING.get() else {
         return window;
-    }
+    };
     #[cfg(windows)]
     let window = {
         use winit::platform::windows::WindowAttributesExtWindows;
         window.with_skip_taskbar(true)
     };
-    window.with_active(false)
+    window.with_active(active)
 }
 
 impl Strip {
     /// Not on the screen yet: the system gives a window its place only a moment later.
     pub fn new() -> Result<Strip, PlatformError> {
-        MAKING.set(true);
-        let ui = BadgeWindow::new();
-        MAKING.set(false);
+        let ui = without_the_keyboard(BadgeWindow::new);
         Ok(Strip {
             ui: ui?,
             stands: Stands::NotYet,
@@ -168,7 +192,7 @@ impl Strip {
         // Made while the phrase is too short to be seen, to be ready when it is not.
         if strip.is_none() && (wanted || face.is_some()) {
             *strip = Strip::new()
-                .inspect_err(|e| eprintln!("tyts: the badge did not open: {e}"))
+                .inspect_err(|e| tyts_core::log!("the badge did not open: {e}"))
                 .ok();
         }
     }
@@ -211,7 +235,7 @@ impl Strip {
         }
         let window = self.ui.window();
         window.with_winit_window(|w| {
-            if let Some(place) = place(front(), &screens(), SIZE) {
+            if let Some(place) = place(front(), &screens(), SIZE, GAP) {
                 w.set_outer_position(place.for_winit());
             }
             // In this order: on a Mac `float_over` puts it higher still. Slint's `always-on-top`
@@ -220,7 +244,7 @@ impl Strip {
             float_over(w);
         });
         if let Err(e) = self.ui.show() {
-            eprintln!("tyts: the badge did not open: {e}");
+            tyts_core::log!("the badge did not open: {e}");
         }
         self.stands = Stands::Shown;
         true
@@ -229,7 +253,7 @@ impl Strip {
     /// `set`: whether the system lets clicks go to what is under it.
     fn lets_clicks_through(&mut self, set: Result<(), impl std::fmt::Display>) -> bool {
         if let Err(e) = set {
-            eprintln!("tyts: no badge, it would take clicks: {e}");
+            tyts_core::log!("no badge, it would take clicks: {e}");
             self.stands = Stands::Refused;
             return false;
         }
@@ -253,56 +277,23 @@ fn phrase_of(why: Trouble) -> &'static str {
         Trouble::NotTyped => "trouble.notTyped",
         Trouble::NotKept => "trouble.notKept",
         Trouble::NoModel => "trouble.noModel",
-    }
-}
-
-/// The top left corner, in pixels, and the scale of the screen it is on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
-    x: i32,
-    y: i32,
-    scale: f64,
-}
-
-impl Place {
-    /// On a Mac winit divides pixels by the scale of the screen the window is on now, not of this one.
-    fn for_winit(self) -> winit::dpi::Position {
-        use winit::dpi::{LogicalPosition, PhysicalPosition};
-        if cfg!(target_os = "macos") {
-            let points = |pixels: i32| f64::from(pixels) / self.scale;
-            LogicalPosition::new(points(self.x), points(self.y)).into()
-        } else {
-            PhysicalPosition::new(self.x, self.y).into()
-        }
+        Trouble::NothingSelected => "card.nothingSelected",
+        Trouble::Moved => "card.notReplaced",
     }
 }
 
 /// At the bottom centre of the screen that shows most of `front`, else of the first, the main one.
-/// `size` in points. None: there is no screen.
-fn place(front: Option<Rect>, screens: &[Screen], size: (f64, f64)) -> Option<Place> {
-    let shown = |s: &Screen| front.map_or(0, |f| shared(f, s.bounds));
-    let mut on = screens.first()?;
-    for screen in screens {
-        if shown(screen) > shown(on) {
-            on = screen;
-        }
-    }
+/// `size`, and `gap` under it, in points. None: there is no screen.
+pub fn place(front: Option<Rect>, screens: &[Screen], size: (f64, f64), gap: f64) -> Option<Place> {
+    let on = screen_of(front, screens)?;
     let pixels = |points: f64| (points * on.scale).round() as i32;
-    let (width, height, gap) = (pixels(size.0), pixels(size.1), pixels(GAP));
+    let (width, height, gap) = (pixels(size.0), pixels(size.1), pixels(gap));
     let work = on.work;
     Some(Place {
         x: work.x + ((work.width - width) / 2).max(0),
         y: work.y + (work.height - gap - height).max(0),
         scale: on.scale,
     })
-}
-
-fn shared(a: Rect, b: Rect) -> i64 {
-    let along = |from: i32, size: i32, other: i32, other_size: i32| {
-        let end = (i64::from(from) + i64::from(size)).min(i64::from(other) + i64::from(other_size));
-        (end - i64::from(from.max(other))).max(0)
-    };
-    along(a.x, a.width, b.x, b.width) * along(a.y, a.height, b.y, b.height)
 }
 
 fn clock(past: Duration) -> String {
@@ -313,16 +304,8 @@ fn clock(past: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::tests::rect;
     use tyts_core::{Lang, Theme};
-
-    const fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
 
     const fn screen(bounds: Rect, work: Rect, scale: f64) -> Screen {
         Screen {
@@ -341,7 +324,7 @@ mod tests {
     const LEFT: (i32, i32) = (-820, 924);
 
     fn at(front: Option<Rect>, screens: &[Screen], size: (f64, f64)) -> (i32, i32) {
-        let place = place(front, screens, size).unwrap();
+        let place = place(front, screens, size, GAP).unwrap();
         (place.x, place.y)
     }
 
@@ -362,7 +345,7 @@ mod tests {
     #[test]
     fn its_size_and_gap_grow_with_the_screen_s_scale() {
         let retina = [screen(rect(0, 0, 2880, 1800), rect(0, 50, 2880, 1650), 2.0)];
-        let found = place(None, &retina, (360.0, 44.0));
+        let found = place(None, &retina, (360.0, 44.0), GAP);
         let (x, y) = ((2880 - 720) / 2, 1700 - 24 - 88);
         assert_eq!(found, Some(Place { x, y, scale: 2.0 }));
     }
@@ -371,7 +354,7 @@ mod tests {
     fn it_never_begins_outside_a_screen_too_small_for_it() {
         let small = [screen(rect(50, 60, 300, 40), rect(50, 60, 300, 40), 1.0)];
         assert_eq!(at(None, &small, (360.0, 44.0)), (50, 60));
-        assert_eq!(place(None, &[], (360.0, 44.0)), None);
+        assert_eq!(place(None, &[], (360.0, 44.0), GAP), None);
     }
 
     const MS: Duration = Duration::from_millis(1);
@@ -511,7 +494,7 @@ mod tests {
         assert_eq!(clock(600), "10:00");
     }
 
-    const TROUBLES: [Trouble; 7] = [
+    const TROUBLES: [Trouble; 9] = [
         Trouble::NoMicrophone,
         Trouble::MicrophoneDenied,
         Trouble::MicrophoneSilent,
@@ -519,6 +502,8 @@ mod tests {
         Trouble::NotTyped,
         Trouble::NotKept,
         Trouble::NoModel,
+        Trouble::NothingSelected,
+        Trouble::Moved,
     ];
 
     /// Every face in every language and theme, with a name for its picture.
@@ -562,7 +547,7 @@ mod tests {
             assert!(strip.ui.get_fits(), "{name}");
             looks += 1;
         });
-        assert_eq!(looks, 10 * 3 * 2);
+        assert_eq!(looks, 12 * 3 * 2);
     }
 
     #[test]

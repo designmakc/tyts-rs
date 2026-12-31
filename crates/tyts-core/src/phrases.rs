@@ -35,6 +35,11 @@ pub fn keys() -> impl Iterator<Item = &'static str> {
 phrases! {
     "app.name" { en: "Tyts", uk: "Тиць", ru: "Тиць" }
     "app.running" { en: "Tyts is already running", uk: "Тиць уже запущений", ru: "Тиць уже запущен" }
+    "app.quitLoses" {
+        en: "Not everything is saved yet. Quit again, and the rest will be lost.",
+        uk: "Ще не все збережено. Якщо вийти ще раз, решта пропаде.",
+        ru: "Ещё не всё сохранено. Если выйти ещё раз, остальное пропадёт."
+    }
     "common.cancel" { en: "Cancel", uk: "Скасувати", ru: "Отмена" }
     "common.close" { en: "Close", uk: "Закрити", ru: "Закрыть" }
     "common.copy" { en: "Copy", uk: "Копіювати", ru: "Копировать" }
@@ -60,6 +65,31 @@ phrases! {
     "settings.themeSystem" { en: "As the system", uk: "Як у системі", ru: "Как в системе" }
     "settings.themeLight" { en: "Light", uk: "Світла", ru: "Светлая" }
     "settings.themeDark" { en: "Dark", uk: "Темна", ru: "Тёмная" }
+    "settings.atLogin" {
+        en: "Open at login",
+        uk: "Запускати під час входу в систему",
+        ru: "Запускать при входе в систему"
+    }
+    "settings.atLoginOff" {
+        en: "Turned off in Windows. Turn it on here to allow it again.",
+        uk: "Вимкнено у Windows. Увімкніть тут, щоб знову дозволити.",
+        ru: "Выключено в Windows. Включите здесь, чтобы снова разрешить."
+    }
+    "settings.atLoginOffMac" {
+        en: "Turned off in macOS. Allow Tyts there: System Settings → General → Login Items.",
+        uk: "Вимкнено в macOS. Дозвольте Тиць там: Системні параметри → Загальні → Автозапуск.",
+        ru: "Выключено в macOS. Разрешите Тиць там: Системные настройки → Основные → Объекты входа."
+    }
+    "settings.atLoginUnknown" {
+        en: "Not available: Tyts is not installed, or the system does not answer.",
+        uk: "Недоступно: Тиць не встановлено або система не відповідає.",
+        ru: "Недоступно: Тиць не установлен или система не отвечает."
+    }
+    "settings.atLoginFailed" {
+        en: "The system did not let this be changed. Try again.",
+        uk: "Система не дала це змінити. Спробуйте ще раз.",
+        ru: "Система не дала это изменить. Попробуйте ещё раз."
+    }
     "settings.saveFailed" {
         en: "The settings could not be saved. The change works until Tyts quits.",
         uk: "Не вдалося зберегти налаштування. Зміна діє, доки ви не закриєте Тиць.",
@@ -187,12 +217,6 @@ phrases! {
         uk: "Старий Тиць теж працює. Приберіть у ньому клавішу диктування, інакше фразу можуть надрукувати обидва.",
         ru: "Старый Тиць тоже работает. Уберите в нём клавишу диктовки, иначе фразу могут напечатать оба."
     }
-    "dictate.takeOld" {
-        en: "Take the words from the old Tyts: {count}",
-        uk: "Взяти слова зі старого Тиць: {count}",
-        ru: "Взять слова из старого Тиць: {count}"
-    }
-    "dictate.takenOld" { en: "Added: {count}", uk: "Додано: {count}", ru: "Добавлено: {count}" }
 
     "dictate.phrases" { en: "Phrases", uk: "Фрази", ru: "Фразы" }
     "dictate.recentEmpty" {
@@ -405,7 +429,11 @@ phrases! {
         ru: "Пока нет. Добавьте программу, в которой Тиць не будет трогать раскладку."
     }
     "layout.addProgram" { en: "Add a program", uk: "Додати програму", ru: "Добавить программу" }
-    "layout.addProgramNote" { en: "one that is running now", uk: "одну із запущених зараз", ru: "одну из запущенных сейчас" }
+    "layout.addProgramNote" {
+        en: "one that was in front lately",
+        uk: "одну з тих, що нещодавно були спереду",
+        ru: "одну из тех, что недавно были впереди"
+    }
     "layout.pickProgram" { en: "Pick a program", uk: "Виберіть програму", ru: "Выберите программу" }
     "layout.remove" { en: "Remove", uk: "Видалити", ru: "Удалить" }
 
@@ -479,25 +507,15 @@ phrases! {
         ru: "Не удалось сохранить выученные слова. Тиць попробует ещё раз."
     }
 
-    "layout.oldFixes" {
-        en: "The old Tyts fixes words by itself too. Turn that off in one of the two, or words get fixed twice.",
-        uk: "Старий Тиць теж виправляє слова сам. Вимкніть це в одній із двох програм, інакше слова виправлятимуться двічі.",
-        ru: "Старый Тиць тоже исправляет слова сам. Отключите это в одной из двух программ, иначе слова будут исправляться дважды."
-    }
-    "layout.takeOld" {
-        en: "Take from the old Tyts: words {words}, programs {programs}",
-        uk: "Взяти зі старого Тиць: слів {words}, програм {programs}",
-        ru: "Взять из старого Тиць: слов {words}, программ {programs}"
-    }
-    "layout.takenOld" {
-        en: "Added: words {words}, programs {programs}",
-        uk: "Додано: слів {words}, програм {programs}",
-        ru: "Добавлено: слов {words}, программ {programs}"
-    }
     "layout.fixingStopped" {
         en: "Fixing words is off until Tyts is started again: something went wrong in it. Your keys work as usual.",
         uk: "Виправлення слів вимкнено до перезапуску Тиць: у ньому стався збій. Клавіші працюють як звичайно.",
         ru: "Исправление слов выключено до перезапуска Тиць: в нём случился сбой. Клавиши работают как обычно."
+    }
+    "layout.keysLost" {
+        en: "A few of your key presses did not reach the program: the system did not let Tyts press them. Look at what you typed last.",
+        uk: "Кілька ваших натискань не дійшли до програми: система не дала Тиць їх натиснути. Перевірте набране останнім.",
+        ru: "Несколько ваших нажатий не дошли до программы: система не дала Тиць их нажать. Проверьте набранное последним."
     }
     "layout.fixingPaused" {
         en: "Fixing words is paused: typing got stuck. It comes back by itself. Your keys work as usual.",
@@ -565,6 +583,11 @@ phrases! {
         uk: "Вставити замість виділеного (Enter)",
         ru: "Вставить вместо выделенного (Enter)"
     }
+    "card.pasteHere" {
+        en: "Paste at the cursor (Enter)",
+        uk: "Вставити біля курсора (Enter)",
+        ru: "Вставить у курсора (Enter)"
+    }
     "card.pasteLater" {
         en: "Pastes once the translation is in (Enter)",
         uk: "Вставиться, щойно надійде переклад (Enter)",
@@ -608,10 +631,20 @@ phrases! {
         uk: "Відкрилося інше вікно, тому текст лишено як є.",
         ru: "Открылось другое окно, поэтому текст оставлен как есть."
     }
+    "card.notTaken" {
+        en: "The program did not take the text. Look there before you paste it again.",
+        uk: "Програма не взяла текст. Гляньте в неї, перш ніж вставляти ще раз.",
+        ru: "Программа не взяла текст. Посмотрите в неё, прежде чем вставлять ещё раз."
+    }
     "card.readingScreen" {
         en: "Reading the text on the screen…",
         uk: "Читаю текст на екрані…",
         ru: "Читаю текст на экране…"
+    }
+    "card.readingFirst" {
+        en: "The first time this can take up to two minutes.",
+        uk: "Першого разу це може тривати до двох хвилин.",
+        ru: "В первый раз это может занять до двух минут."
     }
     "card.noText" { en: "No text here", uk: "Тут немає тексту", ru: "Здесь нет текста" }
     "card.noTextNote" {
@@ -691,6 +724,11 @@ phrases! {
         uk: "обведіть текст рамкою; він читається на цьому комп’ютері",
         ru: "обведите текст рамкой; он читается на этом компьютере"
     }
+    "translate.piecesKept" {
+        en: "Windows may also keep each piece you draw a box around as a picture in its Screenshots folder. That is turned off in the settings of the Snipping Tool.",
+        uk: "Windows може ще й зберігати кожен обведений фрагмент як картинку в теці «Знімки екрана». Це вимикається в параметрах програми «Ножиці».",
+        ru: "Windows может ещё и сохранять каждый обведённый фрагмент как картинку в папке «Снимки экрана». Это отключается в параметрах программы «Ножницы»."
+    }
     "translate.own" { en: "Your own text", uk: "Свій текст", ru: "Свой текст" }
     "translate.typeKey" {
         en: "Type a text to translate",
@@ -723,16 +761,6 @@ phrases! {
         en: "no offline translator for this language yet",
         uk: "для цієї мови ще немає офлайн-перекладача",
         ru: "для этого языка пока нет офлайн-переводчика"
-    }
-    "translate.takeOld" {
-        en: "Take from the old Tyts, without a download",
-        uk: "Взяти зі старого Тиць, без завантаження",
-        ru: "Взять из старого Тиць, без скачивания"
-    }
-    "translate.takeOldFailed" {
-        en: "The old Tyts’s translator does not fit. Download it instead.",
-        uk: "Перекладач старого Тиць не підходить. Завантажте його.",
-        ru: "Переводчик старого Тиць не подходит. Скачайте его."
     }
     "translate.remove" {
         en: "Delete the translator, {size} MB",
@@ -804,6 +832,56 @@ phrases! {
     "nav.calls" { en: "Calls", uk: "Дзвінки", ru: "Созвоны" }
     "keys.useCall" { en: "recording a call", uk: "запис дзвінка", ru: "запись созвона" }
     "call.title" { en: "Call {when}", uk: "Дзвінок {when}", ru: "Созвон {when}" }
+    "note.title" { en: "Note {when}", uk: "Нотатка {when}", ru: "Заметка {when}" }
+    "note.record" { en: "Record a note", uk: "Записати нотатку", ru: "Записать заметку" }
+    "note.panel" { en: "Note", uk: "Нотатка", ru: "Заметка" }
+    "note.stop" { en: "Stop recording the note", uk: "Зупинити запис нотатки", ru: "Остановить запись заметки" }
+    "note.finish" { en: "Stop and transcribe", uk: "Зупинити і розшифрувати", ru: "Остановить и расшифровать" }
+    "note.level" { en: "Loudness", uk: "Гучність", ru: "Громкость" }
+    "note.dropAsk" {
+        en: "Delete what has been recorded for good?",
+        uk: "Видалити записане назавжди?",
+        ru: "Удалить записанное навсегда?"
+    }
+    "note.noMic" {
+        en: "Microphone unavailable: the note is not recorded",
+        uk: "Мікрофон недоступний: нотатка не записується",
+        ru: "Микрофон недоступен: заметка не записывается"
+    }
+    "note.micLost" {
+        en: "The microphone is gone. The recording is stopped and saved.",
+        uk: "Мікрофон зник. Запис зупинено і збережено.",
+        ru: "Микрофон пропал. Запись остановлена и сохранена."
+    }
+    "files.pick" { en: "Choose a file", uk: "Вибрати файл", ru: "Выбрать файл" }
+    "files.reading" { en: "Reading: {percent}%", uk: "Читаю: {percent}%", ru: "Читаю: {percent}%" }
+    "files.drop" { en: "Drop to transcribe", uk: "Відпустіть, щоб розшифрувати", ru: "Отпустите, чтобы расшифровать" }
+    "files.noSound" { en: "There is no sound in the file", uk: "У файлі немає звуку", ru: "В файле нет звука" }
+    "files.unknown" {
+        en: "Tyts cannot read this file. Convert it to MP3, M4A or MP4 and try again.",
+        uk: "Тиць не читає такий файл. Перетворіть його на MP3, M4A або MP4 і спробуйте ще раз.",
+        ru: "Тиць не читает такой файл. Преобразуйте его в MP3, M4A или MP4 и попробуйте ещё раз."
+    }
+    "files.noDecoder" {
+        en: "Tyts cannot read this kind of sound. Convert the file to MP3 or M4A (stereo) and try again.",
+        uk: "Тиць не читає звук такого виду. Перетворіть файл на MP3 або M4A (стерео) і спробуйте ще раз.",
+        ru: "Тиць не читает звук такого вида. Преобразуйте файл в MP3 или M4A (стерео) и попробуйте ещё раз."
+    }
+    "files.noSpace" {
+        en: "Not enough space on the disk: {size} must be free",
+        uk: "Замало місця на диску: має бути вільно {size}",
+        ru: "Мало места на диске: должно быть свободно {size}"
+    }
+    "files.notRead" {
+        en: "The file could not be opened or saved",
+        uk: "Не вдалося відкрити або зберегти файл",
+        ru: "Не удалось открыть или сохранить файл"
+    }
+    "calls.breaksOff" {
+        en: "The file breaks off: transcribed up to {time}",
+        uk: "Файл обривається, розшифровано до {time}",
+        ru: "Файл обрывается, расшифровано до {time}"
+    }
     "call.record" { en: "Record a call", uk: "Записати дзвінок", ru: "Записать созвон" }
     "call.stop" { en: "Stop recording the call", uk: "Зупинити запис дзвінка", ru: "Остановить запись созвона" }
     "call.recordNote" {
@@ -865,6 +943,22 @@ phrases! {
         uk: "На диску скінчилося місце. Запис зупинено і збережено.",
         ru: "На диске кончилось место. Запись остановлена и сохранена."
     }
+    "call.spaceWanted" { en: "500 MB", uk: "500 МБ", ru: "500 МБ" }
+    "call.sourcesLost" {
+        en: "The microphone and the computer’s sound are gone. The recording is stopped and saved.",
+        uk: "Мікрофон і звук комп’ютера зникли. Запис зупинено і збережено.",
+        ru: "Микрофон и звук компьютера пропали. Запись остановлена и сохранена."
+    }
+    "call.diskFailed" {
+        en: "The recording could not be written to the disk. What is already written is kept.",
+        uk: "Не вдалося записати на диск. Те, що вже записано, збережеться.",
+        ru: "Не удалось записать на диск. То, что уже записано, сохранится."
+    }
+    "call.untold" {
+        en: "Tyts could not show that a recording goes on, so it does not record. What was already recorded is saved.",
+        uk: "Тиць не зміг показати, що йде запис, тому не записує. Те, що вже було записано, збережено.",
+        ru: "Тиць не смог показать, что идёт запись, поэтому не записывает. То, что уже было записано, сохранено."
+    }
     "call.consentAsk" {
         en: "Many countries require the other people’s consent to record a call",
         uk: "У багатьох країнах на запис потрібна згода співрозмовників",
@@ -883,9 +977,9 @@ phrases! {
         ru: "Я записываю этот звонок, чтобы потом сделать заметки. Запись остаётся на моём компьютере. Скажите, если вы против."
     }
     "call.quitAsk" {
-        en: "A call is being recorded. Stop and save it?",
-        uk: "Іде запис дзвінка. Зупинити і зберегти?",
-        ru: "Идёт запись созвона. Остановить и сохранить?"
+        en: "A recording goes on. Stop and save it?",
+        uk: "Іде запис. Зупинити і зберегти?",
+        ru: "Идёт запись. Остановить и сохранить?"
     }
     "call.quitStop" { en: "Stop and save", uk: "Зупинити і зберегти", ru: "Остановить и сохранить" }
     "call.screenAsk" {
@@ -928,9 +1022,9 @@ phrases! {
     "calls.nothing" { en: "Nothing found.", uk: "Нічого не знайдено.", ru: "Ничего не найдено." }
     "calls.empty" { en: "Your calls will be here", uk: "Тут будуть ваші дзвінки", ru: "Здесь будут ваши созвоны" }
     "calls.emptyNote" {
-        en: "Record a call, and its text comes when it ends.",
-        uk: "Запишіть дзвінок, і після нього з’явиться текст.",
-        ru: "Запишите созвон, и после него появится текст."
+        en: "Record a call or a note, or drop a file here: its text comes after.",
+        uk: "Запишіть дзвінок чи нотатку або перетягніть сюди файл: потім з’явиться текст.",
+        ru: "Запишите созвон или заметку либо перетащите сюда файл: потом появится текст."
     }
     "calls.recording" { en: "Recording", uk: "Запис", ru: "Запись" }
     "calls.waiting" { en: "Waiting its turn", uk: "Чекає черги", ru: "Ждёт очереди" }
@@ -1008,8 +1102,39 @@ phrases! {
     }
     "calls.notDeleted" { en: "Could not delete it", uk: "Не вдалося видалити", ru: "Не удалось удалить" }
     "calls.keep" { en: "Keep", uk: "Залишити", ru: "Оставить" }
+    "calls.back" { en: "All calls", uk: "Усі дзвінки", ru: "Все созвоны" }
+    "calls.settings" { en: "Recording settings", uk: "Параметри запису", ru: "Настройки записи" }
+    "calls.more" { en: "More", uk: "Ще", ru: "Ещё" }
+    "calls.place" { en: "Place in the recording", uk: "Місце в записі", ru: "Место в записи" }
+    "calls.playLater" {
+        en: "You can listen when the recording ends",
+        uk: "Послухати можна буде, коли закінчиться запис",
+        ru: "Послушать можно будет, когда закончится запись"
+    }
+    "calls.notPlayed" { en: "The sound did not start", uk: "Звук не ввімкнувся", ru: "Звук не включился" }
+    "calls.megabytes" { en: "{size} MB", uk: "{size} МБ", ru: "{size} МБ" }
+    "calls.unsaved" { en: "Has unsaved edits", uk: "Є незбережені правки", ru: "Есть несохранённые правки" }
+    "calls.deleting" {
+        en: "The call is being deleted.",
+        uk: "Дзвінок видаляється.",
+        ru: "Созвон удаляется."
+    }
+    "calls.againLocked" {
+        en: "The lines cannot be edited until the call is transcribed again.",
+        uk: "Репліки не можна правити, доки дзвінок не розшифровано заново.",
+        ru: "Реплики нельзя править, пока созвон не расшифрован заново."
+    }
+    "calls.notCopiedUnsaved" {
+        en: "Your edits could not be saved, so nothing was copied.",
+        uk: "Правки не вдалося зберегти, тому нічого не скопійовано.",
+        ru: "Правки не удалось сохранить, поэтому ничего не скопировано."
+    }
+    "calls.notExportedUnsaved" {
+        en: "Your edits could not be saved, so no file was made.",
+        uk: "Правки не вдалося зберегти, тому файл не створено.",
+        ru: "Правки не удалось сохранить, поэтому файл не создан."
+    }
 
-    "nav.about" { en: "About", uk: "Про програму", ru: "О программе" }
     "about.version" { en: "Version {version}", uk: "Версія {version}", ru: "Версия {version}" }
     "about.local" {
         en: "Everything works on this computer: no cloud and no account.",
@@ -1066,6 +1191,102 @@ phrases! {
         en: "The log is there, to look at yourself",
         uk: "Там лежить журнал, його можна переглянути самостійно",
         ru: "Там лежит журнал, его можно посмотреть самостоятельно"
+    }
+
+    "backup.title" { en: "Backup", uk: "Резервна копія", ru: "Резервная копия" }
+    "backup.note" {
+        en: "The settings, your words, what Tyts learned from your typing, and the phrases and translations of the last 30 days, in one file. Calls and models are not in it.",
+        uk: "Налаштування, ваші слова, вивчене з вашого набору, а також фрази й переклади за останні 30 днів — в одному файлі. Дзвінків і моделей у ньому немає.",
+        ru: "Настройки, ваши слова, выученное по вашему набору, а также фразы и переводы за последние 30 дней — в одном файле. Созвонов и моделей в нём нет."
+    }
+    "backup.private" {
+        en: "Your texts are in the file as they are, so keep it where only you can open it.",
+        uk: "Ваші тексти лежать у файлі як є, тож зберігайте його там, де його відкриєте лише ви.",
+        ru: "Ваши тексты лежат в файле как есть, поэтому храните его там, где его откроете только вы."
+    }
+    "backup.save" { en: "Save a backup…", uk: "Зберегти копію…", ru: "Сохранить копию…" }
+    "backup.saved" { en: "Saved: {file}", uk: "Збережено: {file}", ru: "Сохранено: {file}" }
+    "backup.saveFailed" {
+        en: "The backup could not be saved. Try another folder.",
+        uk: "Не вдалося зберегти копію. Спробуйте іншу папку.",
+        ru: "Не удалось сохранить копию. Попробуйте другую папку."
+    }
+    "backup.tooLarge" {
+        en: "There is too much for one backup, so it was not saved. Clear the phrases or the translations and try again.",
+        uk: "Для однієї копії забагато даних, тому її не збережено. Очистьте фрази або переклади та спробуйте ще раз.",
+        ru: "Для одной копии слишком много данных, поэтому она не сохранена. Очистите фразы или переводы и попробуйте ещё раз."
+    }
+    "backup.open" { en: "Restore from a backup…", uk: "Відновити з копії…", ru: "Восстановить из копии…" }
+    "backup.file" { en: "Tyts backup", uk: "Резервна копія Тиць", ru: "Резервная копия Тиць" }
+    "backup.ask" { en: "Restore from this backup?", uk: "Відновити з цієї копії?", ru: "Восстановить из этой копии?" }
+    "backup.holds" {
+        en: "In it besides the settings: learned words {learned}, phrases {phrases}, translations {translations}",
+        uk: "У ній, крім налаштувань: вивчених слів {learned}, фраз {phrases}, перекладів {translations}",
+        ru: "В ней, кроме настроек: выученных слов {learned}, фраз {phrases}, переводов {translations}"
+    }
+    "backup.askNote" {
+        en: "The settings become those of the backup; the ones you have now stay in a file beside them. Words, phrases and translations are added to yours.",
+        uk: "Налаштування стануть такими, як у копії; нинішні залишаться у файлі поруч. Слова, фрази й переклади буде додано до ваших.",
+        ru: "Настройки станут такими, как в копии; нынешние останутся в файле рядом. Слова, фразы и переводы добавятся к вашим."
+    }
+    "backup.restore" { en: "Restore", uk: "Відновити", ru: "Восстановить" }
+    "backup.restored" {
+        en: "Restored. Added: learned words {learned}, phrases {phrases}, translations {translations}",
+        uk: "Відновлено. Додано: вивчених слів {learned}, фраз {phrases}, перекладів {translations}",
+        ru: "Восстановлено. Добавлено: выученных слов {learned}, фраз {phrases}, переводов {translations}"
+    }
+    "backup.unreadable" {
+        en: "The file could not be read. Nothing was changed.",
+        uk: "Не вдалося прочитати файл. Нічого не змінено.",
+        ru: "Не удалось прочитать файл. Ничего не изменено."
+    }
+    "backup.broken" {
+        en: "The file is damaged. Nothing was changed.",
+        uk: "Файл пошкоджено. Нічого не змінено.",
+        ru: "Файл повреждён. Ничего не изменено."
+    }
+    "backup.notBackup" {
+        en: "This is not a backup of this Tyts. Nothing was changed.",
+        uk: "Це не резервна копія цього Тиць. Нічого не змінено.",
+        ru: "Это не резервная копия этого Тиць. Ничего не изменено."
+    }
+    "backup.newer" {
+        en: "A newer Tyts made this backup. Update Tyts and try again; nothing was changed.",
+        uk: "Цю копію зробив новіший Тиць. Оновіть Тиць і спробуйте ще раз; нічого не змінено.",
+        ru: "Эту копию сделал более новый Тиць. Обновите Тиць и попробуйте ещё раз; ничего не изменено."
+    }
+    "settings.notKept" {
+        en: "The settings you have now could not be put aside, so nothing was changed.",
+        uk: "Не вдалося зберегти поруч нинішні налаштування, тому нічого не змінено.",
+        ru: "Не удалось сохранить рядом нынешние настройки, поэтому ничего не изменено."
+    }
+    "settings.notReplaced" {
+        en: "The files could not be written, so everything stays as it was.",
+        uk: "Не вдалося записати файли, тому все лишилося, як було.",
+        ru: "Не удалось записать файлы, поэтому всё осталось как было."
+    }
+    "settings.partly" {
+        en: "Not everything was replaced, and it could not all be put back. The settings you had are here: {file}",
+        uk: "Замінено не все, і повернути все назад не вдалося. Попередні налаштування тут: {file}",
+        ru: "Заменилось не всё, и вернуть всё назад не удалось. Прежние настройки здесь: {file}"
+    }
+    "reset.title" { en: "Reset the settings", uk: "Скинути налаштування", ru: "Сбросить настройки" }
+    "reset.note" {
+        en: "Keys, switches and the lists of programs go back to how they came. Your languages, words, phrases, translations and calls stay.",
+        uk: "Клавіші, перемикачі та списки програм повернуться до початкових. Ваші мови, слова, фрази, переклади й дзвінки залишаться.",
+        ru: "Клавиши, переключатели и списки программ вернутся к исходным. Ваши языки, слова, фразы, переводы и созвоны останутся."
+    }
+    "reset.ask" { en: "Reset all settings?", uk: "Скинути всі налаштування?", ru: "Сбросить все настройки?" }
+    "reset.askNote" {
+        en: "The settings you have now stay in a file beside the new ones.",
+        uk: "Нинішні налаштування залишаться у файлі поруч із новими.",
+        ru: "Нынешние настройки останутся в файле рядом с новыми."
+    }
+    "reset.do" { en: "Reset", uk: "Скинути", ru: "Сбросить" }
+    "reset.done" {
+        en: "Done: the settings are as they came.",
+        uk: "Готово: налаштування знову початкові.",
+        ru: "Готово: настройки снова исходные."
     }
 }
 
@@ -1183,15 +1404,7 @@ mod tests {
         ] {
             assert!(phrase(key, Lang::En).is_some(), "{key}");
         }
-        for (key, slot) in [
-            ("dictate.rememberPair", "right"),
-            ("dictate.takeOld", "count"),
-        ] {
-            assert!(
-                phrase(key, Lang::En).is_some_and(|t| slots(t).contains(&slot)),
-                "{key}"
-            );
-        }
+        assert!(slots(phrase("dictate.rememberPair", Lang::En).unwrap()).contains(&"right"));
     }
 
     #[test]
@@ -1256,10 +1469,8 @@ mod tests {
             "layout.learningBroken",
             "layout.learningUnreadable",
             "layout.learningNotSaved",
-            "layout.oldFixes",
-            "layout.takeOld",
-            "layout.takenOld",
             "layout.fixingStopped",
+            "layout.keysLost",
             "layout.fixingPaused",
         ] {
             assert!(phrase(key, Lang::En).is_some(), "{key}");
@@ -1269,8 +1480,6 @@ mod tests {
             ("layout.fixedInto", vec!["lang"]),
             ("layout.myWordNote", vec!["lang"]),
             ("keys.useLayout", vec!["layout"]),
-            ("layout.takeOld", vec!["programs", "words"]),
-            ("layout.takenOld", vec!["programs", "words"]),
             ("layout.learningBroken", vec!["file"]),
         ] {
             assert_eq!(slots(phrase(key, Lang::En).unwrap()), filled, "{key}");
@@ -1302,6 +1511,7 @@ mod tests {
             "card.expand",
             "card.restore",
             "card.pasteOver",
+            "card.pasteHere",
             "card.pasteLater",
             "card.translating",
             "card.translatedBy",
@@ -1311,7 +1521,9 @@ mod tests {
             "card.fromMozilla",
             "card.nothingSelected",
             "card.notReplaced",
+            "card.notTaken",
             "card.readingScreen",
+            "card.readingFirst",
             "card.noText",
             "card.noTextNote",
             "card.screenDenied",
@@ -1331,6 +1543,7 @@ mod tests {
             "translate.screen",
             "translate.screenKey",
             "translate.screenKeyNote",
+            "translate.piecesKept",
             "translate.own",
             "translate.typeKey",
             "translate.typeKeyNote",
@@ -1344,8 +1557,6 @@ mod tests {
             "translate.absentNote",
             "translate.downloadingNote",
             "translate.unsupportedNote",
-            "translate.takeOld",
-            "translate.takeOldFailed",
             "translate.removeFailed",
             "translate.try",
             "translate.tryNone",
@@ -1381,6 +1592,20 @@ mod tests {
         for key in [
             "nav.calls",
             "keys.useCall",
+            "note.record",
+            "note.panel",
+            "note.stop",
+            "note.finish",
+            "note.level",
+            "note.dropAsk",
+            "note.noMic",
+            "note.micLost",
+            "files.pick",
+            "files.drop",
+            "files.noSound",
+            "files.unknown",
+            "files.noDecoder",
+            "files.notRead",
             "call.record",
             "call.stop",
             "call.recordNote",
@@ -1400,6 +1625,10 @@ mod tests {
             "call.silent",
             "call.stillGoOn",
             "call.spaceOver",
+            "call.spaceWanted",
+            "call.sourcesLost",
+            "call.diskFailed",
+            "call.untold",
             "call.consentAsk",
             "call.consentDetail",
             "call.consentRecord",
@@ -1462,11 +1691,27 @@ mod tests {
             "calls.deleteSoundAsk",
             "calls.notDeleted",
             "calls.keep",
+            "calls.back",
+            "calls.settings",
+            "calls.more",
+            "calls.place",
+            "calls.playLater",
+            "calls.notPlayed",
+            "calls.unsaved",
+            "app.quitLoses",
+            "calls.deleting",
+            "calls.againLocked",
+            "calls.notCopiedUnsaved",
+            "calls.notExportedUnsaved",
         ] {
             assert_eq!(slots(phrase(key, Lang::En).expect(key)), [""; 0], "{key}");
         }
         for (key, filled) in [
             ("call.title", &["when"][..]),
+            ("note.title", &["when"][..]),
+            ("files.reading", &["percent"][..]),
+            ("files.noSpace", &["size"][..]),
+            ("calls.breaksOff", &["time"][..]),
             ("call.stillAsk", &["minutes", "time"][..]),
             ("call.noSpace", &["size"][..]),
             ("call.askNote", &["app"][..]),
@@ -1474,6 +1719,7 @@ mod tests {
             ("calls.skipped", &["count"][..]),
             ("calls.saved", &["file"][..]),
             ("calls.soundDeleted", &["size"][..]),
+            ("calls.megabytes", &["size"][..]),
         ] {
             assert_eq!(slots(phrase(key, Lang::En).expect(key)), filled, "{key}");
         }
@@ -1482,7 +1728,6 @@ mod tests {
     #[test]
     fn a_report_has_its_words() {
         for key in [
-            "nav.about",
             "about.local",
             "report.title",
             "report.what",
@@ -1507,6 +1752,61 @@ mod tests {
         }
         for (key, slot) in [("about.version", "version"), ("report.saved", "file")] {
             assert_eq!(slots(phrase(key, Lang::En).expect(key)), [slot], "{key}");
+        }
+    }
+
+    #[test]
+    fn opening_at_login_has_its_words() {
+        for key in [
+            "settings.atLogin",
+            "settings.atLoginOff",
+            "settings.atLoginOffMac",
+            "settings.atLoginUnknown",
+            "settings.atLoginFailed",
+        ] {
+            assert!(slots(phrase(key, Lang::En).expect(key)).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_backup_and_a_reset_have_their_words() {
+        for key in [
+            "backup.title",
+            "backup.note",
+            "backup.private",
+            "backup.save",
+            "backup.saveFailed",
+            "backup.tooLarge",
+            "backup.open",
+            "backup.file",
+            "backup.ask",
+            "backup.askNote",
+            "backup.restore",
+            "backup.unreadable",
+            "backup.broken",
+            "backup.notBackup",
+            "backup.newer",
+            "settings.notKept",
+            "settings.notReplaced",
+            "reset.title",
+            "reset.note",
+            "reset.ask",
+            "reset.askNote",
+            "reset.do",
+            "reset.done",
+        ] {
+            assert!(slots(phrase(key, Lang::En).expect(key)).is_empty(), "{key}");
+        }
+        for (key, filled) in [
+            ("backup.saved", &["file"][..]),
+            ("backup.holds", &["learned", "phrases", "translations"][..]),
+            (
+                "backup.restored",
+                &["learned", "phrases", "translations"][..],
+            ),
+            ("settings.partly", &["file"][..]),
+        ] {
+            assert_eq!(slots(phrase(key, Lang::En).expect(key)), filled, "{key}");
         }
     }
 }

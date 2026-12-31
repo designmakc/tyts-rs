@@ -127,6 +127,7 @@ fn a_recording_from_the_key_to_the_queue() {
     let wanted = started(&todo);
     assert_eq!((wanted.app, &wanted.title), (Some("Zoom"), &None));
     let starting = Panel {
+        kind: Kind::Call,
         stage: PanelStage::Starting,
         seconds: 0,
         live: false,
@@ -139,6 +140,7 @@ fn a_recording_from_the_key_to_the_queue() {
     assert_eq!(b.desk.recording(), Some(ID));
     b.wait(75);
     let recording = Panel {
+        kind: Kind::Call,
         stage: PanelStage::Recording,
         seconds: 75,
         live: true,
@@ -149,6 +151,7 @@ fn a_recording_from_the_key_to_the_queue() {
     assert_eq!(b.desk.toggle(None, b.now), [CallDo::Stop]);
     b.pass(2);
     let saving = Panel {
+        kind: Kind::Call,
         stage: PanelStage::Saving,
         seconds: 75,
         live: false,
@@ -205,6 +208,7 @@ fn the_time_stands_in_a_pause() {
     assert_eq!(b.desk.pause(b.now), []);
     assert_eq!(b.wait(3600), []);
     let paused = Panel {
+        kind: Kind::Call,
         stage: PanelStage::Paused,
         seconds: 10,
         live: false,
@@ -503,6 +507,75 @@ fn deleting_the_call_being_recorded_stops_it_first() {
 }
 
 #[test]
+fn a_note_begins_without_a_question_and_goes_into_the_queue() {
+    let mut b = new_person();
+    let todo = b.desk.note(b.now);
+    assert_eq!(todo.len(), 1);
+    let wanted = started(&todo);
+    assert!(wanted.kind == Kind::Note && wanted.app.is_none() && wanted.title.is_none());
+    b.began(None);
+    assert_eq!(
+        (b.panel().kind, b.stage()),
+        (Kind::Note, PanelStage::Recording)
+    );
+    b.told(Recorded::Level(0.3));
+    assert_eq!(b.desk.level(), 0.3);
+    b.desk.pause(b.now);
+    b.told(Recorded::Level(0.3));
+    assert_eq!(b.desk.level(), 0.0);
+    b.desk.resume(b.now);
+    // Of others there are none, so they are not missed.
+    for _ in 0..90 {
+        b.wait(1);
+        b.told(Recorded::Heard(Track::Microphone));
+    }
+    assert_eq!(b.note(), Note::Nothing);
+    b.told(Recorded::Level(0.3));
+    assert_eq!(b.desk.stop(b.now), [CallDo::Stop]);
+    assert_eq!(b.desk.level(), 0.0);
+    assert_eq!(b.saved(Why::Asked), [CallDo::Transcribe(ID.into())]);
+    // The consent is still to be reminded of.
+    b.desk.toggle(None, b.now);
+    assert_eq!(b.stage(), PanelStage::Consent);
+}
+
+#[test]
+fn a_note_and_a_call_are_not_recorded_at_once() {
+    let mut b = bench();
+    b.record();
+    assert_eq!(b.desk.note(b.now), []);
+    assert_eq!(b.panel().kind, Kind::Call);
+    b.desk.stop(b.now);
+    assert_eq!(b.desk.note(b.now), [], "it is being saved");
+    b.saved(Why::Asked);
+
+    b.mode(CallAuto::Record);
+    b.desk.note(b.now);
+    b.began(None);
+    let todo = b.look(&[user("zoom.us")], 60);
+    assert!(
+        !todo.iter().any(|d| matches!(d, CallDo::Start(_))),
+        "{todo:?}"
+    );
+    assert_eq!(b.panel().kind, Kind::Note);
+    // The key of the calls ends it and saves it.
+    assert_eq!(b.desk.toggle(None, b.now), [CallDo::Stop]);
+}
+
+#[test]
+fn a_note_left_alone_asks_and_stops_and_its_trouble_is_its_own() {
+    let mut b = bench();
+    b.desk.note(b.now);
+    b.began(None);
+    assert_eq!(b.wait(601), []);
+    assert!(matches!(b.note(), Note::StillThere { .. }));
+    assert_eq!(b.wait(60), [CallDo::Stop]);
+    b.saved(Why::SpaceOver);
+    let over = b.panel();
+    assert_eq!((over.kind, over.note), (Kind::Note, Note::SpaceOver));
+}
+
+#[test]
 fn nothing_printed_names_the_call() {
     let mut b = bench();
     b.mode(CallAuto::Ask);
@@ -514,6 +587,7 @@ fn nothing_printed_names_the_call() {
         "{asks} {todo}"
     );
     let titled = Wanted {
+        kind: Kind::Call,
         number: 1,
         title: Some("secret".into()),
         app: Some("Zoom"),

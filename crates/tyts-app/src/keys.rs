@@ -4,8 +4,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use tyts_core::{Binding, Edge, Hotkey, Input, Matcher, Recorder, Side, Verdict};
-use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, access};
+use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, Waker, access};
 
+use crate::layout::hook::{Act, Fixer, Fixing, Task};
+use crate::translate::Want;
 use crate::worker::Told;
 
 /// What a key of Tyts's does. A feature adds its own.
@@ -17,21 +19,66 @@ pub enum Action {
     Dictate,
     /// Types the last phrase once more.
     Again,
+    /// To the next layout.
+    Switch,
+    /// Types the last words again in the right layout.
+    Fix,
+    Translate(Want),
+    /// Records a call, and stops it.
+    Call,
+    /// To a layout, by its number among the system's.
+    Layout(u16),
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [
+    /// Those there always are.
+    pub const ALWAYS: [Action; 11] = [
         Action::OpenWindow,
         Action::Pause,
         Action::Dictate,
         Action::Again,
+        Action::Switch,
+        Action::Fix,
+        Action::Translate(Want::Translate),
+        Action::Translate(Want::InPlace),
+        Action::Translate(Want::Screen),
+        Action::Translate(Want::Type),
+        Action::Call,
     ];
+
+    /// All of them, with so many layouts in the system.
+    pub fn all(layouts: usize) -> impl Iterator<Item = Action> {
+        let layouts = (0u16..).take(layouts).map(Action::Layout);
+        Action::ALWAYS.into_iter().chain(layouts)
+    }
+
+    /// By its place in `all`: the windows know it so.
+    pub fn at(place: usize) -> Option<Action> {
+        let layout = |i: usize| u16::try_from(i).ok().map(Action::Layout);
+        match place.checked_sub(Action::ALWAYS.len()) {
+            None => Action::ALWAYS.get(place).copied(),
+            Some(i) => layout(i),
+        }
+    }
+
+    /// What it does with the layout, there on the hook's thread.
+    pub fn act(self) -> Option<Act> {
+        match self {
+            Action::Switch => Some(Act::Switch(None)),
+            Action::Layout(to) => Some(Act::Switch(Some(to))),
+            Action::Fix => Some(Act::Fix),
+            _ => None,
+        }
+    }
 }
 
 /// What a key is taken for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
     Does(Action),
+    /// As `Does`, by the second of two taps, the first of which switches the layout: that is taken
+    /// back.
+    Twice(Action),
     /// Esc, while there is a phrase to throw away.
     Escape,
 }
@@ -44,6 +91,8 @@ pub enum Order {
     Record {
         until: Instant,
     },
+    /// Of the layouts, for the typist of this life and no other.
+    Layout(u32, Task),
 }
 
 /// What the hook tells the window's thread.
@@ -72,6 +121,8 @@ pub enum Heard {
     CopyOver(u64),
     /// Esc: no key after all.
     GaveUp,
+    /// Whether words are fixed, when that changes.
+    Fixing(Fixing),
     /// Not from the hook: the worker, of the phrase with this number. It goes the hook's way, so that an Esc
     /// kept from the programs is heard before the words that came after it.
     Told(u64, Told),
@@ -88,6 +139,16 @@ pub struct Listener {
     /// Held since before the last order: they end as they began, whatever the order says.
     old: Vec<(u16, bool)>,
     old_buttons: Vec<Side>,
+    /// While layouts are switched or fixed.
+    fixer: Option<Fixer>,
+    /// Which of the typists there have been it is.
+    life: u32,
+    /// Broken: until Tyts is started again.
+    fixing: Fixing,
+    /// Asked for by the key being heard.
+    acts: Vec<Act>,
+    /// The time of the last event.
+    at_ms: u64,
 }
 
 enum Mode {
@@ -118,6 +179,11 @@ impl Listener {
             buttons: Vec::new(),
             old: Vec::new(),
             old_buttons: Vec::new(),
+            fixer: None,
+            life: 0,
+            fixing: Fixing::Works,
+            acts: Vec::new(),
+            at_ms: 0,
         }
     }
 
@@ -126,27 +192,113 @@ impl Listener {
     }
 
     fn hear_at(&mut self, event: HookEvent, now: Instant) -> Verdict {
+        self.at_ms = time_of(&event).unwrap_or(self.at_ms);
         while let Ok(order) = self.orders.try_recv() {
             self.obey(order);
         }
         if matches!(self.mode, Mode::Record { until, .. } if now >= until) {
             self.obey(Order::Match(Vec::new()));
         }
-        let HookEvent::Input { input, at_ms } = event else {
+        if let Some(fixer) = &mut self.fixer {
+            fixer.settle(self.at_ms);
+        }
+        let verdict = self.event(event);
+        if self.fixer.as_ref().is_some_and(Fixer::is_over) {
+            self.fixer = None;
+        }
+        let fixing = self.fixer.as_ref().map_or(Fixing::Works, Fixer::fixing);
+        if fixing != self.fixing && self.fixing != Fixing::Broken {
+            self.fixing = fixing;
+            let _ = self.heard.send(Heard::Fixing(fixing));
+        }
+        verdict
+    }
+
+    fn event(&mut self, event: HookEvent) -> Verdict {
+        match event {
+            HookEvent::Input { input, at_ms } => match input {
+                Input::Key { vk, down } => {
+                    if let Some(fixer) = &mut self.fixer {
+                        fixer.see(vk, down);
+                    }
+                    return self.typed(vk, down, false, at_ms);
+                }
+                Input::Mouse { button, down } => {
+                    let verdict = self.button(button, down, at_ms);
+                    self.act(at_ms);
+                    return verdict;
+                }
+                Input::OtherMouse => return self.decide(input, at_ms),
+            },
+            HookEvent::Replayed {
+                input: Input::Key { vk, down },
+                at_ms,
+            } => return self.typed(vk, down, true, at_ms),
+            HookEvent::Replayed { .. } | HookEvent::Woken { .. } => {}
             // Only this one says that input was missed.
-            if matches!(event, HookEvent::Restarted) {
+            HookEvent::Restarted => {
                 self.forget();
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.restarted(self.at_ms);
+                }
+            }
+            HookEvent::Foreign { vk, down, at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.foreign(vk, down, at_ms);
+                }
+            }
+            HookEvent::Pointer { kind, x, y, at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.pointer(kind, x, y, at_ms);
+                }
+            }
+            HookEvent::Typed { at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.typed(at_ms);
+                }
+            }
+        }
+        Verdict::Pass
+    }
+
+    /// A key, among those the typist keeps. `replayed`: it was kept, and is pressed again.
+    fn typed(&mut self, vk: u16, down: bool, replayed: bool, at_ms: u64) -> Verdict {
+        if let Some(fixer) = self.fixer.as_mut().filter(|f| f.holding(replayed)) {
+            return fixer.key(vk, down, replayed, at_ms);
+        }
+        if replayed && matches!(self.mode, Mode::Record { .. }) {
+            // No key of the person's now, but what they typed before.
+            if let Some(fixer) = &mut self.fixer {
+                fixer.key(vk, down, true, at_ms);
             }
             return Verdict::Pass;
-        };
-        match input {
-            Input::Key { vk, down } => self.key(vk, down, at_ms),
-            Input::Mouse { button, down } => self.button(button, down, at_ms),
-            Input::OtherMouse => self.decide(input, at_ms),
+        }
+        let mut verdict = self.key(vk, down, at_ms);
+        if verdict != Verdict::Take
+            && let Some(fixer) = &mut self.fixer
+            && fixer.key(vk, down, replayed, at_ms) == Verdict::Take
+        {
+            verdict = Verdict::Take;
+            // It comes again.
+            self.held.retain(|k| k.0 != vk);
+        }
+        // After the typist: a switch keeps every key that follows, but not the one that made it.
+        self.act(at_ms);
+        verdict
+    }
+
+    fn act(&mut self, at_ms: u64) {
+        for act in std::mem::take(&mut self.acts) {
+            if let Some(fixer) = &mut self.fixer {
+                fixer.act(act, at_ms);
+            }
         }
     }
 
     fn obey(&mut self, mut order: Order) {
+        if let Order::Layout(life, task) = order {
+            return self.obey_layout(life, task);
+        }
         if let (Order::Record { until: new }, Mode::Record { until, .. }) = (&order, &self.mode)
             && new == until
         {
@@ -159,7 +311,11 @@ impl Listener {
         }
         self.old = self.held.clone();
         self.old_buttons = self.buttons.clone();
+        if let Some(fixer) = &mut self.fixer {
+            fixer.record(matches!(order, Order::Record { .. }), self.at_ms);
+        }
         self.mode = match order {
+            Order::Layout(..) => return,
             Order::Match(keys) => {
                 let mut matcher = Matcher::new(keys);
                 // Ctrl held through the change is still Ctrl for the next key, but no tap.
@@ -174,6 +330,35 @@ impl Listener {
                 until,
             },
         };
+    }
+
+    fn obey_layout(&mut self, life: u32, task: Task) {
+        // The typist before may have asked for it; only what became of its keys matters to this one.
+        if life != self.life && !matches!(task, Task::Begin { .. } | Task::Pressed(..)) {
+            return;
+        }
+        match (task, &mut self.fixer) {
+            (Task::Begin { jobs, due, paused }, old) => {
+                self.life = life;
+                let mut fixer = Fixer::new(life, jobs, due, paused);
+                if let Some(old) = old.take() {
+                    if old.fixing() == Fixing::Broken {
+                        self.fixing = Fixing::Broken;
+                        let _ = self.heard.send(Heard::Fixing(Fixing::Broken));
+                    }
+                    fixer.follow(old, self.at_ms);
+                }
+                if self.fixing == Fixing::Broken {
+                    fixer.stay_broken();
+                }
+                fixer.record(matches!(self.mode, Mode::Record { .. }), self.at_ms);
+                // What is held since before is none of its keys, but it is held.
+                self.held.iter().for_each(|k| fixer.see(k.0, true));
+                self.fixer = Some(fixer);
+            }
+            (task, Some(fixer)) => fixer.work(task, self.at_ms),
+            (_, None) => {}
+        }
     }
 
     fn forget(&mut self) {
@@ -243,12 +428,28 @@ impl Listener {
             Mode::Match(matcher) => {
                 let (verdict, edges) = matcher.feed(input, at_ms);
                 for (bound, edge) in edges {
+                    let bound = match (bound, edge) {
+                        (Bound::Twice(action), Edge::Pressed) => {
+                            self.acts.push(Act::Unswitch);
+                            Bound::Does(action)
+                        }
+                        (Bound::Twice(action), _) => Bound::Does(action),
+                        _ => bound,
+                    };
+                    if let Bound::Does(action) = bound
+                        && let Some(act) = action.act()
+                    {
+                        if edge == Edge::Pressed {
+                            self.acts.push(act);
+                        }
+                        continue;
+                    }
                     let heard = match (bound, edge) {
                         (Bound::Does(action), Edge::Pressed) => Heard::Pressed(action, at_ms),
                         (Bound::Does(action), Edge::Released) => Heard::Released(action, at_ms),
                         (Bound::Does(action), Edge::Cancelled) => Heard::Cancelled(action),
                         (Bound::Escape, Edge::Pressed) => Heard::Escape,
-                        (Bound::Escape, _) => continue,
+                        (Bound::Escape | Bound::Twice(_), _) => continue,
                     };
                     // The window's thread ends only with the program.
                     let _ = self.heard.send(heard);
@@ -299,6 +500,18 @@ impl Listener {
     }
 }
 
+fn time_of(event: &HookEvent) -> Option<u64> {
+    match *event {
+        HookEvent::Restarted => None,
+        HookEvent::Input { at_ms, .. }
+        | HookEvent::Replayed { at_ms, .. }
+        | HookEvent::Foreign { at_ms, .. }
+        | HookEvent::Pointer { at_ms, .. }
+        | HookEvent::Typed { at_ms }
+        | HookEvent::Woken { at_ms } => Some(at_ms),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hearing {
     Works,
@@ -326,7 +539,7 @@ fn step(hearing: Hearing, allowed: bool, ended: bool) -> Step {
 
 /// The hook while it can work, and why not when it cannot.
 pub struct Keys {
-    hook: Option<(Hook, Sender<Order>)>,
+    hook: Option<(Hook, Sender<Order>, Waker)>,
     heard: Sender<Heard>,
     hearing: Hearing,
 }
@@ -353,7 +566,7 @@ impl Keys {
         let ended = self
             .hook
             .as_ref()
-            .is_some_and(|(hook, _)| hook.is_finished());
+            .is_some_and(|(hook, ..)| hook.is_finished());
         match step(was, allowed, ended) {
             Step::Keep => {}
             Step::Start => self.start(),
@@ -374,7 +587,8 @@ impl Keys {
         let mut listener = Listener::new(orders, self.heard.clone());
         self.hearing = match Hook::start(move |event| listener.hear(event)) {
             Ok(hook) => {
-                self.hook = Some((hook, sender));
+                let waker = hook.waker();
+                self.hook = Some((hook, sender, waker));
                 Hearing::Works
             }
             Err(HookError::NotAllowed) => Hearing::NotAllowed,
@@ -394,10 +608,21 @@ impl Keys {
     }
 
     pub fn order(&self, order: Order) {
-        if let Some((_, orders)) = &self.hook {
+        if let Some((_, orders, waker)) = &self.hook {
             // The hook may have stopped a moment ago; `check` finds out.
             let _ = orders.send(order);
+            waker.wake();
         }
+    }
+
+    /// The way of another thread to the typist, while the hook of now lives.
+    pub fn way(&self) -> Option<impl Fn(u32, Task) + Clone + Send + 'static> {
+        let (_, orders, waker) = self.hook.as_ref()?;
+        let (orders, waker) = (orders.clone(), waker.clone());
+        Some(move |life, task| {
+            let _ = orders.send(Order::Layout(life, task));
+            waker.wake();
+        })
     }
 }
 

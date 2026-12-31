@@ -1,19 +1,29 @@
 import { Theme, ThemeChoice } from "theme.slint";
 import { T } from "phrases.slint";
 import { Logo, NavItem, Notice, Reveal, Fields } from "widgets.slint";
-import { GeneralPage } from "general.slint";
-import { KeysPage, KeyLine } from "keys.slint";
+import { GeneralPage, GeneralView, GeneralWish } from "general.slint";
+import { KeysPage } from "keyspage.slint";
+import { KeyLine } from "keys.slint";
+import { CallsPage, CallsView, CallsWish, CallsPlace, CallsAsks, CallRow, CallLine, CallProgram, FileRow } from "calls.slint";
+import { LayoutPage, LayoutView, LayoutWish, LayoutLine, LearnedLine } from "layout.slint";
+import { TranslatePage, TranslateView, TranslateWish, TranslatorLine, TranslationLine } from "translate.slint";
 import { DictationPage, WordLine, PairLine, PhraseLine, FixLine, FixStep } from "dictation.slint";
 
 export { BadgeWindow, BadgeFace } from "badge.slint";
+export { CardWindow, CardView, CardStage, CardOutcome, CardWish } from "card.slint";
+export { CallWindow, CallWish, CallButton } from "callpanel.slint";
 export { T, Theme, ThemeChoice, KeyLine, Fields, WordLine, PairLine, PhraseLine, FixLine, FixStep }
+export { GeneralView, GeneralWish }
+export { CallsView, CallsWish, CallsPlace, CallsAsks, CallRow, CallLine, CallProgram, FileRow }
+export { LayoutView, LayoutWish, LayoutLine, LearnedLine }
+export { TranslateView, TranslateWish, TranslatorLine, TranslationLine }
 
 export struct NoticeLine {
     text: string,
     button: string,
 }
 
-export enum Page { general, dictation, keys }
+export enum Page { general, dictation, layout, translate, calls, keys }
 
 export component AppWindow inherits Window {
     in-out property <Page> page: general;
@@ -24,6 +34,7 @@ export component AppWindow inherits Window {
     in property <KeyLine> pause-key;
     in property <KeyLine> dictate-key;
     in property <KeyLine> again-key;
+    in property <KeyLine> call-key;
     in property <bool> can-record;
     in property <bool> old-tyts;
     // Which keys will do, while one is recorded.
@@ -40,8 +51,6 @@ export component AppWindow inherits Window {
     in property <bool> badge;
     in property <string> microphone;
     in property <string> microphone-button;
-    in property <string> take-old;
-    in property <string> taken-old;
     in property <bool> phrases-not-saved;
     in property <[WordLine]> words;
     in property <string> words-full;
@@ -49,11 +58,12 @@ export component AppWindow inherits Window {
     in property <[PhraseLine]> phrases;
     in property <int> phrase-count;
     in property <FixLine> fixing;
+    // Files are held over the window.
+    in property <bool> drags;
     in-out property <string> word;
     in-out property <string> heard;
     callback badge-toggled();
     callback microphone-asked();
-    callback old-taken();
     callback word-added(string, string);
     callback word-removed(string);
     callback words-cleared();
@@ -68,8 +78,9 @@ export component AppWindow inherits Window {
     callback phrase-removed(string);
     callback phrases-cleared();
 
-    function go(page: Page) {
+    public function go(page: Page) {
         root.cancel();
+        if (root.page == Page.calls && page != Page.calls) { CallsView.ask(CallsWish.left); }
         root.page = page;
         scroll.content-y = 0;
     }
@@ -115,6 +126,21 @@ export component AppWindow inherits Window {
                 clicked => { root.go(Page.dictation); }
             }
             NavItem {
+                text: T.t("nav.layout", T.lang);
+                on: root.page == Page.layout;
+                clicked => { root.go(Page.layout); }
+            }
+            NavItem {
+                text: T.t("nav.translate", T.lang);
+                on: root.page == Page.translate;
+                clicked => { root.go(Page.translate); }
+            }
+            NavItem {
+                text: T.t("nav.calls", T.lang);
+                on: root.page == Page.calls;
+                clicked => { root.go(Page.calls); }
+            }
+            NavItem {
                 text: T.t("nav.keys", T.lang);
                 on: root.page == Page.keys;
                 clicked => { root.go(Page.keys); }
@@ -132,7 +158,8 @@ export component AppWindow inherits Window {
                 padding-top: 22px;
                 spacing: 16px;
                 alignment: start;
-                for notice in root.notices: Notice {
+                // The page of the calls scrolls by itself and has them there.
+                for notice in root.page == Page.calls ? [] : root.notices: Notice {
                     text: notice.text;
                     button: notice.button;
                     clicked => { root.open-access(); }
@@ -153,8 +180,6 @@ export component AppWindow inherits Window {
                     old-tyts: root.old-tyts;
                     microphone: root.microphone;
                     microphone-button: root.microphone-button;
-                    take-old: root.take-old;
-                    taken-old: root.taken-old;
                     not-saved: root.phrases-not-saved;
                     words: root.words;
                     words-full: root.words-full;
@@ -169,7 +194,6 @@ export component AppWindow inherits Window {
                     clear(i) => { root.clear(i); }
                     badge-toggled => { root.badge-toggled(); }
                     microphone-asked => { root.microphone-asked(); }
-                    old-taken => { root.old-taken(); }
                     word-added => { root.word-added(root.word, root.heard); }
                     word-removed(word) => { root.word-removed(word); }
                     words-cleared => { root.words-cleared(); }
@@ -184,11 +208,28 @@ export component AppWindow inherits Window {
                     phrase-removed(name) => { root.phrase-removed(name); }
                     phrases-cleared => { root.phrases-cleared(); }
                 }
+                if root.page == Page.layout: LayoutPage {
+                    old-tyts: root.old-tyts;
+                    can-record: root.can-record;
+                    hint: root.hint;
+                    record(i) => { root.record(i); }
+                    cancel => { root.cancel(); }
+                    clear(i) => { root.clear(i); }
+                }
+                if root.page == Page.translate: TranslatePage {
+                    old-tyts: root.old-tyts;
+                    can-record: root.can-record;
+                    hint: root.hint;
+                    record(i) => { root.record(i); }
+                    cancel => { root.cancel(); }
+                    clear(i) => { root.clear(i); }
+                }
                 if root.page == Page.keys: KeysPage {
                     window-key: root.window-key;
                     pause-key: root.pause-key;
                     dictate-key: root.dictate-key;
                     again-key: root.again-key;
+                    call-key: root.call-key;
                     can-record: root.can-record;
                     old-tyts: root.old-tyts;
                     hint: root.hint;
@@ -196,6 +237,43 @@ export component AppWindow inherits Window {
                     cancel => { root.cancel(); }
                     clear(i) => { root.clear(i); }
                 }
+            }
+        }
+    }
+    if root.page == Page.calls: CallsPage {
+        x: 201px;
+        y: 0px;
+        width: root.width - self.x;
+        height: root.height;
+        can-record: root.can-record;
+        hint: root.hint;
+        record(i) => { root.record(i); }
+        cancel => { root.cancel(); }
+        clear(i) => { root.clear(i); }
+        for notice in root.notices: Notice {
+            text: notice.text;
+            button: notice.button;
+            clicked => { root.open-access(); }
+        }
+    }
+    if root.drags: Rectangle {
+        background: Theme.bg.with-alpha(0.85);
+        accessible-role: text;
+        accessible-label: T.t("files.drop", T.lang);
+        Rectangle {
+            x: 16px;
+            y: 16px;
+            width: parent.width - 32px;
+            height: parent.height - 32px;
+            border-width: 2px;
+            border-color: Theme.accent;
+            border-radius: Theme.r-md;
+            Text {
+                text: T.t("files.drop", T.lang);
+                color: Theme.strong;
+                font-size: Theme.title;
+                font-weight: 600;
+                accessible-role: none;
             }
         }
     }

@@ -17,10 +17,10 @@ mod track;
 mod transcribe;
 mod watch;
 
-pub use apps::{CALL_PROGRAMS, app_of, call_title, only_app};
+pub use apps::{CALL_PROGRAMS, app_of, call_title, note_title, only_app};
 pub use desk::{CallDesk, CallDo, Note, Panel, PanelStage};
 pub use export::{Format, render};
-pub use media::{MediaError, import};
+pub use media::{MediaError, Taken, import, take_file};
 pub use merge::{Line, Said, meeting, solo};
 pub use queue::{Job, Queue};
 pub use quiet::{Quiet, quiet};

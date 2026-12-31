@@ -1,0 +1,235 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import { Button, Card, Row, Notice, PageTitle, Quiet, LinkButton, CrossButton, ListTitle } from "widgets.slint";
+import { KeyRow, KeyLine } from "keys.slint";
+
+export enum TranslateWish {
+    none,
+    // With a language's code.
+    download, stop, remove,
+    // With a translation's name.
+    copy, forget,
+    forget-all,
+    allow-screen,
+}
+
+// A language with a translator between it and English.
+export struct TranslatorLine {
+    code: string,
+    name: string,
+    // Its state, and what went wrong.
+    note: string,
+    trouble: string,
+    // What its one button does, and says.
+    wish: TranslateWish,
+    button: string,
+}
+
+export struct TranslationLine {
+    // The time it was made at, by which it is known.
+    name: string,
+    when: string,
+    text: string,
+    translation: string,
+    copied: bool,
+    not-copied: bool,
+}
+
+export global TranslateView {
+    in property <KeyLine> translate-key;
+    in property <KeyLine> in-place-key;
+    in property <KeyLine> screen-key;
+    in property <KeyLine> type-key;
+    // Empty: the system lets Tyts see the screen.
+    in property <string> screen-denied;
+    // Windows may keep the pieces of the screen by itself.
+    in property <bool> pieces-kept;
+    in property <[TranslatorLine]> translators;
+    in property <[TranslationLine]> recent;
+    in property <bool> not-saved;
+    callback asked(TranslateWish, string);
+}
+
+// The keys of translation, on this page and among all: the numbers are the places in keys.rs.
+component TranslateKey inherits KeyRow {
+    in property <int> number;
+    callback wanted(int);
+    callback cleared(int);
+    record => { root.wanted(root.number); }
+    clear => { root.cleared(root.number); }
+}
+
+export component TranslateKeys inherits VerticalLayout {
+    in property <bool> explained;
+    in property <bool> can-record;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+    TranslateKey {
+        first: root.explained;
+        number: 6;
+        text: T.t("translate.selected", T.lang) + ": " + T.t("translate.key", T.lang).to-lowercase();
+        about: root.explained ? T.t("translate.keyNote", T.lang) : "";
+        line: TranslateView.translate-key;
+        can-record: root.can-record;
+        wanted(i) => { root.record(i); }
+        cancel => { root.cancel(); }
+        cleared(i) => { root.clear(i); }
+    }
+    TranslateKey {
+        number: 7;
+        text: T.t("translate.inPlace", T.lang);
+        about: root.explained ? T.t("translate.inPlaceNote", T.lang) : "";
+        line: TranslateView.in-place-key;
+        can-record: root.can-record;
+        wanted(i) => { root.record(i); }
+        cancel => { root.cancel(); }
+        cleared(i) => { root.clear(i); }
+    }
+    TranslateKey {
+        number: 8;
+        text: T.t("translate.screen", T.lang) + ": " + T.t("translate.screenKey", T.lang).to-lowercase();
+        about: root.explained ? T.t("translate.screenKeyNote", T.lang) : "";
+        line: TranslateView.screen-key;
+        can-record: root.can-record;
+        wanted(i) => { root.record(i); }
+        cancel => { root.cancel(); }
+        cleared(i) => { root.clear(i); }
+    }
+    TranslateKey {
+        number: 9;
+        text: T.t("translate.typeKey", T.lang);
+        about: root.explained ? T.t("translate.typeKeyNote", T.lang) : "";
+        line: TranslateView.type-key;
+        can-record: root.can-record;
+        wanted(i) => { root.record(i); }
+        cancel => { root.cancel(); }
+        cleared(i) => { root.clear(i); }
+    }
+}
+
+component TranslationRow inherits Rectangle {
+    in property <TranslationLine> line;
+    in property <bool> first;
+    if !root.first: Rectangle {
+        x: 16px;
+        y: 0px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: Theme.border-soft;
+    }
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 16px;
+        padding-right: 8px;
+        padding-bottom: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: root.line.when;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 12px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            LinkButton {
+                text: root.line.copied ? T.t("common.copied", T.lang) : T.t("common.copy", T.lang);
+                label: self.text + ": " + root.line.when;
+                clicked => { TranslateView.asked(TranslateWish.copy, root.line.name); }
+            }
+            CrossButton {
+                label: T.t("translate.forget", T.lang) + ": " + root.line.when;
+                clicked => { TranslateView.asked(TranslateWish.forget, root.line.name); }
+            }
+        }
+        VerticalLayout {
+            padding-right: 8px;
+            spacing: 4px;
+            Quiet { text: root.line.text; }
+            Text {
+                text: root.line.translation;
+                color: Theme.text;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+            if root.line.not-copied: Text {
+                text: T.t("dictate.notCopied", T.lang);
+                color: Theme.red;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component TranslatePage inherits VerticalLayout {
+    // It would answer the same keys.
+    in property <bool> old-tyts;
+    in property <bool> can-record;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+
+    alignment: start;
+    spacing: 16px;
+    if root.old-tyts: Notice { text: T.t("keys.oldTyts", T.lang); }
+    if TranslateView.screen-denied != "": Notice {
+        text: TranslateView.screen-denied;
+        button: T.t("access.openSettings", T.lang);
+        clicked => { TranslateView.asked(TranslateWish.allow-screen, ""); }
+    }
+    if TranslateView.not-saved: Notice { text: T.t("dictate.saveFailed", T.lang); }
+    PageTitle { text: T.t("nav.translate", T.lang); }
+    Card {
+        TranslateKeys {
+            explained: true;
+            can-record: root.can-record;
+            record(i) => { root.record(i); }
+            cancel => { root.cancel(); }
+            clear(i) => { root.clear(i); }
+        }
+    }
+    if root.hint != "": Quiet { text: root.hint; }
+    if TranslateView.pieces-kept: Quiet { text: T.t("translate.piecesKept", T.lang); }
+
+    VerticalLayout {
+        padding-top: 8px;
+        spacing: 10px;
+        ListTitle { text: T.t("translate.translator", T.lang); }
+        Card {
+            for line[i] in TranslateView.translators: Row {
+                first: i == 0;
+                text: line.name;
+                about: line.note;
+                note: line.trouble;
+                if line.button != "": Button {
+                    text: line.button;
+                    label: self.text + ": " + line.name;
+                    clicked => { TranslateView.asked(line.wish, line.code); }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding-top: 8px;
+        spacing: 10px;
+        ListTitle {
+            text: T.t("translate.recent", T.lang);
+            count: TranslateView.recent.length;
+            button: T.t("translate.forgetAll", T.lang);
+            clicked => { TranslateView.asked(TranslateWish.forget-all, ""); }
+        }
+        if TranslateView.recent.length == 0: Quiet { text: T.t("translate.empty", T.lang); }
+        if TranslateView.recent.length > 0: Card {
+            for line[i] in TranslateView.recent: TranslationRow {
+                line: line;
+                first: i == 0;
+            }
+        }
+    }
+}
