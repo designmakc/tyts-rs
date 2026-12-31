@@ -14,11 +14,13 @@ mod keyboards;
 mod listen;
 mod marks;
 mod microphone;
+mod micusers;
 mod ocr;
 mod paste;
 mod rate;
 mod screens;
 mod snip;
+mod space;
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]
 mod sys;
@@ -33,10 +35,12 @@ pub use field::{FieldKind, ask_field};
 pub use keyboards::{Desktop, SystemKeyboard, keyboards};
 pub use listen::{Listener, Sound, Source};
 pub use microphone::{MicEnd, MicError, Microphone};
+pub use micusers::microphone_users;
 pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize};
 pub use paste::{Landed, PasteError, Paster, Rect, front_window};
 pub use screens::{Screen, float_over, screens};
 pub use snip::{Snip, SnipError};
+pub use space::free_space;
 pub use typing::{Stroke, TypeError, press};
 pub use tyts_core::{Input, Verdict};
 

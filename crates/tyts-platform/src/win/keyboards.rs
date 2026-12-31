@@ -273,6 +273,10 @@ pub fn front() -> (HWND, u32, u32) {
 
 /// "chrome.exe"
 pub fn file_of(process: u32) -> Option<String> {
+    Some(path_of(process)?.rsplit('\\').next()?.to_lowercase())
+}
+
+pub fn path_of(process: u32) -> Option<String> {
     let mut path = [0; 1024];
     let mut length = path.len() as u32;
     // SAFETY: Windows writes no more than `length` units; the handle is ours, closed once.
@@ -287,8 +291,7 @@ pub fn file_of(process: u32) -> Option<String> {
         let _ = CloseHandle(handle);
         told.ok()?;
     }
-    let path = String::from_utf16_lossy(path.get(..length as usize)?);
-    Some(path.rsplit('\\').next()?.to_lowercase())
+    Some(String::from_utf16_lossy(path.get(..length as usize)?))
 }
 
 fn fills_the_screen() -> bool {

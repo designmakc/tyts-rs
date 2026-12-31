@@ -5,11 +5,13 @@ mod field;
 mod hook;
 mod keyboards;
 mod keycodes;
+mod micusers;
 mod ocr;
 mod paste;
 mod reader;
 mod screens;
 mod snip;
+mod space;
 mod tap;
 mod typing;
 
@@ -19,8 +21,12 @@ pub use awake::Awake;
 pub use field::field_kind;
 pub use hook::{Running, Waker, start};
 pub use keyboards::{Desktop, keyboards};
+pub use micusers::microphone_users;
+#[cfg(test)]
+pub use micusers::tells_who_listens;
 pub use paste::{Pasting, front_window};
 pub use reader::{read_picture_if_asked, recognize};
 pub use screens::{float_over, screens};
+pub use space::free_space;
 pub use tap::computer;
 pub use typing::press;
