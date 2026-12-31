@@ -697,7 +697,7 @@ mod tests {
         let began = Instant::now();
         fake.fails(0, ErrorKind::DeviceNotAvailable);
         thread::sleep(PACE.patience + 4 * PACE.look);
-        assert_eq!(portions(&from).len(), 1);
+        assert!(matches!(from.try_recv(), Ok(Sound::Heard { .. })));
         assert!(is_lost(&from));
         assert!(began.elapsed() >= PACE.patience);
         assert!(from.recv_timeout(LONG) == Err(RecvTimeoutError::Disconnected));

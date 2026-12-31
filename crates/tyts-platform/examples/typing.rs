@@ -421,15 +421,11 @@ mod probe {
         for (had, new) in [("ghbdtn", "привет"), ("привет", "ghbdtn")] {
             field.check();
             let began = Instant::now();
-            let selection = paster.selection().unwrap();
-            println!(
-                "selection: {} in {:?}",
-                selection.as_deref() == Some(had),
-                began.elapsed()
-            );
+            let was = paster.selected().unwrap().expect("nothing is selected");
+            println!("selection: {} in {:?}", was.text() == had, began.elapsed());
             field.check();
             let began = Instant::now();
-            let again = paster.replace_selection(new);
+            let again = paster.replace(new, &was);
             println!("replaced: {again:?} in {:?}", began.elapsed());
             println!("the field is right: {}", field.is(&format!("a {new} b")));
             sleep(Duration::from_millis(100));
@@ -443,10 +439,10 @@ mod probe {
         field.put("a ghbdtn b", 3, 0);
         field.check();
         let began = Instant::now();
-        let selection = paster.selection();
+        let selection = paster.selected();
         println!(
             "nothing selected: {} in {:?}",
-            selection == Ok(None),
+            matches!(selection, Ok(None)),
             began.elapsed()
         );
     }

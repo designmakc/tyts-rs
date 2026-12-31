@@ -203,25 +203,28 @@ impl<C: Clipboard> Guard<C> {
     /// After `hold`. `paste`: to be pasted, which Tyts then presses (`pasted`). After an error
     /// `put_back`.
     pub fn write(&mut self, text: &str, paste: bool) -> Result<(), Trouble> {
-        // Known before writing: a program may ask for the text while it is being announced.
-        self.paste = paste.then(Paste::default);
-        let to = if paste { To::Paste } else { To::Pass };
         let mut left = BORROWS;
         loop {
             left -= 1;
-            let written = self.tried(&RETRY_MS, |guard| {
-                let over = guard.replaceable().ok_or(Trouble::Changed)?;
-                guard.clipboard.write_text(text, to, over)
-            });
-            match written {
-                Ok(sequence) => {
-                    self.own(sequence);
-                    return Ok(());
-                }
+            match self.write_over_the_same(text, paste) {
                 Err(Trouble::Changed) if left > 0 => self.hold()?,
-                Err(trouble) => return Err(trouble),
+                done => return done,
             }
         }
+    }
+
+    /// As `write`, but `Changed` when someone else has changed the clipboard since `hold`: what
+    /// was looked at before it may be another thing too.
+    pub fn write_over_the_same(&mut self, text: &str, paste: bool) -> Result<(), Trouble> {
+        // Known before writing: a program may ask for the text while it is being announced.
+        self.paste = paste.then(Paste::default);
+        let to = if paste { To::Paste } else { To::Pass };
+        let sequence = self.tried(&RETRY_MS, |guard| {
+            let over = guard.replaceable().ok_or(Trouble::Changed)?;
+            guard.clipboard.write_text(text, to, over)
+        })?;
+        self.own(sequence);
+        Ok(())
     }
 
     /// The person's own copy: in place of whatever is there, and what was kept never goes back

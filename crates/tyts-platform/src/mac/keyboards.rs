@@ -419,6 +419,7 @@ mod tests {
     fn only_a_window_of_the_program_in_front_over_a_whole_screen_fills_it() {
         let screens = [rect(0., 0., 1440., 900.), rect(1440., 0., 1920., 1080.)];
         let window = |pid, layer, bounds| Seen {
+            number: 1,
             pid,
             layer,
             alpha: 1.0,

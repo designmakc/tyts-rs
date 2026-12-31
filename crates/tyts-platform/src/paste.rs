@@ -1,12 +1,13 @@
 //! Typing a phrase into the program in front, through the clipboard.
 
-use std::sync::Arc;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::clipguard::Trouble;
 use crate::sys;
-use crate::{Snip, SnipError};
+use crate::{InFront, Snip, SnipError};
 
 /// How long the modifier keys may stay held.
 pub(crate) const LET_GO: Duration = Duration::from_millis(1500);
@@ -26,12 +27,17 @@ pub(crate) const LAST_WAIT: Duration = Duration::from_secs(1);
 
 /// Ctrl+C or ⌘C is answered within this, or not at all.
 pub(crate) const COPY_WAIT: Duration = Duration::from_millis(2000);
+/// The paste over a selection is pressed within this after the look at it, or it is looked at
+/// again: the person may have selected another thing by now.
+pub(crate) const SHORT: Duration = Duration::from_millis(60);
+/// So many looks at the most.
+pub(crate) const LOOKS: u32 = 5;
 /// A program may change the clipboard several times for one copy: it is whole after this quiet.
 const QUIET: Duration = Duration::from_millis(60);
 /// How often the clipboard is looked at.
 pub(crate) const LOOK: Duration = Duration::from_millis(10);
-/// How long the clipboard stays borrowed after `selection`, ms: `replace_selection` soon after goes
-/// on with it.
+/// How long the clipboard stays borrowed after `selected`, ms: `replace` soon after goes on with
+/// it.
 pub(crate) const GOES_ON_MS: u64 = 500;
 /// A copy may come after all this long after it was given up, ms: it is Tyts's own then.
 pub(crate) const LATE_COPY_MS: u64 = 1500;
@@ -137,6 +143,67 @@ impl<F: PartialEq> Answerer<F> {
     }
 }
 
+/// Where a text is to go.
+#[derive(Clone)]
+pub(crate) enum Place {
+    Window(InFront),
+    #[cfg(test)]
+    Made(Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
+impl Place {
+    /// Whether the keyboard is still there. To be asked right before the press.
+    pub fn is_there(&self) -> bool {
+        match self {
+            Place::Window(window) => window.has_the_keyboard(),
+            #[cfg(test)]
+            Place::Made(is_there) => is_there(),
+        }
+    }
+
+    fn give_back(&self) -> bool {
+        match self {
+            Place::Window(window) => window.give_back(),
+            #[cfg(test)]
+            Place::Made(_) => false,
+        }
+    }
+}
+
+/// A text selected in another program, and the window it is in. It stays good for `replace`
+/// whatever else is selected or copied, and with another `Paster` too.
+#[derive(Clone)]
+pub struct Selection {
+    pub(crate) text: String,
+    /// `None` when the system does not say what is in front.
+    pub(crate) place: Option<Place>,
+}
+
+impl Selection {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// As `InFront::give_back`, to the window of the selection. For the main thread.
+    pub fn give_back(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::give_back)
+    }
+
+    /// As `InFront::has_the_keyboard`. When it stays `false`, `replace` gives `Moved`.
+    pub fn has_the_keyboard(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_there)
+    }
+}
+
+/// Without the text: it is the person's.
+impl fmt::Debug for Selection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Selection")
+            .field("chars", &self.text.chars().count())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A copy that was given up, and may still come.
 pub(crate) struct Late<F> {
     /// The clipboard's number when it was given up.
@@ -207,11 +274,18 @@ impl Call {
 /// person had is back: AppKit has one object for it in a program, and may crash. That end is not
 /// told, and no fixed time after `paste` is safe: the clipboard goes back 150 ms after the read at
 /// the soonest, and later when it has to be tried again.
-pub struct Paster(sys::Pasting);
+pub struct Paster {
+    pasting: sys::Pasting,
+    /// For `replace_selection`.
+    selected: Mutex<Option<Selection>>,
+}
 
 impl Paster {
     pub fn start() -> Result<Paster, PasteError> {
-        sys::Pasting::start().map(Paster)
+        Ok(Paster {
+            pasting: sys::Pasting::start()?,
+            selected: Mutex::default(),
+        })
     }
 
     /// Waits until the modifier keys are let go (up to 1.5 s), presses Ctrl+V or ⌘V and waits
@@ -220,7 +294,17 @@ impl Paster {
     ///
     /// What the person had on the clipboard goes back by itself a moment later.
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
-        self.0.paste(text)
+        self.pasting.paste(text)
+    }
+
+    /// As `paste`, but only into the window of `place`: looked at right before each press of Ctrl+V
+    /// or ⌘V, after all the waiting. `Moved`, with nothing pressed and the clipboard given back,
+    /// when the keyboard is in another window or the system does not say where it is.
+    ///
+    /// Another field or tab of the same window is not told apart. A window that comes forward in
+    /// the instant between the look and the press cannot be seen.
+    pub fn paste_into(&self, text: &str, place: &InFront) -> Result<Landed, PasteError> {
+        self.pasting.paste_into(text, Place::Window(place.clone()))
     }
 
     /// Copies a text as the person would: without Tyts's marks, and to stay. A paste that has
@@ -233,31 +317,50 @@ impl Paster {
     /// copied something else by then. One begun in time that the system holds up for longer than
     /// the second between may still be made after `Busy`: it cannot be called back.
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
-        self.0.copy(text)
+        self.pasting.copy(text)
     }
 
-    /// The text selected in the program in front; None when there is none, the program does not say
-    /// in 2 s, or the person goes to another one or copies something themselves meanwhile. Waits for the modifier keys as `paste` does, and presses Ctrl+C or ⌘C. What the
-    /// person had on the clipboard goes back by itself half a second later.
+    /// What is selected in the program in front; `None` when there is nothing, the program does not
+    /// say in 2 s, or the person goes to another one or copies something themselves meanwhile.
+    /// Waits for the modifier keys as `paste` does, and presses Ctrl+C or ⌘C. What the person had
+    /// on the clipboard goes back by itself half a second later.
     ///
     /// Some programs copy the whole line when nothing is selected.
     ///
     /// Not for the main thread, nor for the hook's.
-    pub fn selection(&self) -> Result<Option<String>, PasteError> {
-        self.0.selection()
+    pub fn selected(&self) -> Result<Option<Selection>, PasteError> {
+        self.pasting.selected()
     }
 
-    /// Pastes a text in place of what `selection` gave last, and selects it again: `true` when the
-    /// keys for that were sent, as what the program made of them cannot be known. `false`: no
-    /// program took the text, or it is not to be selected again (longer than 400 characters, or of
-    /// ones an arrow may not pass over one by one).
+    /// Pastes a text in place of `was`, and selects it again.
     ///
-    /// `Moved` when something else is in front than at that `selection`: another window on Windows,
-    /// another program on a Mac.
+    /// `Moved`, with nothing pasted and the clipboard given back, unless the keyboard is in that
+    /// window and the same text is selected there. For that Tyts presses Ctrl+C or ⌘C once more
+    /// right before each try, so a program with nothing selected any more is waited for 2 s. Also
+    /// `Moved` when there was no time left to look, 3.5 s after the call.
+    ///
+    /// The same text selected in another place of that window is not told apart, and nor is what
+    /// the mouse selects in the instant between the look and the press.
     ///
     /// Not for the main thread, nor for the hook's.
+    pub fn replace(&self, text: &str, was: &Selection) -> Result<Replaced, PasteError> {
+        self.pasting.replace(text, was)
+    }
+
+    /// `selected`, kept here for `replace_selection`.
+    pub fn selection(&self) -> Result<Option<String>, PasteError> {
+        let selected = self.selected();
+        let mut kept = self.selected.lock().unwrap_or_else(PoisonError::into_inner);
+        *kept = selected.as_ref().ok().cloned().flatten();
+        selected.map(|selected| selected.map(|selected| selected.text))
+    }
+
+    /// `replace` of what `selection` gave last: whether it was selected again.
     pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
-        self.0.replace_selection(text)
+        let kept = self.selected.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = kept.clone().ok_or(PasteError::Moved)?;
+        drop(kept);
+        Ok(self.replace(text, &was)? == Replaced::Selected)
     }
 
     /// Lets the person select a piece of the screen with the system's own selection, for up to
@@ -271,13 +374,13 @@ impl Paster {
     ///
     /// Not for the main thread, nor for the hook's, nor for the one that pastes.
     pub fn snip(&self) -> Result<Snip, SnipError> {
-        self.0.snip()
+        self.pasting.snip()
     }
 
     /// Ends the `snip` that is going on. Before quitting: a `Paster` lives until its `snip` is
     /// over.
     pub fn cancel_snip(&self) {
-        self.0.cancel_snip();
+        self.pasting.cancel_snip();
     }
 }
 
@@ -294,6 +397,18 @@ pub enum Landed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// Pasted, and the keys that select it again were sent: what the program made of them cannot
+    /// be known.
+    Selected,
+    /// Pasted, and not selected: it is longer than 400 characters or has some that an arrow may
+    /// not pass over one by one, or the person went on.
+    NotSelected,
+    /// No one took the text in 2.5 s.
+    NotRead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteError {
     /// Another program holds the clipboard, keeps changing it, or does not give what it promised
     /// there. What the person has there stays.
@@ -301,7 +416,8 @@ pub enum PasteError {
     /// See `Permission::Accessibility`. On a Mac also when it does not let Tyts read the
     /// clipboard: what the person had there would be lost.
     NotAllowed,
-    /// The selection was in another window, or was never asked for: nothing is pasted.
+    /// The keyboard is not in the window the text is for, or what is selected there is not what is
+    /// to be replaced, or that is not known: nothing is pasted.
     Moved,
     /// The system's error code; 0 when it gave none.
     System(i32),
@@ -410,6 +526,19 @@ mod tests {
         ] {
             assert_eq!(arrows(unsure), None, "{}", unsure.escape_unicode());
         }
+    }
+
+    #[test]
+    fn a_selection_belongs_to_the_caller_and_does_not_show_its_text() {
+        fn goes_anywhere<T: Clone + Send + Sync + 'static>(_: &T) {}
+        let selection = Selection {
+            text: "секрет".into(),
+            place: None,
+        };
+        goes_anywhere(&selection);
+        assert_eq!(format!("{selection:?}"), "Selection { chars: 6, .. }");
+        assert_eq!(selection.text(), "секрет");
+        assert!(!selection.has_the_keyboard() && !selection.give_back());
     }
 
     const _: () = assert!(COPIED_BY.as_millis() < ANSWERED_BY.as_millis());

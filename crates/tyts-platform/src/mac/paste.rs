@@ -22,7 +22,8 @@ use objc2_core_graphics::{
     CGDisplayBounds, CGError, CGEvent, CGEventField, CGEventFlags, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation, CGGetActiveDisplayList,
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
+    kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
@@ -33,9 +34,12 @@ use crate::clipguard::{
 };
 use crate::paste::{
     ANSWERED_BY, Answerer, BEFORE_ARROWS, COPIED_BY, Call, Copied, Copying, GOES_ON_MS, LAST_WAIT,
-    LATE_COPY_MS, LET_GO, LOOK, Late, PASTES, PRESSED_BY, Shortcut, arrows,
+    LATE_COPY_MS, LET_GO, LOOK, LOOKS, Late, PASTES, PRESSED_BY, Place, SHORT, Shortcut, arrows,
 };
-use crate::{Access, Landed, PasteError, Permission, Rect, Snip, SnipError, marks};
+use crate::{
+    Access, InFront, Landed, PasteError, Permission, Rect, Replaced, Selection, Snip, SnipError,
+    marks,
+};
 
 /// The keys, by their places: ⌘V then works in a layout without Latin letters too.
 const V: u16 = 9;
@@ -71,6 +75,8 @@ const MARKS: [&str; 2] = [
 enum Event {
     Paste {
         text: String,
+        /// Only there.
+        place: Option<Place>,
         call: Call,
         answer: Sender<Result<Landed, PasteError>>,
     },
@@ -81,12 +87,13 @@ enum Event {
     },
     Selection {
         call: Call,
-        answer: Sender<Result<Option<String>, PasteError>>,
+        answer: Sender<Result<Option<Selection>, PasteError>>,
     },
     Replace {
         text: String,
+        was: Selection,
         call: Call,
-        answer: Sender<Result<bool, PasteError>>,
+        answer: Sender<Result<Replaced, PasteError>>,
     },
     /// A program has read the promised text with this number.
     Read {
@@ -113,7 +120,9 @@ impl Pasting {
                 let_go: Box::new(let_go),
                 press: Box::new(press),
                 front: Box::new(front_program),
+                place: Box::new(|| InFront::first().map(Place::Window)),
                 copies: Box::new(copies),
+                now: Box::new(Instant::now),
             };
             (board, keys)
         })
@@ -137,7 +146,6 @@ impl Pasting {
                     events,
                     began: Instant::now(),
                     keys,
-                    selected_in: None,
                     late: None,
                 };
                 worker.run();
@@ -151,8 +159,21 @@ impl Pasting {
     }
 
     pub fn paste(&self, text: &str) -> Result<Landed, PasteError> {
+        self.paste_at(text, None)
+    }
+
+    pub fn paste_into(&self, text: &str, place: Place) -> Result<Landed, PasteError> {
+        self.paste_at(text, Some(place))
+    }
+
+    fn paste_at(&self, text: &str, place: Option<Place>) -> Result<Landed, PasteError> {
         let text = text.into();
-        self.ask(|call, answer| Event::Paste { text, call, answer })
+        self.ask(|call, answer| Event::Paste {
+            text,
+            place,
+            call,
+            answer,
+        })
     }
 
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
@@ -160,13 +181,18 @@ impl Pasting {
         self.ask(|call, answer| Event::Copy { text, call, answer })
     }
 
-    pub fn selection(&self) -> Result<Option<String>, PasteError> {
+    pub fn selected(&self) -> Result<Option<Selection>, PasteError> {
         self.ask(|call, answer| Event::Selection { call, answer })
     }
 
-    pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
-        let text = text.into();
-        self.ask(|call, answer| Event::Replace { text, call, answer })
+    pub fn replace(&self, text: &str, was: &Selection) -> Result<Replaced, PasteError> {
+        let (text, was) = (text.into(), was.clone());
+        self.ask(|call, answer| Event::Replace {
+            text,
+            was,
+            call,
+            answer,
+        })
     }
 
     pub fn snip(&self) -> Result<Snip, SnipError> {
@@ -218,8 +244,11 @@ struct Keys {
     press: Box<dyn FnMut(Shortcut) -> Result<(), PasteError>>,
     /// The process whose window is in front, Tyts's own too.
     front: Box<dyn FnMut() -> Option<i64>>,
+    /// The window in front.
+    place: Box<dyn FnMut() -> Option<Place>>,
     /// The person holds ⌘: a copy made now is theirs.
     copies: Box<dyn FnMut() -> bool>,
+    now: Box<dyn FnMut() -> Instant>,
 }
 
 struct Worker {
@@ -227,8 +256,6 @@ struct Worker {
     events: Receiver<Event>,
     began: Instant,
     keys: Keys,
-    /// What was in front when the selection was read.
-    selected_in: Option<Option<i64>>,
     late: Option<Late<Option<i64>>>,
 }
 
@@ -253,8 +280,13 @@ impl Worker {
 
     fn take(&mut self, event: Option<Event>) -> bool {
         match event {
-            Some(Event::Paste { text, call, answer }) => {
-                let _ = answer.send(self.paste(&text, &call, None)); // no one waits any more
+            Some(Event::Paste {
+                text,
+                place,
+                call,
+                answer,
+            }) => {
+                let _ = answer.send(self.paste(&text, &call, place.as_ref(), None)); // no one waits any more
             }
             Some(Event::Copy { text, call, answer }) => {
                 let _ = answer.send(self.copy(&text, &call)); // no one waits any more
@@ -262,8 +294,13 @@ impl Worker {
             Some(Event::Selection { call, answer }) => {
                 let _ = answer.send(self.selection(&call)); // no one waits any more
             }
-            Some(Event::Replace { text, call, answer }) => {
-                let _ = answer.send(self.replace(&text, &call)); // no one waits any more
+            Some(Event::Replace {
+                text,
+                was,
+                call,
+                answer,
+            }) => {
+                let _ = answer.send(self.replace(&text, &was, &call)); // no one waits any more
             }
             Some(Event::Read { .. }) => {} // a second look at a text already pasted
             Some(Event::Stop) => {
@@ -311,11 +348,10 @@ impl Worker {
         }
     }
 
-    fn selection(&mut self, call: &Call) -> Result<Option<String>, PasteError> {
+    fn selection(&mut self, call: &Call) -> Result<Option<Selection>, PasteError> {
         self.late = None;
-        self.selected_in = None;
         (self.keys.allowed)()?;
-        let copied = self.borrow_and_copy(call);
+        let copied = self.borrow_and_copy(call, None);
         let back_in = match copied {
             Ok(Some(_)) => GOES_ON_MS,
             _ if self.late.is_some() => LATE_COPY_MS,
@@ -326,19 +362,30 @@ impl Worker {
         copied
     }
 
-    fn borrow_and_copy(&mut self, call: &Call) -> Result<Option<String>, PasteError> {
+    /// `only`: nothing is pressed anywhere else.
+    fn borrow_and_copy(
+        &mut self,
+        call: &Call,
+        only: Option<&Place>,
+    ) -> Result<Option<Selection>, PasteError> {
         self.guard.hold()?;
         let by = (call.at + PRESSED_BY).min(Instant::now() + LET_GO);
         (self.keys.let_go)(by);
         // Something the person has copied meanwhile is what goes back: held anew, until what is
         // there is what is kept.
         let mut tries = 0..PASTES;
-        let (front, holds, before) = loop {
+        let (place, front, holds, before) = loop {
             tries.next().ok_or(PasteError::Busy)?;
             self.guard.hold()?;
+            // These may take a while, so first.
+            let place = match only {
+                Some(only) if !only.is_there() => return Err(PasteError::Moved),
+                Some(only) => Some(only.clone()),
+                None => (self.keys.place)(),
+            };
             let (front, holds) = ((self.keys.front)(), (self.keys.copies)());
             if let Some(before) = self.guard.replaceable() {
-                break (front, holds, before);
+                break (place, front, holds, before);
             }
         };
         if !call.is_wanted(PRESSED_BY) {
@@ -362,8 +409,7 @@ impl Worker {
                 Copied::Yes => match self.guard.clipboard().text(sequence) {
                     Ok(text) => {
                         self.guard.claim(sequence);
-                        self.selected_in = text.is_some().then_some(front);
-                        return Ok(text);
+                        return Ok(text.map(|text| Selection { text, place }));
                     }
                     Err(_) if copying.is_over(Instant::now()) => return Ok(None),
                     Err(_) => {}
@@ -381,20 +427,48 @@ impl Worker {
         }
     }
 
-    fn replace(&mut self, text: &str, call: &Call) -> Result<bool, PasteError> {
-        let front = self.selected_in.ok_or(PasteError::Moved)?;
-        if self.paste(text, call, Some(front))? == Landed::NotRead {
-            return Ok(false);
+    fn replace(
+        &mut self,
+        text: &str,
+        was: &Selection,
+        call: &Call,
+    ) -> Result<Replaced, PasteError> {
+        let place = was.place.as_ref().ok_or(PasteError::Moved)?;
+        match self.paste(text, call, Some(place), Some(&was.text)) {
+            Ok(Landed::Read) => {}
+            Ok(Landed::NotRead) => return Ok(Replaced::NotRead),
+            // There was no time to look.
+            Err(PasteError::Busy) if !call.is_wanted(PRESSED_BY) => return Err(PasteError::Moved),
+            Err(e) => return Err(e),
         }
         let Some(steps) = arrows(text) else {
-            return Ok(false);
+            return Ok(Replaced::NotSelected);
         };
         thread::sleep(BEFORE_ARROWS);
         // The text is there by now: what stops the arrows is no error.
-        Ok((self.keys.let_go)(Instant::now() + LET_GO)
-            && (self.keys.front)() == front
+        let selected = (self.keys.let_go)(Instant::now() + LET_GO)
+            && place.is_there()
             && call.is_wanted(ANSWERED_BY)
-            && (self.keys.press)(Shortcut::SelectBack(steps)).is_ok())
+            && (self.keys.press)(Shortcut::SelectBack(steps)).is_ok();
+        Ok(if selected {
+            Replaced::Selected
+        } else {
+            Replaced::NotSelected
+        })
+    }
+
+    /// Copies what is selected in `place` once more: whether it is still `was`.
+    fn look_at_the_selection(
+        &mut self,
+        was: &str,
+        place: Option<&Place>,
+        call: &Call,
+    ) -> Result<(), PasteError> {
+        let selected = self.borrow_and_copy(call, place)?;
+        if selected.is_none_or(|selected| selected.text != was) {
+            return Err(PasteError::Moved);
+        }
+        Ok(())
     }
 
     fn copy(&mut self, text: &str, call: &Call) -> Result<(), PasteError> {
@@ -406,20 +480,22 @@ impl Worker {
         Ok(self.guard.copy(text, || call.is_wanted(COPIED_BY))?)
     }
 
-    /// `into`: only with that in front.
+    /// Only in `place`, and only over the text `was`, if they are given.
     fn paste(
         &mut self,
         text: &str,
         call: &Call,
-        into: Option<Option<i64>>,
+        place: Option<&Place>,
+        was: Option<&str>,
     ) -> Result<Landed, PasteError> {
         self.late = None;
         (self.keys.allowed)()?;
-        match self.borrow_and_press(text, call, into) {
+        match self.borrow_and_press(text, call, place, was) {
             Ok(pressed) => Ok(self.wait_for_the_read(pressed)),
             Err(e) => {
-                // Kept for later when it cannot go back now.
-                self.guard.release(Some(0), self.now());
+                // Kept for later when it cannot go back now, or a copy may still come over it.
+                let back_in = if self.late.is_some() { LATE_COPY_MS } else { 0 };
+                self.guard.release(Some(back_in), self.now());
                 self.put_back_in_time();
                 Err(e)
             }
@@ -431,7 +507,8 @@ impl Worker {
         &mut self,
         text: &str,
         call: &Call,
-        into: Option<Option<i64>>,
+        place: Option<&Place>,
+        was: Option<&str>,
     ) -> Result<Instant, PasteError> {
         let by = call.at + PRESSED_BY;
         let in_time = || {
@@ -441,29 +518,54 @@ impl Worker {
                 Err(PasteError::Busy)
             }
         };
-        for _ in 0..PASTES {
+        let tries = if was.is_some() { LOOKS } else { PASTES };
+        for _ in 0..tries {
             self.guard.hold()?;
             in_time()?;
-            self.guard.write(text, true)?;
+            if let Some(was) = was {
+                self.look_at_the_selection(was, place, call)?;
+            }
+            let looked = (self.keys.now)();
+            let written = if was.is_some() {
+                self.guard.write_over_the_same(text, true)
+            } else {
+                self.guard.write(text, true)
+            };
+            // The person did something: what is selected may be another thing by now.
+            if was.is_some() && written == Err(Trouble::Changed) {
+                continue;
+            }
+            written?;
             in_time()?;
             // Right before the press: a key that went down while the clipboard was being read
             // counts too. One held longer does not stop the paste, or the phrase would not be
             // typed: Tyts's own events say that ⌘ alone is down.
             (self.keys.let_go)(by.min(Instant::now() + LET_GO));
             in_time()?;
-            if into.is_some_and(|front| (self.keys.front)() != front) {
+            // After all the waiting. It may take a while itself.
+            if place.is_some_and(|place| !place.is_there()) {
                 return Err(PasteError::Moved);
             }
+            in_time()?;
             // Else the program in front would get what the person has just copied. As with a
             // write, a copy made between this look and the press cannot be seen.
-            if self.guard.is_ours() {
+            let is_ours = self.guard.is_ours();
+            // After all that is asked: any of it may take long.
+            if was.is_some() && (self.keys.now)() - looked > SHORT {
+                continue;
+            }
+            if is_ours {
                 let pressed = Instant::now();
                 (self.keys.press)(Shortcut::Paste)?;
                 self.guard.pasted();
                 return Ok(pressed);
             }
         }
-        Err(PasteError::Busy)
+        Err(if was.is_some() {
+            PasteError::Moved
+        } else {
+            PasteError::Busy
+        })
     }
 
     fn wait_for_the_read(&mut self, pressed: Instant) -> Landed {
@@ -546,8 +648,14 @@ fn copies() -> bool {
     held().contains(CGEventFlags::MaskCommand)
 }
 
-fn front_program() -> Option<i64> {
-    first_plain(&windows(), None).map(|w| w.pid)
+/// The process and the number of the first window on the screen.
+pub fn first_window() -> Option<(i64, i64)> {
+    first_plain(&windows(), None).map(|w| (w.pid, w.number))
+}
+
+/// Tyts too, when its window is the first.
+pub fn front_program() -> Option<i64> {
+    first_window().map(|(pid, _)| pid)
 }
 
 fn press(shortcut: Shortcut) -> Result<(), PasteError> {
@@ -647,6 +755,8 @@ impl Clipboard for Board {
     type Saved = Items;
 
     fn sequence(&self) -> i64 {
+        #[cfg(test)]
+        tests::while_counting();
         self.board.changeCount() as i64
     }
 
@@ -873,11 +983,22 @@ impl Promise {
 }
 
 pub struct Seen {
+    /// No other window has it.
+    pub number: i64,
     pub pid: i64,
     pub layer: i64,
     pub alpha: f64,
     /// In points, from the top left of the main screen.
     pub bounds: CGRect,
+}
+
+impl Seen {
+    /// Layer 0 is that of plain windows. Some programs keep helper windows there, a few points in
+    /// size or transparent.
+    pub fn is_plain(&self) -> bool {
+        let size = self.bounds.size;
+        self.layer == 0 && self.alpha > 0.0 && size.width >= 40.0 && size.height >= 40.0
+    }
 }
 
 pub fn front_window() -> Option<Rect> {
@@ -899,8 +1020,9 @@ pub fn windows() -> Vec<Seen> {
 
 fn seen_in(window: &CFDictionary<CFString, CFType>) -> Option<Seen> {
     // SAFETY: constants of the framework's.
-    let (pid, layer, alpha, place) = unsafe {
+    let (id, pid, layer, alpha, place) = unsafe {
         (
+            kCGWindowNumber,
             kCGWindowOwnerPID,
             kCGWindowLayer,
             kCGWindowAlpha,
@@ -913,6 +1035,7 @@ fn seen_in(window: &CFDictionary<CFString, CFType>) -> Option<Seen> {
     // SAFETY: the dictionary is the one the system made of a CGRect; `bounds` outlives the call.
     unsafe { CGRectMakeWithDictionaryRepresentation(Some(&place), &mut bounds) }.then_some(())?;
     Some(Seen {
+        number: number(id)?.as_i64()?,
         pid: number(pid)?.as_i64()?,
         layer: number(layer)?.as_i64()?,
         alpha: number(alpha)?.as_f64()?,
@@ -924,17 +1047,9 @@ fn in_front(windows: &[Seen], own: i64) -> Option<CGRect> {
     first_plain(windows, Some(own)).map(|w| w.bounds)
 }
 
-/// The first one that is not of the process `but`. Layer 0 is that of plain windows. Some programs
-/// keep helper windows there, a few points in size or transparent.
+/// The first one that is not of the process `but`.
 fn first_plain(windows: &[Seen], but: Option<i64>) -> Option<&Seen> {
-    windows.iter().find(|w| {
-        let size = w.bounds.size;
-        w.layer == 0
-            && Some(w.pid) != but
-            && w.alpha > 0.0
-            && size.width >= 40.0
-            && size.height >= 40.0
-    })
+    windows.iter().find(|w| Some(w.pid) != but && w.is_plain())
 }
 
 /// The screens, the main one first, in points.
@@ -963,9 +1078,10 @@ pub fn whole(bounds: CGRect) -> Rect {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::MutexGuard;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use objc2_core_foundation::{CGPoint, CGSize};
     use objc2_core_graphics::CGEventType;
@@ -1550,7 +1666,9 @@ mod tests {
                 }),
                 press: Box::new(move |_| press(&pressed)),
                 front: Box::new(|| Some(1)),
+                place: Box::new(|| None),
                 copies: Box::new(|| false),
+                now: Box::new(Instant::now),
             };
             (Board::new(board, tell, main), keys)
         })
@@ -1705,6 +1823,98 @@ mod tests {
         assert_eq!(read(&desk.own.0).as_deref(), Some("second"));
     }
 
+    /// A place that is right until `left` is set, and tells when it is asked about.
+    fn place(left: &Arc<AtomicBool>, asked: &Sender<&'static str>) -> Place {
+        let (left, asked) = (Arc::clone(left), asked.clone());
+        Place::Made(Arc::new(move || {
+            asked.send("looks").unwrap();
+            !left.load(Ordering::SeqCst)
+        }))
+    }
+
+    #[test]
+    fn a_text_for_a_window_is_pasted_there_after_a_look_right_before_the_press() {
+        let (tell, told) = channel();
+        let (waits, presses) = (tell.clone(), tell.clone());
+        let desk = desk_with(
+            || true,
+            move |_, _| waits.send("waits").unwrap(),
+            move |board| {
+                presses.send("presses").unwrap();
+                assert_eq!(read(board).as_deref(), Some("проба"));
+                Ok(())
+            },
+        );
+        let place = place(&Arc::default(), &tell);
+        assert_eq!(desk.pasting.paste_into("проба", place), Ok(Landed::Read));
+        let told: Vec<_> = told.try_iter().collect();
+        assert_eq!(told, ["waits", "looks", "presses"]);
+        settle();
+        assert!(mine(&desk));
+    }
+
+    #[test]
+    fn who_goes_to_another_window_while_the_keys_are_waited_for_gets_no_text_there() {
+        for tries in [1, 2] {
+            let left = Arc::new(AtomicBool::new(false));
+            let (tell, told) = channel();
+            let (leaves, presses) = (Arc::clone(&left), tell.clone());
+            let turn = AtomicU32::new(0);
+            let desk = desk_with(
+                || true,
+                move |board, _| {
+                    // At the first of two they copy something, and it is tried again.
+                    if turn.fetch_add(1, Ordering::SeqCst) + 1 == tries {
+                        leaves.store(true, Ordering::SeqCst);
+                    } else {
+                        copy(board, "their new copy");
+                    }
+                },
+                move |_| {
+                    presses.send("presses").unwrap();
+                    Ok(())
+                },
+            );
+            let pasted = desk.pasting.paste_into("проба", place(&left, &tell));
+            assert_eq!(pasted, Err(PasteError::Moved));
+            assert!(told.try_iter().all(|what| what == "looks"));
+            if tries == 1 {
+                assert!(mine(&desk));
+            } else {
+                assert_eq!(read(&desk.own.0).as_deref(), Some("their new copy"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_that_takes_too_long_ends_the_paste() {
+        let (press, pressed) = channel();
+        let desk = desk_with(
+            || true,
+            |_, _| {},
+            move |_| {
+                press.send(()).unwrap();
+                Ok(())
+            },
+        );
+        let mut call = Call::now();
+        call.at -= PRESSED_BY - Duration::from_millis(300);
+        let (answer, answered) = channel();
+        let paste = Event::Paste {
+            text: "проба".into(),
+            place: Some(Place::Made(Arc::new(|| {
+                thread::sleep(Duration::from_millis(400));
+                true
+            }))),
+            call,
+            answer,
+        };
+        desk.pasting.tell.lock().unwrap().send(paste).unwrap();
+        let answer = answered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(answer, Err(PasteError::Busy));
+        assert!(pressed.try_recv().is_err(), "nothing was pressed");
+    }
+
     #[test]
     fn both_tries_and_the_waiting_for_keys_fit_into_one_time() {
         let (tell, told) = channel();
@@ -1732,6 +1942,7 @@ mod tests {
         let (answer, answered) = channel();
         let paste = Event::Paste {
             text: "проба".into(),
+            place: None,
             call,
             answer,
         };
@@ -1823,6 +2034,7 @@ mod tests {
         let (answer, _answered) = channel();
         let paste = Event::Paste {
             text: "проба".into(),
+            place: None,
             call: Call::now(),
             answer,
         };
@@ -1845,6 +2057,7 @@ mod tests {
         let (answer, answered) = channel();
         let paste = Event::Paste {
             text: "проба".into(),
+            place: None,
             call,
             answer,
         };
@@ -1892,10 +2105,25 @@ mod tests {
         /// What ⌘C copies, and after how many looks; 0 is at once.
         selected: Option<(&'static str, u32)>,
         front: i64,
+        /// Of the program in front, as it tells it.
+        window: Option<u32>,
         /// The person holds ⌘.
         holds: bool,
         pressed: Vec<Shortcut>,
         pasted: Option<String>,
+        /// The program does not read what is pasted.
+        ignores: bool,
+        /// Each as the modifiers are waited for once more.
+        waits: VecDeque<Act>,
+        /// Each as a text is being written to the clipboard once more.
+        writes: VecDeque<Act>,
+        /// The worker's clock goes only as the tests say.
+        time: Duration,
+        /// How long the program takes to tell its window.
+        window_takes: Duration,
+        /// How long the system then takes to tell whether the clipboard has changed.
+        count_takes: Duration,
+        window_told: bool,
         /// Each after so many more looks at what is in front: a busy computer looks seldom, and in
         /// time alone an act could pass unseen. That look still tells of what was before.
         acts: Vec<(u32, Act)>,
@@ -1926,6 +2154,12 @@ mod tests {
         }
     }
 
+    impl Pasting {
+        fn selection(&self) -> Result<Option<String>, PasteError> {
+            Ok(self.selected()?.map(|selected| selected.text))
+        }
+    }
+
     fn copies_theirs(_: &mut There, board: &NSPasteboard) {
         copy(board, "theirs");
     }
@@ -1935,24 +2169,66 @@ mod tests {
         there: Arc<Mutex<There>>,
     }
 
+    thread_local! {
+        /// On the worker's thread.
+        static WHILE_WRITING: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+        static WHILE_COUNTING: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// As a board looks at the number of the latest change.
+    pub fn while_counting() {
+        WHILE_COUNTING.with_borrow(|act| {
+            if let Some(act) = act {
+                act();
+            }
+        });
+    }
+
+    const LONGER: Duration = SHORT.saturating_add(Duration::from_millis(1));
+
     impl Field {
         fn new(selected: Option<(&'static str, u32)>) -> Field {
             let there = Arc::new(Mutex::new(There {
                 selected,
                 front: 1,
+                window: Some(10),
                 ..There::default()
             }));
             let own = Own::new();
             own.put(&[&[(TEXT, b"mine")]]);
+            let pasting = Field::start(&own, &there);
+            Field {
+                desk: Desk { own, pasting },
+                there,
+            }
+        }
+
+        fn start(own: &Own, there: &Arc<Mutex<There>>) -> Pasting {
             let name = own.0.name().to_string();
-            let its = there.clone();
-            let pasting = Pasting::with(Fake::new("").snips, move |tell| {
+            let its = Arc::clone(there);
+            Pasting::with(Fake::new("").snips, move |tell| {
                 let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
-                let (pressed, front, copies) = (its.clone(), its.clone(), its);
-                let (of_keys, looked) = (board.clone(), board.clone());
+                let (pressed, front, copies) = (its.clone(), its.clone(), its.clone());
+                let (of_keys, looked, waited) = (board.clone(), board.clone(), board.clone());
+                let (waits, writes) = (its.clone(), its.clone());
+                let (clock, counts) = (its.clone(), its.clone());
+                let (windows, began) = (its, Instant::now());
+                WHILE_COUNTING.set(Some(Box::new(move || {
+                    let mut there = counts.lock().unwrap();
+                    if std::mem::take(&mut there.window_told) {
+                        let takes = there.count_takes;
+                        there.time += takes;
+                    }
+                })));
                 let keys = Keys {
                     allowed: Box::new(|| Ok(())),
-                    let_go: Box::new(|_| true),
+                    let_go: Box::new(move |_| {
+                        let mut there = waits.lock().unwrap();
+                        if let Some(act) = there.waits.pop_front() {
+                            act(&mut there, &waited);
+                        }
+                        true
+                    }),
                     press: Box::new(move |shortcut| {
                         let mut there = pressed.lock().unwrap();
                         there.pressed.push(shortcut);
@@ -1961,21 +2237,63 @@ mod tests {
                             (Shortcut::Copy, Some((text, looks))) => {
                                 there.after(looks, move |_, board| copy(board, text));
                             }
-                            (Shortcut::Paste, _) => there.pasted = read(&of_keys),
+                            (Shortcut::Paste, _) if !there.ignores => {
+                                there.pasted = read(&of_keys);
+                            }
                             _ => {}
                         }
                         Ok(())
                     }),
                     front: Box::new(move || Some(front.lock().unwrap().look(&looked))),
+                    place: Box::new(move || {
+                        let was = windows.lock().unwrap().window;
+                        let its = Arc::clone(&windows);
+                        let is_there = move || {
+                            let mut there = its.lock().unwrap();
+                            let takes = there.window_takes;
+                            there.time += takes;
+                            there.window_told = true;
+                            was.is_some() && there.window == was
+                        };
+                        Some(Place::Made(Arc::new(is_there)))
+                    }),
                     copies: Box::new(move || copies.lock().unwrap().holds),
+                    now: Box::new(move || began + clock.lock().unwrap().time),
                 };
-                (Board::new(board, tell, || false), keys)
+                let wrote = board.clone();
+                WHILE_WRITING.set(Some(Box::new(move || {
+                    let mut there = writes.lock().unwrap();
+                    if let Some(act) = there.writes.pop_front() {
+                        act(&mut there, &wrote);
+                    }
+                })));
+                let main_answers = || {
+                    WHILE_WRITING.with_borrow(|act| act.as_ref().unwrap()());
+                    true
+                };
+                (Board::new(board, tell, main_answers), keys)
             })
-            .unwrap();
-            Field {
-                desk: Desk { own, pasting },
-                there,
-            }
+            .unwrap()
+        }
+
+        fn selected(&self) -> Selection {
+            self.desk.pasting.selected().unwrap().unwrap()
+        }
+
+        fn replace(&self, was: &Selection) -> Result<Replaced, PasteError> {
+            self.desk.pasting.replace("привет", was)
+        }
+
+        /// What happens as the modifiers are waited for: before ⌘C, then before ⌘V.
+        fn waits<const N: usize>(&self, acts: [Act; N]) {
+            self.there().waits = acts.into();
+        }
+
+        /// Nothing was pasted, and what the person had is back.
+        fn is_as_it_was(&self) {
+            assert_eq!(self.there().pasted, None);
+            assert!(!self.there().pressed.contains(&Shortcut::Paste));
+            comes_back(&self.desk);
         }
 
         fn there(&self) -> MutexGuard<'_, There> {
@@ -2061,8 +2379,6 @@ mod tests {
             self.acts();
             thread::sleep(Duration::from_millis(LATE_COPY_MS + 200));
             assert_eq!(read(&self.desk.own.0).as_deref(), Some(text));
-            let replaced = self.desk.pasting.replace_selection("x");
-            assert_eq!(replaced, Err(PasteError::Moved));
         }
     }
 
@@ -2224,14 +2540,15 @@ mod tests {
     fn a_selection_is_replaced_and_selected_again() {
         let field = Field::new(Some(("ghbdtn", 0)));
         for _ in 0..2 {
-            assert!(field.desk.pasting.selection().unwrap().is_some());
-            assert_eq!(field.desk.pasting.replace_selection("привет"), Ok(true));
+            let was = field.selected();
+            assert_eq!(field.replace(&was), Ok(Replaced::Selected));
             let mut there = field.there();
             assert_eq!(there.pasted.take().as_deref(), Some("привет"));
             let pressed = std::mem::take(&mut there.pressed);
+            let copy = Shortcut::Copy;
             assert_eq!(
                 pressed,
-                [Shortcut::Copy, Shortcut::Paste, Shortcut::SelectBack(6)]
+                [copy, copy, Shortcut::Paste, Shortcut::SelectBack(6)]
             );
         }
         comes_back(&field.desk);
@@ -2240,23 +2557,242 @@ mod tests {
     #[test]
     fn a_text_that_arrows_may_miss_is_pasted_and_not_selected() {
         let field = Field::new(Some(("x", 0)));
-        assert!(field.desk.pasting.selection().unwrap().is_some());
-        assert_eq!(field.desk.pasting.replace_selection("😀"), Ok(false));
+        let was = field.selected();
+        let replaced = field.desk.pasting.replace("😀", &was);
+        assert_eq!(replaced, Ok(Replaced::NotSelected));
         let there = field.there();
         assert_eq!(there.pasted.as_deref(), Some("😀"));
-        assert_eq!(there.pressed, [Shortcut::Copy, Shortcut::Paste]);
+        assert_eq!(there.pressed.last(), Some(&Shortcut::Paste));
     }
 
     #[test]
-    fn nothing_is_pasted_into_another_program_or_with_no_selection() {
+    fn who_leaves_right_after_the_paste_gets_no_arrows() {
         let field = Field::new(Some(("x", 0)));
-        let pasting = &field.desk.pasting;
-        assert_eq!(pasting.replace_selection("y"), Err(PasteError::Moved));
-        assert!(pasting.selection().unwrap().is_some());
-        field.there().front = 2;
-        assert_eq!(pasting.replace_selection("y"), Err(PasteError::Moved));
-        assert_eq!(field.there().pressed, [Shortcut::Copy]);
+        let was = field.selected();
+        field.waits([
+            Box::new(|_, _| {}),
+            Box::new(|_, _| {}),
+            Box::new(|there, _| there.window = Some(20)),
+        ]);
+        assert_eq!(field.replace(&was), Ok(Replaced::NotSelected));
+        assert_eq!(field.there().pressed.last(), Some(&Shortcut::Paste));
+    }
+
+    #[test]
+    fn a_program_that_takes_no_text_is_told() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().ignores = true;
+        assert_eq!(field.replace(&was), Ok(Replaced::NotRead));
+        assert_eq!(field.there().pressed.last(), Some(&Shortcut::Paste));
         comes_back(&field.desk);
+    }
+
+    #[test]
+    fn another_selection_does_not_take_the_place_of_the_first() {
+        let field = Field::new(Some(("first", 0)));
+        let was = field.selected();
+        {
+            let mut there = field.there();
+            (there.selected, there.window) = (Some(("second", 0)), Some(20));
+        }
+        assert_eq!(field.selected().text(), "second");
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.is_as_it_was();
+        {
+            let mut there = field.there();
+            (there.selected, there.window) = (Some(("first", 0)), Some(10));
+        }
+        assert_eq!(field.replace(&was), Ok(Replaced::Selected));
+    }
+
+    #[test]
+    fn a_selection_outlives_its_paster() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        let Field {
+            desk: Desk { own, pasting },
+            there,
+        } = field;
+        drop(pasting);
+        let pasting = Field::start(&own, &there);
+        let desk = Desk { own, pasting };
+        let field = Field { desk, there };
+        assert_eq!(field.replace(&was), Ok(Replaced::Selected));
+        comes_back(&field.desk);
+    }
+
+    #[test]
+    fn who_goes_to_another_window_while_the_keys_are_waited_for_keeps_the_text_there() {
+        let nothing = || -> Act { Box::new(|_, _| {}) };
+        let leaves = || -> Act { Box::new(|there, _| there.window = Some(20)) };
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().pressed.clear();
+        // Before the look at the selection nothing is pressed there, not even ⌘C.
+        field.waits([leaves()]);
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        assert_eq!(field.there().pressed, []);
+        field.is_as_it_was();
+        field.there().window = Some(10);
+        field.waits([nothing(), leaves()]);
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.is_as_it_was();
+    }
+
+    #[test]
+    fn every_try_looks_at_the_window_and_at_the_selection_anew() {
+        let changes: [fn(&mut There); 2] = [
+            |there| there.window = Some(20),
+            |there| there.selected = Some(("y", 0)),
+        ];
+        for change in changes {
+            let field = Field::new(Some(("x", 0)));
+            let was = field.selected();
+            // The person copies something right before ⌘V, and it is tried again.
+            field.waits([
+                Box::new(|_, _| {}),
+                Box::new(copies_theirs),
+                Box::new(move |there, _| change(there)),
+            ]);
+            assert_eq!(field.replace(&was), Err(PasteError::Moved));
+            assert_eq!(field.there().pasted, None);
+            let back = || read(&field.desk.own.0).as_deref() == Some("theirs");
+            until("their copy has not gone back", back);
+        }
+    }
+
+    #[test]
+    fn a_text_is_not_pasted_over_another_selection_of_the_same_window() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().selected = Some(("y", 1));
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.is_as_it_was();
+    }
+
+    #[test]
+    fn a_selection_that_is_gone_is_not_replaced_and_a_late_copy_is_taken_back() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().selected = None;
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.after(1, |_, board| copy(board, "late"));
+        field.acts();
+        field.is_as_it_was();
+    }
+
+    #[test]
+    fn keys_pressed_after_the_look_make_it_look_again() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        let selects = |there: &mut There, _: &NSPasteboard| {
+            there.time += LONGER; // Shift is held, with an arrow
+            there.selected = Some(("xy", 0));
+        };
+        field.waits([Box::new(|_, _| {}), Box::new(selects)]);
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.is_as_it_was();
+    }
+
+    #[test]
+    fn a_clipboard_that_took_long_or_changed_makes_it_look_again() {
+        let another = |there: &mut There| there.selected = Some(("y", 0));
+        let slow = move |there: &mut There, _: &NSPasteboard| {
+            another(there);
+            there.time += LONGER;
+        };
+        let changed = move |there: &mut There, board: &NSPasteboard| {
+            another(there);
+            copy(board, "theirs");
+        };
+        let writes: [(Act, &str); 2] = [(Box::new(slow), "mine"), (Box::new(changed), "theirs")];
+        for (write, has) in writes {
+            let field = Field::new(Some(("x", 0)));
+            let was = field.selected();
+            field.there().writes = [write].into();
+            assert_eq!(field.replace(&was), Err(PasteError::Moved));
+            assert_eq!(field.there().pasted, None);
+            let back = || read(&field.desk.own.0).as_deref() == Some(has);
+            until("the clipboard has not gone back", back);
+        }
+    }
+
+    /// Only the time is lost.
+    #[test]
+    fn a_clipboard_that_took_long_once_does_not_stop_it() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().writes = [Box::new(|there: &mut There, _: &NSPasteboard| {
+            there.time += LONGER;
+        }) as Act]
+        .into();
+        assert_eq!(field.replace(&was), Ok(Replaced::Selected));
+        comes_back(&field.desk);
+    }
+
+    #[test]
+    fn a_program_that_always_tells_its_window_late_is_left_alone() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().window_takes = LONGER;
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        // Each look is a ⌘C, and nothing else was pressed.
+        assert_eq!(field.there().pressed, [Shortcut::Copy; 1 + LOOKS as usize]);
+        field.is_as_it_was();
+        // In time, if only just.
+        field.there().window_takes = SHORT;
+        assert_eq!(field.replace(&was), Ok(Replaced::Selected));
+    }
+
+    /// The last thing that is asked before the press.
+    #[test]
+    fn a_system_that_tells_of_the_clipboard_late_is_waited_for_in_the_same_time() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.there().window_takes = SHORT - Duration::from_millis(1);
+        field.there().count_takes = Duration::from_millis(10);
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        assert_eq!(field.there().pressed, [Shortcut::Copy; 1 + LOOKS as usize]);
+        field.is_as_it_was();
+        field.there().count_takes = Duration::from_millis(1);
+        assert_eq!(field.replace(&was), Ok(Replaced::Selected));
+    }
+
+    #[test]
+    fn a_dictated_text_is_pasted_however_slow_the_computer_is() {
+        let field = Field::new(None);
+        let there = Arc::clone(&field.there);
+        let place = Place::Made(Arc::new(move || {
+            there.lock().unwrap().time += LONGER * 20;
+            true
+        }));
+        let pasted = field.desk.pasting.paste_into("привет", place);
+        assert!(pasted.is_ok(), "{pasted:?}");
+        assert_eq!(field.there().time, LONGER * 20);
+        assert_eq!(field.there().pressed, [Shortcut::Paste]);
+        assert_eq!(field.there().pasted.as_deref(), Some("привет"));
+        comes_back(&field.desk);
+    }
+
+    #[test]
+    fn no_time_to_look_is_no_paste() {
+        let field = Field::new(Some(("x", 0)));
+        let was = field.selected();
+        field.waits([Box::new(|_, _| thread::sleep(PRESSED_BY))]);
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        field.is_as_it_was();
+    }
+
+    #[test]
+    fn a_text_from_an_unknown_window_is_told_and_not_replaced() {
+        let field = Field::new(Some(("x", 0)));
+        field.there().window = None;
+        let was = field.selected();
+        assert_eq!(was.text(), "x");
+        assert_eq!(field.replace(&was), Err(PasteError::Moved));
+        assert_eq!(field.there().pressed, [Shortcut::Copy]);
+        field.is_as_it_was();
     }
 
     fn seen(pid: i64, layer: i64, x: f64, width: f64) -> Seen {
@@ -2267,6 +2803,7 @@ mod tests {
         };
         let bounds = CGRect { origin, size };
         Seen {
+            number: 1,
             pid,
             layer,
             alpha: 1.0,
