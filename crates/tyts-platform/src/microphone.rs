@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 
-use crate::rate::{RATE, To16k};
+use crate::rate::{RATE, ToRate};
 use crate::{Access, Permission, access};
 
 /// How long the first sound may take. A Bluetooth headset needs up to a second.
@@ -290,7 +290,7 @@ impl Line {
 struct Ear {
     channels: usize,
     rate: usize,
-    to_16k: To16k,
+    to_16k: ToRate,
     sound: Vec<f32>,
     /// Frames of the device taken, and how many may be.
     taken: usize,
@@ -314,7 +314,7 @@ impl Ear {
         if channels == 0 || rate == 0 {
             return Err(ErrorKind::UnsupportedConfig);
         }
-        let to_16k = To16k::new(rate).ok_or(ErrorKind::UnsupportedConfig)?;
+        let to_16k = ToRate::new(rate, RATE).ok_or(ErrorKind::UnsupportedConfig)?;
         let frames = |rate: usize| (limit.as_secs_f64() * rate as f64).round() as usize;
         Ok(Ear {
             channels,

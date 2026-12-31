@@ -7,10 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Data, DeviceId, ErrorKind, FromSample, InputCallbackInfo, SampleFormat};
+use cpal::{Data, DeviceId, ErrorKind, FromSample, InputCallbackInfo};
 
-use crate::keep::{Device, End, Fails, Kept, PACE, Pace, keep};
-use crate::rate::{RATE, To16k};
+use crate::keep::{Device, End, Fails, Kept, PACE, Pace, can_be, keep};
+use crate::rate::{RATE, ToRate};
 use crate::{Access, MicError, Permission, access, sys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,12 +96,7 @@ fn hearing(
     ears: &Ears,
 ) -> Result<cpal::Stream, ErrorKind> {
     let format = config.sample_format();
-    if !matches!(
-        format,
-        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32
-    ) {
-        return Err(ErrorKind::UnsupportedConfig);
-    }
+    can_be(format)?;
     ears.takes(config.channels().into(), config.sample_rate() as usize)?;
     let (hears, fails) = (ears.clone(), ears.clone());
     let hear = move |sound: &Data, info: &InputCallbackInfo| {
@@ -259,7 +254,7 @@ const QUIET: Duration = Duration::from_millis(500);
 struct Pipe {
     channels: usize,
     rate: usize,
-    to_16k: To16k,
+    to_16k: ToRate,
     clock: Clock,
     /// Ready, less than a portion.
     sound: Vec<f32>,
@@ -279,7 +274,7 @@ impl Pipe {
         Some(Pipe {
             channels,
             rate,
-            to_16k: To16k::new(rate)?,
+            to_16k: ToRate::new(rate, RATE)?,
             clock: Clock::new(rate, Instant::now()),
             sound: Vec::new(),
             taken: 0,
@@ -336,7 +331,7 @@ impl Pipe {
         if !self.sound.is_empty() {
             self.give();
         }
-        if let Some(fresh) = To16k::new(self.rate) {
+        if let Some(fresh) = ToRate::new(self.rate, RATE) {
             self.to_16k = fresh;
         }
         (self.taken, self.given) = (0, 0);
@@ -430,17 +425,10 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
-    use std::sync::Condvar;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 
     use super::*;
-
-    const PACE: Pace = Pace {
-        look: Duration::from_millis(20),
-        patience: Duration::from_millis(400),
-        again: Duration::from_millis(5),
-    };
+    use crate::keep::fake::{Fake, LONG, PACE, amount};
 
     fn seconds(s: f64) -> Duration {
         Duration::from_secs_f64(s)
@@ -458,17 +446,6 @@ mod tests {
                 Sound::Lost => panic!("lost"),
             })
             .collect()
-    }
-
-    /// How much of `hz` there is in the sound: the amplitude of such a sine.
-    fn amount(sound: &[f32], hz: f32) -> f32 {
-        let (mut sin, mut cos) = (0.0, 0.0);
-        for (i, x) in sound.iter().enumerate() {
-            let at = TAU * hz * i as f32 / RATE as f32;
-            sin += x * at.sin();
-            cos += x * at.cos();
-        }
-        2.0 * (sin * sin + cos * cos).sqrt() / sound.len() as f32
     }
 
     #[test]
@@ -501,7 +478,7 @@ mod tests {
                 let whole = done as f64 * RATE as f64 / rate as f64;
                 assert!((sound.len() as f64 - whole).abs() <= 1.0);
                 let middle = &sound[RATE / 2..RATE * 3 / 2];
-                let loud = amount(middle, 440.0);
+                let loud = amount(middle, 440.0, RATE);
                 assert!((loud - 0.5).abs() < 0.02, "{rate} Hz: {loud}");
             }
         }
@@ -631,87 +608,7 @@ mod tests {
         assert!(apart(heard[0].0, begin + seconds(1.0)) < 0.001);
     }
 
-    /// What hangs while it is shut.
-    #[derive(Default)]
-    struct Gate {
-        shut: Mutex<bool>,
-        /// Only who asks from time to time hangs, and not who opens.
-        opening_is_free: AtomicBool,
-        moved: Condvar,
-        /// How many hang now, and how many ever came.
-        inside: AtomicUsize,
-        came: AtomicUsize,
-    }
-
-    impl Gate {
-        fn pass(&self) {
-            if self.opening_is_free.load(Ordering::SeqCst)
-                && thread::current().name() == Some("tyts-sound")
-            {
-                return;
-            }
-            self.came.fetch_add(1, Ordering::SeqCst);
-            let shut = self.shut.lock().unwrap();
-            if *shut {
-                self.inside.fetch_add(1, Ordering::SeqCst);
-                drop(self.moved.wait_while(shut, |shut| *shut).unwrap());
-                self.inside.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        fn shut(&self, shut: bool) {
-            *self.shut.lock().unwrap() = shut;
-            self.moved.notify_all();
-        }
-
-        /// Shuts it and waits until someone hangs in it.
-        fn catch(&self) {
-            self.shut(true);
-            let by = Instant::now() + LONG;
-            while self.inside.load(Ordering::SeqCst) == 0 {
-                assert!(Instant::now() < by, "no one asks");
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    /// A device under the test's hand.
-    #[derive(Clone)]
-    struct Fake {
-        /// Passed by whoever asks for the default device.
-        gate: Arc<Gate>,
-        /// Which device is the default one.
-        id: Arc<AtomicUsize>,
-        opened: Arc<AtomicUsize>,
-        closed: Arc<AtomicUsize>,
-        ears: Arc<Mutex<Vec<Ears>>>,
-        opens: Arc<dyn Fn(usize) -> Result<(), ErrorKind> + Send + Sync>,
-        closes: Arc<dyn Fn() + Send + Sync>,
-    }
-
-    struct Stream(Fake);
-
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            (self.0.closes)();
-            self.0.closed.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    impl Fake {
-        /// `opens` gets how many times it was opened before.
-        fn new(opens: impl Fn(usize) -> Result<(), ErrorKind> + Send + Sync + 'static) -> Fake {
-            Fake {
-                gate: Arc::default(),
-                id: Arc::default(),
-                opened: Arc::default(),
-                closed: Arc::default(),
-                ears: Arc::default(),
-                opens: Arc::new(opens),
-                closes: Arc::new(|| {}),
-            }
-        }
-
+    impl Fake<Ears> {
         fn listen(&self, to: SyncSender<Sound>) -> Result<Listener, MicError> {
             self.listen_to(false, to)
         }
@@ -721,19 +618,9 @@ mod tests {
             never_quiet: bool,
             to: SyncSender<Sound>,
         ) -> Result<Listener, MicError> {
-            let (fake, id, gate) = (self.clone(), Arc::clone(&self.id), Arc::clone(&self.gate));
             let device = Device {
-                open: move |ears: &Ears| {
-                    (fake.opens)(fake.opened.fetch_add(1, Ordering::SeqCst))?;
-                    ears.takes(1, 16_000)?;
-                    fake.ears.lock().unwrap().push(ears.clone());
-                    Ok(Stream(fake.clone()))
-                },
-                default: move || {
-                    let now = id.load(Ordering::SeqCst).to_string();
-                    gate.pass();
-                    Some(DeviceId::new(cpal::default_host().id(), now))
-                },
+                open: self.open(|ears| ears.takes(1, 16_000)),
+                default: self.default(),
                 never_quiet,
             };
             listen(device, PACE, to)
@@ -741,28 +628,13 @@ mod tests {
 
         /// The device opened as number `i` speaks.
         fn speaks(&self, i: usize) {
-            let ears = self.ears.lock().unwrap()[i].clone();
-            ears.hear(&TENTH, seconds(0.0), Instant::now());
+            self.end(i).hear(&TENTH, seconds(0.0), Instant::now());
         }
 
         fn fails(&self, i: usize, kind: ErrorKind) {
-            self.ears.lock().unwrap()[i].fail(kind);
-        }
-
-        fn has(&self, opened: usize, closed: usize) {
-            let by = Instant::now() + Duration::from_secs(5);
-            let now = || {
-                let ears = self.ears.lock().unwrap().len();
-                (ears, self.closed.load(Ordering::SeqCst))
-            };
-            while now() != (opened, closed) {
-                assert!(Instant::now() < by, "{:?}, not {opened}, {closed}", now());
-                thread::sleep(Duration::from_millis(2));
-            }
+            self.end(i).fail(kind);
         }
     }
-
-    const LONG: Duration = Duration::from_secs(5);
 
     fn is_lost(from: &Receiver<Sound>) -> bool {
         matches!(from.recv_timeout(LONG), Ok(Sound::Lost))
@@ -900,7 +772,7 @@ mod tests {
         assert!(began.elapsed() < 2 * PACE.patience);
         fake.has(0, 0); // it never got ears
         let by = Instant::now() + LONG;
-        while Arc::strong_count(&fake.ears) > 1 {
+        while Arc::strong_count(&fake.ends) > 1 {
             assert!(Instant::now() < by, "its thread is still there");
             thread::sleep(PACE.look);
         }
@@ -945,15 +817,6 @@ mod tests {
         fake.has(1, 1);
     }
 
-    /// No thread of a listener is left: each would hold the gate.
-    fn no_one_is_left(fake: &Fake) {
-        let by = Instant::now() + LONG;
-        while Arc::strong_count(&fake.gate) > 1 {
-            assert!(Instant::now() < by, "a thread is still there");
-            thread::sleep(PACE.look);
-        }
-    }
-
     #[test]
     fn a_start_is_in_time_when_the_system_does_not_tell_the_default_device() {
         let (to, from) = sync_channel(1);
@@ -966,7 +829,7 @@ mod tests {
         assert!(matches!(told, Some(MicError::System(_))));
         assert!(from.recv_timeout(LONG) == Err(RecvTimeoutError::Disconnected));
         fake.gate.shut(false);
-        no_one_is_left(&fake);
+        fake.is_left();
         // The computer's sound would ask the person for a permission no one needs.
         assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
     }
@@ -983,7 +846,7 @@ mod tests {
             assert!(began.elapsed() < 2 * PACE.patience);
             fake.has(1, 1);
             fake.gate.shut(false);
-            no_one_is_left(&fake);
+            fake.is_left();
         }
     }
 
@@ -1027,7 +890,7 @@ mod tests {
         assert!(from.recv_timeout(PACE.patience / 2) == Err(RecvTimeoutError::Disconnected));
         assert_eq!(fake.gate.inside.load(Ordering::SeqCst), 1);
         fake.gate.shut(false);
-        no_one_is_left(&fake);
+        fake.is_left();
     }
 
     #[test]
@@ -1039,7 +902,7 @@ mod tests {
         fake.fails(0, ErrorKind::DeviceNotAvailable);
         assert!(from.recv_timeout(3 * PACE.patience) == Ok(Sound::Lost));
         fake.gate.shut(false);
-        no_one_is_left(&fake);
+        fake.is_left();
         fake.has(1, 1);
     }
 

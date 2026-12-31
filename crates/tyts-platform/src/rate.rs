@@ -1,4 +1,4 @@
-//! Sound of any rate as the speech models take it.
+//! Sound of one rate made another.
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
@@ -6,23 +6,25 @@ use rubato::{Fft, FixedSync, Resampler};
 /// The rate the speech models take, Hz.
 pub const RATE: usize = 16_000;
 
-/// Makes one channel of any rate 16 kHz, a sample at a time.
-pub struct To16k {
-    /// `None` when the sound is 16 kHz already.
+/// Changes the rate of one channel, a sample at a time.
+pub struct ToRate {
+    /// `None` when the rate is right already.
     resampler: Option<Fft<f32>>,
     /// Less than the resampler takes at once.
     waiting: Vec<f32>,
     /// What the resampler gave last.
     resampled: Vec<f32>,
-    /// The resampler's delay: so many more of its first samples are not sound.
+    /// The resampler's delay, in samples it takes.
+    delay: usize,
+    /// The same in those it gives: so many more of its first samples are not sound.
     skip: usize,
 }
 
-impl To16k {
-    /// `None` for a rate it cannot take.
-    pub fn new(rate: usize) -> Option<To16k> {
-        let resampler = (rate != RATE)
-            .then(|| Fft::new(rate, RATE, 1024, 1, FixedSync::Both))
+impl ToRate {
+    /// `None` for a rate it cannot take or give.
+    pub fn new(from: usize, to: usize) -> Option<ToRate> {
+        let resampler = (from != to)
+            .then(|| Fft::new(from, to, 1024, 1, FixedSync::Both))
             .transpose()
             .ok()?;
         let (chunk, given, skip) = resampler.as_ref().map_or((0, 0, 0), |r| {
@@ -32,12 +34,18 @@ impl To16k {
                 r.output_delay(),
             )
         });
-        Some(To16k {
+        Some(ToRate {
             resampler,
             waiting: Vec::with_capacity(chunk),
             resampled: vec![0.0; given],
+            delay: (skip * from).div_ceil(to),
             skip,
         })
+    }
+
+    /// So many samples may be inside and not given yet, at the most.
+    pub fn most_held(&self) -> usize {
+        self.waiting.capacity() + self.delay
     }
 
     /// The most one `push` adds.
