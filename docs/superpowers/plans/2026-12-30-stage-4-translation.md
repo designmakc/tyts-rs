@@ -138,6 +138,8 @@ pub fn recognize(png: &[u8], languages: &[String]) -> Result<Vec<(String, Vec<Se
 
 ### Задача 4.6. Карточка и перевод на месте (ui)
 
+**Разделено 2026-12-31 ради скорости.** 4.6б, speech, `crates/tyts-translate`: поток переводчика и состояние карточки без окон. ui подключает их и рисует.
+
 **Файлы:** создать `crates/tyts-app/src/{translate,card}.rs`, `ui/{card,translate}.slint`; изменить `keys.rs`, `state.rs`, `main.rs`, `window.rs`, `ui/app.slint`, `Cargo.toml`; журнал переводов — `crates/tyts-core/src/translationlog.rs`.
 
 - Поток переводчика держит один `Engine` с одной парой, освобождает через 5 минут без дела; ошибка `Engine` или первой загрузки → удалить папку кэша и один раз повторить.
