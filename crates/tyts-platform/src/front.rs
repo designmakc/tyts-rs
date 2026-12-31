@@ -21,7 +21,8 @@ impl InFront {
         sys::InFront::now().map(InFront)
     }
 
-    /// The same for any thread, and on Windows with a window of Tyts too.
+    /// With a window of Tyts too: the tests have no other.
+    #[cfg(all(test, windows))]
     pub(crate) fn first() -> Option<InFront> {
         sys::InFront::first().map(InFront)
     }

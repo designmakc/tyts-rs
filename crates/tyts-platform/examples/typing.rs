@@ -145,7 +145,7 @@ mod probe {
     use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
     use tyts_platform::{
-        Desktop, Hook, HookEvent, Input, Paster, Stroke, Verdict, keyboards, press,
+        Desktop, Hook, HookEvent, InFront, Input, Paster, Stroke, Verdict, keyboards, press,
     };
 
     const AWAY: f64 = 300.0;
@@ -333,15 +333,20 @@ mod probe {
         // The layouts are the main thread's.
         let desktop = Desktop::start(|| {});
         let ids: Vec<_> = keyboards().into_iter().map(|k| k.id).collect();
-        let work = spawn(move || work(&desktop, &ids));
+        let (ask, asked) = channel::<Sender<InFront>>();
+        let work = spawn(move || work(&desktop, &ids, &ask));
         while !work.is_finished() {
             // SAFETY: a constant of the system's.
             CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.02, false);
+            // For this thread alone.
+            if let Ok(answer) = asked.try_recv() {
+                let _ = answer.send(InFront::now().expect("nothing is in front"));
+            }
         }
         std::process::exit(if work.join().is_ok() { 0 } else { 1 });
     }
 
-    fn work(desktop: &Desktop, layouts: &[String]) {
+    fn work(desktop: &Desktop, layouts: &[String], ask: &Sender<Sender<InFront>>) {
         let before = clipboard();
         let back = Arc::new(AtomicBool::new(false));
         let (tell, told) = channel();
@@ -355,7 +360,7 @@ mod probe {
 
         fix(&field, &told);
         caps_lock(&field, &told, desktop);
-        selection(&mut field);
+        selection(&mut field, ask);
         sleep(Duration::from_millis(200));
         println!("the clipboard is as it was: {}", clipboard() == before);
         drop(hook);
@@ -415,13 +420,20 @@ mod probe {
         told.try_iter().for_each(drop);
     }
 
-    fn selection(field: &mut Field) {
+    fn selection(field: &mut Field, ask: &Sender<Sender<InFront>>) {
         let paster = Paster::start().unwrap();
+        field.check();
+        let (answer, answered) = channel();
+        ask.send(answer).unwrap();
+        let window = answered.recv().unwrap();
         field.put("a ghbdtn b", 2, 6);
         for (had, new) in [("ghbdtn", "привет"), ("привет", "ghbdtn")] {
             field.check();
             let began = Instant::now();
-            let was = paster.selected().unwrap().expect("nothing is selected");
+            let was = paster
+                .selected_in(&window)
+                .unwrap()
+                .expect("nothing is selected");
             println!("selection: {} in {:?}", was.text() == had, began.elapsed());
             field.check();
             let began = Instant::now();
@@ -439,7 +451,7 @@ mod probe {
         field.put("a ghbdtn b", 3, 0);
         field.check();
         let began = Instant::now();
-        let selection = paster.selected();
+        let selection = paster.selected_in(&window);
         println!(
             "nothing selected: {} in {:?}",
             matches!(selection, Ok(None)),

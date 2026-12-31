@@ -1,8 +1,8 @@
 //! Typing a phrase into the program in front, through the clipboard.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::clipguard::Trouble;
@@ -36,7 +36,7 @@ pub(crate) const LOOKS: u32 = 5;
 const QUIET: Duration = Duration::from_millis(60);
 /// How often the clipboard is looked at.
 pub(crate) const LOOK: Duration = Duration::from_millis(10);
-/// How long the clipboard stays borrowed after `selected`, ms: `replace` soon after goes on with
+/// How long the clipboard stays borrowed after `selected_in`, ms: `replace` soon after goes on with
 /// it.
 pub(crate) const GOES_ON_MS: u64 = 500;
 /// A copy may come after all this long after it was given up, ms: it is Tyts's own then.
@@ -194,8 +194,7 @@ impl Place {
 #[derive(Clone)]
 pub struct Selection {
     pub(crate) text: String,
-    /// `None` when the system does not say what is in front.
-    pub(crate) place: Option<Place>,
+    pub(crate) place: Place,
 }
 
 impl Selection {
@@ -205,12 +204,12 @@ impl Selection {
 
     /// As `InFront::give_back`, to the window of the selection. For the main thread.
     pub fn give_back(&self) -> bool {
-        self.place.as_ref().is_some_and(Place::give_back)
+        self.place.give_back()
     }
 
     /// As `InFront::has_the_keyboard`. When it stays `false`, `replace` gives `Moved`.
     pub fn has_the_keyboard(&self) -> bool {
-        self.place.as_ref().is_some_and(Place::is_there)
+        self.place.is_there()
     }
 }
 
@@ -295,15 +294,12 @@ impl Call {
 /// the soonest, and later when it has to be tried again.
 pub struct Paster {
     pasting: sys::Pasting,
-    /// For `replace_selection`.
-    selected: Mutex<Option<Selection>>,
 }
 
 impl Paster {
     pub fn start() -> Result<Paster, PasteError> {
         Ok(Paster {
             pasting: sys::Pasting::start()?,
-            selected: Mutex::default(),
         })
     }
 
@@ -339,24 +335,20 @@ impl Paster {
         self.pasting.copy(text)
     }
 
-    /// What is selected in the program in front; `None` when there is nothing, the program does not
-    /// say in 2 s, or the person goes to another one or copies something themselves meanwhile.
-    /// Waits for the modifier keys as `paste` does, and presses Ctrl+C or ⌘C. What the person had
-    /// on the clipboard goes back by itself half a second later.
+    /// What is selected in the window of `place`; `None` when there is nothing, the program does not
+    /// say in 2 s, or the person copies something themselves meanwhile. Waits for the modifier keys
+    /// as `paste` does, and presses Ctrl+C or ⌘C. What the person had on the clipboard goes back by
+    /// itself half a second later.
+    ///
+    /// The window is looked at right before the press. `Moved`, with nothing pressed, when the
+    /// keyboard is in another one; `Moved` too when the person goes to another before the answer.
     ///
     /// Some programs copy the whole line when nothing is selected.
     ///
-    /// Not for the main thread, nor for the hook's.
-    pub fn selected(&self) -> Result<Option<Selection>, PasteError> {
-        self.pasting.selected()
-    }
-
-    /// As `selected`, but only in the window of `place`: looked at right before Ctrl+C or ⌘C, after
-    /// the modifier keys are let go. `Moved`, with nothing pressed, when the keyboard is in another
-    /// window; `Moved` too when the person goes to another before the answer.
-    ///
     /// Some programs of a Mac do not tell which their window is. What is on the screen then tells
     /// their windows apart, and the text is read all the same, but `replace` of it is `Moved`.
+    ///
+    /// Not for the main thread, nor for the hook's.
     pub fn selected_in(&self, place: &InFront) -> Result<Option<Selection>, PasteError> {
         self.pasting.selected_in(Place::Window(place.clone()))
     }
@@ -374,22 +366,6 @@ impl Paster {
     /// Not for the main thread, nor for the hook's.
     pub fn replace(&self, text: &str, was: &Selection) -> Result<Replaced, PasteError> {
         self.pasting.replace(text, was)
-    }
-
-    /// `selected`, kept here for `replace_selection`.
-    pub fn selection(&self) -> Result<Option<String>, PasteError> {
-        let selected = self.selected();
-        let mut kept = self.selected.lock().unwrap_or_else(PoisonError::into_inner);
-        *kept = selected.as_ref().ok().cloned().flatten();
-        selected.map(|selected| selected.map(|selected| selected.text))
-    }
-
-    /// `replace` of what `selection` gave last: whether it was selected again.
-    pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
-        let kept = self.selected.lock().unwrap_or_else(PoisonError::into_inner);
-        let was = kept.clone().ok_or(PasteError::Moved)?;
-        drop(kept);
-        Ok(self.replace(text, &was)? == Replaced::Selected)
     }
 
     /// Lets the person select a piece of the screen with the system's own selection, for up to
@@ -562,7 +538,7 @@ mod tests {
         fn goes_anywhere<T: Clone + Send + Sync + 'static>(_: &T) {}
         let selection = Selection {
             text: "секрет".into(),
-            place: None,
+            place: Place::Made(Arc::new(|| false)),
         };
         goes_anywhere(&selection);
         assert_eq!(format!("{selection:?}"), "Selection { chars: 6, .. }");

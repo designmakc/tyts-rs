@@ -32,7 +32,7 @@ mod mac {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use tyts_platform::{OcrError, recognize, recognize_while};
+    use tyts_platform::{OcrError, recognize_while};
 
     use super::drawn::drawn;
 
@@ -43,11 +43,12 @@ mod mac {
     /// The system reads no text in a picture this narrow, so no models are waited for.
     pub fn the_answer_comes_from_another_process() {
         let narrow = drawn(2, 300, &[]);
-        let readings = recognize(&narrow, &codes(&["ru", "en"])).unwrap();
+        let readings = recognize_while(&narrow, &codes(&["ru", "en"]), || true).unwrap();
+        let readings = readings.unwrap();
         assert_eq!(readings.len(), 1);
         assert!(readings[0].0 == "ru" && readings[0].1.is_empty());
-        let told = recognize(&narrow, &codes(&["xx"])).err();
-        assert_eq!(told, Some(OcrError::NoEngine));
+        let told = recognize_while(&narrow, &codes(&["xx"]), || true).unwrap();
+        assert_eq!(told.err(), Some(OcrError::NoEngine));
     }
 
     fn reader() -> Child {
@@ -95,7 +96,8 @@ mod mac {
         let before = memory();
         for _ in 0..3 {
             let began = Instant::now();
-            let readings = recognize(&png, &codes(&["en"])).unwrap();
+            let readings = recognize_while(&png, &codes(&["en"]), || true).unwrap();
+            let readings = readings.unwrap();
             println!("read in {} ms", began.elapsed().as_millis());
             assert!(readings[0].1.len() == 1 && readings[0].1[0].text == texts[0].0);
         }

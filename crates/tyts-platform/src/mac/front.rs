@@ -11,7 +11,7 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFType, CGPoint};
 use objc2_core_graphics::CGEvent;
 
 use super::field::{ANSWERS_IN, ask, system};
-use super::paste::{Seen, first_window, front_program, windows};
+use super::paste::{Seen, first_window, windows};
 
 pub fn pointer() -> Option<(i32, i32)> {
     let event = CGEvent::new(None)?;
@@ -171,13 +171,6 @@ fn is_first(
 impl InFront {
     pub fn now() -> Option<InFront> {
         InFront::of(NSWorkspace::sharedWorkspace().frontmostApplication()?)
-    }
-
-    /// By what is on the screen: the workspace tells what is new only as the main thread's loop
-    /// runs.
-    pub fn first() -> Option<InFront> {
-        let process = front_program()?.try_into().ok()?;
-        InFront::of(NSRunningApplication::runningApplicationWithProcessIdentifier(process)?)
     }
 
     fn of(app: Retained<NSRunningApplication>) -> Option<InFront> {

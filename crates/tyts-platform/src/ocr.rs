@@ -48,11 +48,6 @@ pub fn recognize_while(
     sys::recognize_while(png, size, languages, &wanted)
 }
 
-/// `recognize_while` that no one cancels.
-pub fn recognize(png: &[u8], languages: &[String]) -> Result<Readings, OcrError> {
-    recognize_while(png, languages, || true).unwrap_or(Err(OcrError::System(0)))
-}
-
 /// The first thing `main` does, before it looks for another Tyts, opens windows or writes a log.
 /// True when this process was started by `recognize_while` to read a picture: that is done, and `main`
 /// returns.

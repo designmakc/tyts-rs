@@ -76,6 +76,7 @@ pub enum Marks {
     Without,
     /// What the person had goes back without them too: a second entry in a history is less than
     /// their data.
+    #[cfg(any(windows, test))]
     Wanted,
     /// The text would get into a history.
     Needed,
@@ -122,6 +123,7 @@ pub fn can_go_back(there: bool, kept: bool) -> Result<(), Trouble> {
 }
 
 /// The next format Windows tells of. It says 0 at the end, and for an error too.
+#[cfg(any(windows, test))]
 pub fn next_format(format: u32, error: u32) -> Result<Option<u32>, Trouble> {
     match (format, error) {
         (0, 0) => Ok(None),
@@ -196,6 +198,7 @@ impl<C: Clipboard> Guard<C> {
     }
 
     /// Whether a run of Tyts's actions has the clipboard.
+    #[cfg(test)]
     pub fn holding(&self) -> bool {
         self.saved.is_some()
     }
@@ -263,6 +266,7 @@ impl<C: Clipboard> Guard<C> {
     /// the process in front. Whether it gets it. Before Ctrl+V nobody is pasting: the reader
     /// watches the clipboard and ignores the marks asking it not to. It gets nothing then and
     /// later, unless it is the program in front.
+    #[cfg(any(target_os = "macos", test))]
     pub fn read(&mut self, reader: Option<u32>, front: Option<u32>, now: u64) -> bool {
         let gets = self.lets_read(reader, front);
         if gets {
@@ -298,6 +302,7 @@ impl<C: Clipboard> Guard<C> {
     }
 
     /// Whether the text written to paste has been handed over.
+    #[cfg(windows)]
     pub fn is_read(&self) -> bool {
         self.paste.as_ref().is_some_and(|paste| paste.read)
     }

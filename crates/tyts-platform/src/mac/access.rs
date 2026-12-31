@@ -63,10 +63,6 @@ pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
     unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler) };
 }
 
-pub fn ask_for_screen_recording() {
-    CGRequestScreenCaptureAccess();
-}
-
 /// Asking first puts Tyts on the page's list: without that there is nothing to turn on.
 /// The microphone is asked for by `ask_for_microphone`.
 pub fn open_access_settings(p: Permission) {
@@ -81,7 +77,7 @@ pub fn open_access_settings(p: Permission) {
         }
         Permission::Accessibility => "Privacy_Accessibility",
         Permission::ScreenRecording => {
-            ask_for_screen_recording();
+            CGRequestScreenCaptureAccess();
             "Privacy_ScreenCapture"
         }
         Permission::Microphone => "Privacy_Microphone",

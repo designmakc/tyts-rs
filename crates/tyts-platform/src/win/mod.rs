@@ -19,7 +19,7 @@ mod testing;
 mod typing;
 
 pub use about::{account, computer_names, system_name};
-pub use access::{access, ask_for_microphone, ask_for_screen_recording, open_access_settings};
+pub use access::{access, ask_for_microphone, open_access_settings};
 pub use awake::Awake;
 pub use field::{field_kind, selected_text};
 pub use front::{InFront, pointer};

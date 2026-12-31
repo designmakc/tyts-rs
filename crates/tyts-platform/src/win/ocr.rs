@@ -240,6 +240,10 @@ mod tests {
         codes
     }
 
+    fn read(png: &[u8], codes: &[String]) -> std::result::Result<Readings, OcrError> {
+        crate::recognize_while(png, codes, || true).unwrap()
+    }
+
     #[test]
     fn text_is_read_where_it_is() {
         for (code, text) in [
@@ -253,7 +257,7 @@ mod tests {
             // The second is read twice as large, and its place is that of the picture.
             for tall in [32, 14] {
                 let png = drawn(800, 200, &[(text, tall, 40, 60)]);
-                let readings = crate::recognize(&png, &codes).unwrap();
+                let readings = read(&png, &codes).unwrap();
                 assert_eq!(readings.len(), 1);
                 assert!(readings[0].0.starts_with(code));
                 let lines = &readings[0].1;
@@ -278,7 +282,7 @@ mod tests {
         }
         let width = OcrEngine::MaxImageDimension().unwrap() as i32 + 1000;
         let png = drawn(width, 200, &[("Save the document", 48, width - 900, 60)]);
-        let readings = crate::recognize(&png, &codes).unwrap();
+        let readings = read(&png, &codes).unwrap();
         let line = &readings[0].1[0];
         assert_eq!(line.text, "Save the document");
         assert!(
@@ -292,7 +296,7 @@ mod tests {
     fn a_picture_without_text_has_no_lines() {
         let codes = installed(&["en"]);
         if !codes.is_empty() {
-            let readings = crate::recognize(&drawn(300, 200, &[]), &codes).unwrap();
+            let readings = read(&drawn(300, 200, &[]), &codes).unwrap();
             assert_eq!(readings[0].1.len(), 0);
         }
     }
@@ -302,7 +306,7 @@ mod tests {
         let codes = ["en".to_string()];
         let png = drawn(300, 100, &[("Hello world", 24, 10, 10)]);
         for broken in [&[][..], b"not a picture", &png[..20], &png[..png.len() / 2]] {
-            let told = crate::recognize(broken, &codes).err();
+            let told = read(broken, &codes).err();
             assert_eq!(told, Some(OcrError::Picture));
         }
     }
@@ -311,10 +315,7 @@ mod tests {
     fn a_language_no_one_reads_is_told() {
         let png = drawn(300, 100, &[("Hello world", 24, 10, 10)]);
         for codes in [&[][..], &["xx".to_string()]] {
-            assert_eq!(
-                crate::recognize(&png, codes).err(),
-                Some(OcrError::NoEngine)
-            );
+            assert_eq!(read(&png, codes).err(), Some(OcrError::NoEngine));
         }
     }
 

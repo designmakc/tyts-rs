@@ -34,9 +34,6 @@ pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
     answered(access(Permission::Microphone) == Access::Allowed);
 }
 
-/// The person selects the piece themselves: there is nothing to ask.
-pub fn ask_for_screen_recording() {}
-
 /// A switch never touched, or an old Windows without it, denies nothing.
 fn denied(root: HKEY, key: PCWSTR) -> bool {
     let mut value = [0u16; 16];

@@ -5,8 +5,6 @@
 
 mod about;
 mod awake;
-// Each system uses a part of it, and copying a selection (a later stage) takes the rest.
-#[allow(dead_code)]
 mod clipguard;
 mod field;
 mod front;
@@ -43,7 +41,7 @@ pub use listen::{Listener, Sound, Source};
 pub use login::{AtLogin, at_login, mend_at_login, set_at_login, started_at_login};
 pub use microphone::{MicEnd, MicError, Microphone};
 pub use micusers::microphone_users;
-pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize, recognize_while};
+pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize_while};
 pub use paste::{Landed, PasteError, Paster, Rect, Replaced, Selection, front_window};
 pub use play::Player;
 pub use quit::on_quit;
@@ -181,11 +179,4 @@ pub fn open_access_settings(p: Permission) {
 /// at all. `answered` may run on any thread.
 pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
     sys::ask_for_microphone(answered);
-}
-
-/// Asks the person for the screen, with the system's own question. A Mac asks once; from then on
-/// this does nothing, and only its settings help (`open_access_settings`). The answer is not told:
-/// look at `access`, which may stay `Denied` until Tyts is started anew. Windows asks nothing.
-pub fn ask_for_screen_recording() {
-    sys::ask_for_screen_recording();
 }
