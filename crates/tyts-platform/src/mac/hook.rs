@@ -40,7 +40,7 @@ const HEARD: [CGEventType; 9] = [
 
 /// A modifier key: its own bit in an event's flags (NX_DEVICE…KEYMASK), which tells left from
 /// right, and the flag both sides share.
-const MODIFIERS: [(u16, u64, CGEventFlags); 8] = [
+pub const MODIFIERS: [(u16, u64, CGEventFlags); 8] = [
     (55, 0x08, CGEventFlags::MaskCommand),
     (54, 0x10, CGEventFlags::MaskCommand),
     (56, 0x02, CGEventFlags::MaskShift),

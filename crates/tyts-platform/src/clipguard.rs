@@ -299,9 +299,10 @@ impl<C: Clipboard> Guard<C> {
         self.paste.as_ref().is_some_and(|paste| paste.read)
     }
 
-    /// The clipboard as it is now is Tyts's doing: a copy it pressed in another program.
-    pub fn claim(&mut self) {
-        self.own(self.clipboard.sequence());
+    /// The change `sequence` is Tyts's doing: a copy it pressed in another program. Only one that
+    /// was seen before the look at what the person does: a later one may be theirs.
+    pub fn claim(&mut self, sequence: i64) {
+        self.own(sequence);
     }
 
     /// Whether the clipboard's latest change is Tyts's.
@@ -317,7 +318,7 @@ impl<C: Clipboard> Guard<C> {
 
     /// The clipboard's latest change, if nothing is lost when it is written over: what it
     /// brought is kept, or it is Tyts's own.
-    fn replaceable(&self) -> Option<i64> {
+    pub fn replaceable(&self) -> Option<i64> {
         let latest = self.clipboard.sequence();
         let saved = self.saved.as_ref()?;
         (saved.sequence == latest || self.ours.contains(&latest)).then_some(latest)
@@ -607,9 +608,21 @@ mod tests {
         let (clip, mut guard) = start();
         guard.hold().unwrap();
         clip.change("the selection");
-        guard.claim();
+        guard.claim(guard.clipboard.sequence());
         guard.put_back().unwrap();
         assert_eq!(clip.text(), "mine");
+    }
+
+    #[test]
+    fn a_copy_made_after_the_one_claimed_was_seen_stays() {
+        let (clip, mut guard) = start();
+        guard.hold().unwrap();
+        clip.change("the selection");
+        let seen = guard.clipboard.sequence();
+        clip.change("theirs");
+        guard.claim(seen);
+        guard.put_back().unwrap();
+        assert_eq!(clip.text(), "theirs");
     }
 
     #[test]

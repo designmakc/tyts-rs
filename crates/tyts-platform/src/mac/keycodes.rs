@@ -30,9 +30,7 @@ pub fn vk_of(mac: u16) -> Option<u16> {
     KEYS.iter().find(|k| k.0 == mac).map(|k| k.1)
 }
 
-/// The other way round; nothing types on a Mac yet.
-#[cfg(test)]
-fn mac_of(vk: u16) -> Option<u16> {
+pub fn mac_of(vk: u16) -> Option<u16> {
     KEYS.iter().find(|k| k.1 == vk).map(|k| k.0)
 }
 

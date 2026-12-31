@@ -30,11 +30,25 @@ use super::access::access;
 use crate::clipguard::{
     AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, written,
 };
-use crate::paste::{ANSWERED_BY, COPIED_BY, Call, LAST_WAIT, LET_GO, PASTES, PRESSED_BY};
+use crate::paste::{
+    ANSWERED_BY, Answerer, BEFORE_ARROWS, COPIED_BY, Call, Copied, Copying, GOES_ON_MS, LAST_WAIT,
+    LATE_COPY_MS, LET_GO, LOOK, Late, PASTES, PRESSED_BY, Shortcut, arrows,
+};
 use crate::{Access, Landed, PasteError, Permission, Rect, marks};
 
-/// The V key, by its place: ⌘V then works in a layout without Latin letters too.
+/// The keys, by their places: ⌘V then works in a layout without Latin letters too.
 const V: u16 = 9;
+const C: u16 = 8;
+const CMD: u16 = 55;
+const SHIFT: u16 = 56;
+const LEFT: u16 = 123;
+const RIGHT: u16 = 124;
+/// The left one of them is held, besides the flag both sides share.
+const LEFT_CMD: u64 = 0x08;
+const LEFT_SHIFT: u64 = 0x02;
+/// What the keyboard says of every arrow.
+const ARROW: CGEventFlags =
+    CGEventFlags(CGEventFlags::MaskNumericPad.0 | CGEventFlags::MaskSecondaryFn.0);
 const MODIFIERS: CGEventFlags = CGEventFlags(
     CGEventFlags::MaskCommand.0
         | CGEventFlags::MaskShift.0
@@ -64,6 +78,15 @@ enum Event {
         call: Call,
         answer: Sender<Result<(), PasteError>>,
     },
+    Selection {
+        call: Call,
+        answer: Sender<Result<Option<String>, PasteError>>,
+    },
+    Replace {
+        text: String,
+        call: Call,
+        answer: Sender<Result<bool, PasteError>>,
+    },
     /// A program has read the promised text with this number.
     Read {
         promise: u64,
@@ -87,6 +110,8 @@ impl Pasting {
                 allowed: Box::new(allowed),
                 let_go: Box::new(let_go),
                 press: Box::new(press),
+                front: Box::new(front_program),
+                copies: Box::new(copies),
             };
             (board, keys)
         })
@@ -109,6 +134,8 @@ impl Pasting {
                     events,
                     began: Instant::now(),
                     keys,
+                    selected_in: None,
+                    late: None,
                 };
                 worker.run();
             })
@@ -127,6 +154,15 @@ impl Pasting {
     pub fn copy(&self, text: &str) -> Result<(), PasteError> {
         let text = text.into();
         self.ask(|call, answer| Event::Copy { text, call, answer })
+    }
+
+    pub fn selection(&self) -> Result<Option<String>, PasteError> {
+        self.ask(|call, answer| Event::Selection { call, answer })
+    }
+
+    pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
+        let text = text.into();
+        self.ask(|call, answer| Event::Replace { text, call, answer })
     }
 
     fn ask<T>(
@@ -159,9 +195,13 @@ impl Drop for Pasting {
 struct Keys {
     /// Whether Tyts may press any.
     allowed: Box<dyn FnMut() -> Result<(), PasteError>>,
-    /// Waits until the person lets go of the modifiers, or until then.
-    let_go: Box<dyn FnMut(Instant)>,
-    press: Box<dyn FnMut() -> Result<(), PasteError>>,
+    /// Waits until the person lets go of the modifiers, or until then. Whether they have.
+    let_go: Box<dyn FnMut(Instant) -> bool>,
+    press: Box<dyn FnMut(Shortcut) -> Result<(), PasteError>>,
+    /// The process whose window is in front, Tyts's own too.
+    front: Box<dyn FnMut() -> Option<i64>>,
+    /// The person holds ⌘: a copy made now is theirs.
+    copies: Box<dyn FnMut() -> bool>,
 }
 
 struct Worker {
@@ -169,16 +209,24 @@ struct Worker {
     events: Receiver<Event>,
     began: Instant,
     keys: Keys,
+    /// What was in front when the selection was read.
+    selected_in: Option<Option<i64>>,
+    late: Option<Late<Option<i64>>>,
 }
 
 impl Worker {
     fn run(mut self) {
         loop {
-            let event = match self.guard.due() {
-                Some(due) => self.events.recv_timeout(self.until(due)).ok(),
+            let due = self.guard.due().map(|due| self.until(due));
+            let look = self.late.as_ref().map(|_| LOOK);
+            let event = match due.into_iter().chain(look).min() {
+                Some(wait) => self.events.recv_timeout(wait).ok(),
                 None => self.events.recv().ok(),
             };
-            let goes_on = autoreleasepool(|_| self.take(event));
+            let goes_on = autoreleasepool(|_| {
+                self.take_back_a_late_copy();
+                self.take(event)
+            });
             if !goes_on {
                 return;
             }
@@ -188,10 +236,16 @@ impl Worker {
     fn take(&mut self, event: Option<Event>) -> bool {
         match event {
             Some(Event::Paste { text, call, answer }) => {
-                let _ = answer.send(self.paste(&text, &call)); // no one waits any more
+                let _ = answer.send(self.paste(&text, &call, None)); // no one waits any more
             }
             Some(Event::Copy { text, call, answer }) => {
                 let _ = answer.send(self.copy(&text, &call)); // no one waits any more
+            }
+            Some(Event::Selection { call, answer }) => {
+                let _ = answer.send(self.selection(&call)); // no one waits any more
+            }
+            Some(Event::Replace { text, call, answer }) => {
+                let _ = answer.send(self.replace(&text, &call)); // no one waits any more
             }
             Some(Event::Read { .. }) => {} // a second look at a text already pasted
             Some(Event::Stop) => {
@@ -208,7 +262,125 @@ impl Worker {
         let _ = self.guard.tick(self.now());
     }
 
+    /// A copy that comes after Tyts has given it up. One made with ⌘, or after
+    /// they have been in another program, is the person's.
+    fn take_back_a_late_copy(&mut self) {
+        let Some(mut late) = self.late.take() else {
+            return;
+        };
+        // The number first: a copy made after it is another number.
+        let mut sequence = self.guard.clipboard().sequence();
+        late.answerer
+            .look((self.keys.front)(), (self.keys.copies)());
+        if sequence == late.sequence {
+            if !late.answerer.is_left() && Instant::now() < late.until {
+                self.late = Some(late);
+            }
+            return;
+        }
+        // The program may still be writing it.
+        let mut copying = Copying::new(late.sequence, Instant::now());
+        while copying.look(sequence, Instant::now()) == Copied::NotYet {
+            thread::sleep(LOOK);
+            sequence = self.guard.clipboard().sequence();
+            late.answerer
+                .look((self.keys.front)(), (self.keys.copies)());
+        }
+        if late.answerer.answers() {
+            self.guard.claim(sequence);
+            self.guard.release(Some(0), self.now());
+            self.put_back_in_time();
+        }
+    }
+
+    fn selection(&mut self, call: &Call) -> Result<Option<String>, PasteError> {
+        self.late = None;
+        self.selected_in = None;
+        (self.keys.allowed)()?;
+        let copied = self.borrow_and_copy(call);
+        let back_in = match copied {
+            Ok(Some(_)) => GOES_ON_MS,
+            _ if self.late.is_some() => LATE_COPY_MS,
+            _ => 0,
+        };
+        self.guard.release(Some(back_in), self.now());
+        self.put_back_in_time();
+        copied
+    }
+
+    fn borrow_and_copy(&mut self, call: &Call) -> Result<Option<String>, PasteError> {
+        self.guard.hold()?;
+        let by = (call.at + PRESSED_BY).min(Instant::now() + LET_GO);
+        (self.keys.let_go)(by);
+        // Something the person has copied meanwhile is what goes back: held anew, until what is
+        // there is what is kept.
+        let mut tries = 0..PASTES;
+        let (front, holds, before) = loop {
+            tries.next().ok_or(PasteError::Busy)?;
+            self.guard.hold()?;
+            let (front, holds) = ((self.keys.front)(), (self.keys.copies)());
+            if let Some(before) = self.guard.replaceable() {
+                break (front, holds, before);
+            }
+        };
+        if !call.is_wanted(PRESSED_BY) {
+            return Err(PasteError::Busy);
+        }
+        let mut answerer = Answerer::new(front, holds);
+        let mut copying = Copying::new(before, Instant::now());
+        (self.keys.press)(Shortcut::Copy)?;
+        loop {
+            thread::sleep(LOOK);
+            // The number first: a copy made after it is another number, looked at anew.
+            let sequence = self.guard.clipboard().sequence();
+            let copied = copying.look(sequence, Instant::now());
+            answerer.look((self.keys.front)(), (self.keys.copies)());
+            // The person's own copy: left alone, and what was there before it is not needed.
+            if answerer.is_left() || copying.has_begun() && !answerer.answers() {
+                return Ok(None);
+            }
+            match copied {
+                Copied::NotYet => {}
+                Copied::Yes => match self.guard.clipboard().text(sequence) {
+                    Ok(text) => {
+                        self.guard.claim(sequence);
+                        self.selected_in = text.is_some().then_some(front);
+                        return Ok(text);
+                    }
+                    Err(_) if copying.is_over(Instant::now()) => return Ok(None),
+                    Err(_) => {}
+                },
+                Copied::Never => {
+                    let until = Instant::now() + Duration::from_millis(LATE_COPY_MS);
+                    self.late = Some(Late {
+                        sequence,
+                        until,
+                        answerer,
+                    });
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn replace(&mut self, text: &str, call: &Call) -> Result<bool, PasteError> {
+        let front = self.selected_in.ok_or(PasteError::Moved)?;
+        if self.paste(text, call, Some(front))? == Landed::NotRead {
+            return Ok(false);
+        }
+        let Some(steps) = arrows(text) else {
+            return Ok(false);
+        };
+        thread::sleep(BEFORE_ARROWS);
+        // The text is there by now: what stops the arrows is no error.
+        Ok((self.keys.let_go)(Instant::now() + LET_GO)
+            && (self.keys.front)() == front
+            && call.is_wanted(ANSWERED_BY)
+            && (self.keys.press)(Shortcut::SelectBack(steps)).is_ok())
+    }
+
     fn copy(&mut self, text: &str, call: &Call) -> Result<(), PasteError> {
+        self.late = None;
         // The program that has just read a pasted text finishes its paste first.
         if let Some(due) = self.guard.due() {
             thread::sleep(self.until(due).min(Duration::from_millis(AFTER_READ_MS)));
@@ -216,9 +388,16 @@ impl Worker {
         Ok(self.guard.copy(text, || call.is_wanted(COPIED_BY))?)
     }
 
-    fn paste(&mut self, text: &str, call: &Call) -> Result<Landed, PasteError> {
+    /// `into`: only with that in front.
+    fn paste(
+        &mut self,
+        text: &str,
+        call: &Call,
+        into: Option<Option<i64>>,
+    ) -> Result<Landed, PasteError> {
+        self.late = None;
         (self.keys.allowed)()?;
-        match self.borrow_and_press(text, call) {
+        match self.borrow_and_press(text, call, into) {
             Ok(pressed) => Ok(self.wait_for_the_read(pressed)),
             Err(e) => {
                 // Kept for later when it cannot go back now.
@@ -230,7 +409,12 @@ impl Worker {
     }
 
     /// Gives when ⌘V was pressed.
-    fn borrow_and_press(&mut self, text: &str, call: &Call) -> Result<Instant, PasteError> {
+    fn borrow_and_press(
+        &mut self,
+        text: &str,
+        call: &Call,
+        into: Option<Option<i64>>,
+    ) -> Result<Instant, PasteError> {
         let by = call.at + PRESSED_BY;
         let in_time = || {
             if call.is_wanted(PRESSED_BY) {
@@ -249,11 +433,14 @@ impl Worker {
             // typed: Tyts's own events say that ⌘ alone is down.
             (self.keys.let_go)(by.min(Instant::now() + LET_GO));
             in_time()?;
+            if into.is_some_and(|front| (self.keys.front)() != front) {
+                return Err(PasteError::Moved);
+            }
             // Else the program in front would get what the person has just copied. As with a
             // write, a copy made between this look and the press cannot be seen.
             if self.guard.is_ours() {
                 let pressed = Instant::now();
-                (self.keys.press)()?;
+                (self.keys.press)(Shortcut::Paste)?;
                 self.guard.pasted();
                 return Ok(pressed);
             }
@@ -322,24 +509,42 @@ fn allowed() -> Result<(), PasteError> {
     }
 }
 
-fn let_go(by: Instant) {
-    let held = || CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState) & MODIFIERS;
+fn flags_now() -> CGEventFlags {
+    CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
+}
+
+fn held() -> CGEventFlags {
+    flags_now() & MODIFIERS
+}
+
+fn let_go(by: Instant) -> bool {
     while !held().is_empty() && Instant::now() < by {
         thread::sleep(Duration::from_millis(15));
     }
+    held().is_empty()
 }
 
-fn press() -> Result<(), PasteError> {
-    for key in command_v().ok_or(PasteError::System(0))? {
+fn copies() -> bool {
+    held().contains(CGEventFlags::MaskCommand)
+}
+
+fn front_program() -> Option<i64> {
+    first_plain(&windows(), None).map(|w| w.pid)
+}
+
+fn press(shortcut: Shortcut) -> Result<(), PasteError> {
+    for key in keys_of(shortcut, flags_now()).ok_or(PasteError::System(0))? {
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&key));
     }
     Ok(())
 }
 
-fn command_v() -> Option<[CFRetained<CGEvent>; 2]> {
-    let key = |down| {
-        let key = CGEvent::new_keyboard_event(None, V, down)?;
-        CGEvent::set_flags(Some(&key), CGEventFlags::MaskCommand);
+/// `held`: the flags as they are now. The system takes what is held from the latest event, so the
+/// last one tells it that: else ⌘ would seem held until the person's next key.
+fn keys_of(shortcut: Shortcut, held: CGEventFlags) -> Option<Vec<CFRetained<CGEvent>>> {
+    let key = |code, down, flags| {
+        let key = CGEvent::new_keyboard_event(None, code, down)?;
+        CGEvent::set_flags(Some(&key), flags);
         CGEvent::set_integer_value_field(
             Some(&key),
             CGEventField::EventSourceUserData,
@@ -347,7 +552,29 @@ fn command_v() -> Option<[CFRetained<CGEvent>; 2]> {
         );
         Some(key)
     };
-    Some([key(true)?, key(false)?])
+    let cmd = CGEventFlags(CGEventFlags::MaskCommand.0 | LEFT_CMD);
+    let shift = CGEventFlags(CGEventFlags::MaskShift.0 | LEFT_SHIFT);
+    let tap = &|code, flags| [key(code, true, flags), key(code, false, flags)];
+    let with = |code, taps: Vec<_>| {
+        let flags = if code == CMD { cmd } else { shift };
+        let (down, up) = (key(code, true, flags), key(code, false, held));
+        [down]
+            .into_iter()
+            .chain(taps)
+            .chain([up])
+            .collect::<Vec<_>>()
+    };
+    let keys = match shortcut {
+        Shortcut::Copy => with(CMD, tap(C, cmd).into()),
+        Shortcut::Paste => with(CMD, tap(V, cmd).into()),
+        Shortcut::SelectBack(steps) => {
+            let taps = |code, flags| (0..steps).flat_map(move |_| tap(code, flags));
+            let left = taps(LEFT, ARROW).collect::<Vec<_>>();
+            let right = taps(RIGHT, ARROW | shift).collect();
+            left.into_iter().chain(with(SHIFT, right)).collect()
+        }
+    };
+    keys.into_iter().collect()
 }
 
 /// Every type one thing on the clipboard is there in, in its order.
@@ -375,6 +602,17 @@ impl Board {
             promise: 0,
             promised: false,
         }
+    }
+
+    /// The text of the change `of` alone. None when there is nothing in it.
+    fn text(&self, of: i64) -> Result<Option<String>, Trouble> {
+        // SAFETY: a constant of the framework's.
+        let text = self.board.stringForType(unsafe { NSPasteboardTypeString });
+        if self.sequence() != of {
+            return Err(Trouble::Changed);
+        }
+        let text = text.map(|text| text.to_string());
+        Ok(text.filter(|text| !text.is_empty()))
     }
 
     /// Whether the system may be keeping the clipboard from Tyts. macOS before 15.4 never does.
@@ -664,14 +902,21 @@ fn seen_in(window: &CFDictionary<CFString, CFType>) -> Option<Seen> {
     })
 }
 
-/// Layer 0 is that of plain windows. Some programs keep helper windows there, a few points in
-/// size or transparent.
 fn in_front(windows: &[Seen], own: i64) -> Option<CGRect> {
-    let plain = |w: &&Seen| {
+    first_plain(windows, Some(own)).map(|w| w.bounds)
+}
+
+/// The first one that is not of the process `but`. Layer 0 is that of plain windows. Some programs
+/// keep helper windows there, a few points in size or transparent.
+fn first_plain(windows: &[Seen], but: Option<i64>) -> Option<&Seen> {
+    windows.iter().find(|w| {
         let size = w.bounds.size;
-        w.layer == 0 && w.pid != own && w.alpha > 0.0 && size.width >= 40.0 && size.height >= 40.0
-    };
-    windows.iter().find(plain).map(|w| w.bounds)
+        w.layer == 0
+            && Some(w.pid) != but
+            && w.alpha > 0.0
+            && size.width >= 40.0
+            && size.height >= 40.0
+    })
 }
 
 /// The screens, the main one first, in points.
@@ -700,6 +945,7 @@ pub fn whole(bounds: CGRect) -> Rect {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::Arc;
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -708,6 +954,7 @@ mod tests {
 
     use super::*;
     use crate::clipguard::READ_WAIT_MS;
+    use crate::paste::COPY_WAIT;
 
     /// A clipboard of the test's own: the person's is not touched.
     /// AppKit crashes when threads make and release clipboards, or use one, at the same time:
@@ -1179,19 +1426,65 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(1));
     }
 
+    fn keys(shortcut: Shortcut, held: u64) -> Vec<(i64, bool, u64)> {
+        let read = |key: CFRetained<CGEvent>| {
+            let field = |f| CGEvent::integer_value_field(Some(&key), f);
+            let mark = field(CGEventField::EventSourceUserData);
+            assert_eq!(mark, i64::from(marks::PASTE));
+            let flags = CGEvent::flags(Some(&key));
+            let down = match CGEvent::r#type(Some(&key)) {
+                CGEventType::KeyDown => true,
+                CGEventType::KeyUp => false,
+                _ => flags.0 & (LEFT_CMD | LEFT_SHIFT) != 0,
+            };
+            let code = field(CGEventField::KeyboardEventKeycode);
+            (
+                code,
+                down,
+                (flags & (MODIFIERS | CGEventFlags::MaskAlphaShift)).0,
+            )
+        };
+        keys_of(shortcut, CGEventFlags(held))
+            .unwrap()
+            .into_iter()
+            .map(read)
+            .collect()
+    }
+
     #[test]
-    fn command_v_is_pressed_by_its_place_with_the_mark_of_tyts() {
-        let keys = command_v().unwrap();
-        for (key, kind) in keys.iter().zip([CGEventType::KeyDown, CGEventType::KeyUp]) {
-            let field = |f| CGEvent::integer_value_field(Some(key), f);
-            assert_eq!(CGEvent::r#type(Some(key)), kind);
-            assert_eq!(field(CGEventField::KeyboardEventKeycode), 9);
-            assert_eq!(
-                field(CGEventField::EventSourceUserData),
-                i64::from(marks::PASTE)
-            );
-            let held = CGEvent::flags(Some(key)) & MODIFIERS;
-            assert_eq!(held, CGEventFlags::MaskCommand);
+    fn the_shortcuts_are_pressed_by_place_with_the_mark_of_tyts() {
+        let cmd = CGEventFlags::MaskCommand.0;
+        for (shortcut, key) in [(Shortcut::Paste, 9), (Shortcut::Copy, 8)] {
+            let expected = [
+                (55, true, cmd),
+                (key, true, cmd),
+                (key, false, cmd),
+                (55, false, 0),
+            ];
+            assert_eq!(keys(shortcut, 0), expected);
+        }
+    }
+
+    #[test]
+    fn a_text_is_selected_again_from_its_start_to_its_end() {
+        let shift = CGEventFlags::MaskShift.0;
+        let (left, right) = (
+            [(123, true, 0), (123, false, 0)],
+            [(124, true, shift), (124, false, shift)],
+        );
+        let mut expected = [left, left].concat();
+        expected.push((56, true, shift));
+        expected.extend([right, right].concat());
+        expected.push((56, false, 0));
+        assert_eq!(keys(Shortcut::SelectBack(2), 0), expected);
+    }
+
+    /// The system takes what is held from the latest event: a click would come with ⌘ after it.
+    #[test]
+    fn the_last_event_of_a_shortcut_tells_what_the_person_holds() {
+        let held = CGEventFlags::MaskAlphaShift.0 | CGEventFlags::MaskAlternate.0;
+        for shortcut in [Shortcut::Copy, Shortcut::Paste, Shortcut::SelectBack(1)] {
+            assert_eq!(keys(shortcut, held).last().unwrap().2, held);
         }
     }
 
@@ -1224,8 +1517,13 @@ mod tests {
             let (waiting, pressed) = (board.clone(), board.clone());
             let keys = Keys {
                 allowed: Box::new(|| Ok(())),
-                let_go: Box::new(move |by| let_go(&waiting, by)),
-                press: Box::new(move || press(&pressed)),
+                let_go: Box::new(move |by| {
+                    let_go(&waiting, by);
+                    true
+                }),
+                press: Box::new(move |_| press(&pressed)),
+                front: Box::new(|| Some(1)),
+                copies: Box::new(|| false),
             };
             (Board::new(board, tell, main), keys)
         })
@@ -1555,6 +1853,362 @@ mod tests {
     }
 
     // The window in front.
+
+    // The selection.
+
+    /// The program in front, as the tests set it.
+    #[derive(Default)]
+    struct There {
+        /// What ⌘C copies, and how long after it was pressed, ms.
+        selected: Option<(&'static str, u64)>,
+        front: i64,
+        /// The person holds ⌘.
+        holds: bool,
+        pressed: Vec<Shortcut>,
+        pasted: Option<String>,
+        /// After so many more looks at what is in front the person copies something, and goes to
+        /// another program.
+        copies_after: Option<u32>,
+    }
+
+    struct Field {
+        desk: Desk,
+        there: Arc<Mutex<There>>,
+    }
+
+    impl Field {
+        fn new(selected: Option<(&'static str, u64)>) -> Field {
+            let there = Arc::new(Mutex::new(There {
+                selected,
+                front: 1,
+                ..There::default()
+            }));
+            let own = Own::new();
+            own.put(&[&[(TEXT, b"mine")]]);
+            let name = own.0.name().to_string();
+            let its = there.clone();
+            let pasting = Pasting::with(move |tell| {
+                let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+                let (pressed, front, copies) = (its.clone(), its.clone(), its);
+                let (of_keys, looked, name) = (board.clone(), board.clone(), name.clone());
+                let keys = Keys {
+                    allowed: Box::new(|| Ok(())),
+                    let_go: Box::new(|_| true),
+                    press: Box::new(move |shortcut| {
+                        let mut there = pressed.lock().unwrap();
+                        there.pressed.push(shortcut);
+                        match (shortcut, there.selected) {
+                            (Shortcut::Copy, Some((text, 0))) => copy(&of_keys, text),
+                            (Shortcut::Copy, Some((text, ms))) => copy_later(&name, text, ms),
+                            (Shortcut::Paste, _) => there.pasted = read(&of_keys),
+                            _ => {}
+                        }
+                        Ok(())
+                    }),
+                    front: Box::new(move || {
+                        let mut there = front.lock().unwrap();
+                        let now = there.front;
+                        match &mut there.copies_after {
+                            Some(0) => {
+                                there.copies_after = None;
+                                there.front = 2;
+                                copy(&looked, "theirs");
+                            }
+                            Some(looks) => *looks -= 1,
+                            None => {}
+                        }
+                        Some(now)
+                    }),
+                    copies: Box::new(move || copies.lock().unwrap().holds),
+                };
+                (Board::new(board, tell, || false), keys)
+            })
+            .unwrap();
+            Field {
+                desk: Desk { own, pasting },
+                there,
+            }
+        }
+
+        fn there(&self) -> MutexGuard<'_, There> {
+            self.there.lock().unwrap()
+        }
+    }
+
+    /// The worker only looks at the clipboard's number meanwhile.
+    fn copy_later(board: &str, text: &'static str, ms: u64) {
+        let board = NSString::from_str(board).to_string();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(ms));
+            let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&board));
+            copy(&board, text);
+        });
+    }
+
+    const BACK: Duration = Duration::from_millis(GOES_ON_MS + 200);
+
+    #[test]
+    fn a_selection_is_read_and_the_clipboard_goes_back() {
+        for ms in [0, 300] {
+            let field = Field::new(Some(("ghbdtn\r\n", ms)));
+            let text = field.desk.pasting.selection();
+            assert_eq!(text, Ok(Some("ghbdtn\r\n".into())));
+            assert_eq!(field.there().pressed, [Shortcut::Copy]);
+            thread::sleep(BACK);
+            assert!(mine(&field.desk));
+        }
+    }
+
+    #[test]
+    fn quitting_right_after_a_selection_gives_the_clipboard_back() {
+        let field = Field::new(Some(("text", 0)));
+        assert!(field.desk.pasting.selection().unwrap().is_some());
+        let Desk { own, pasting } = field.desk;
+        drop(pasting);
+        assert_eq!(own.has(), [[(TEXT.to_string(), b"mine".to_vec())]]);
+    }
+
+    #[test]
+    fn nothing_selected_is_none_and_a_copy_that_comes_late_is_taken_back() {
+        let field = Field::new(Some(("late", 2400)));
+        let began = Instant::now();
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        assert!(began.elapsed() < COPY_WAIT + Duration::from_millis(300));
+        assert!(mine(&field.desk));
+        thread::sleep(Duration::from_millis(800));
+        assert!(mine(&field.desk));
+    }
+
+    #[test]
+    fn a_copy_of_the_persons_after_nothing_was_selected_stays() {
+        let field = Field::new(None);
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.there().holds = true;
+        copy(&field.desk.own.0, "theirs");
+        thread::sleep(Duration::from_millis(LATE_COPY_MS + 200));
+        assert_eq!(read(&field.desk.own.0).as_deref(), Some("theirs"));
+    }
+
+    #[test]
+    fn a_copy_of_the_persons_right_after_a_selection_stays() {
+        let field = Field::new(Some(("text", 0)));
+        assert!(field.desk.pasting.selection().unwrap().is_some());
+        copy(&field.desk.own.0, "theirs");
+        thread::sleep(BACK);
+        assert_eq!(read(&field.desk.own.0).as_deref(), Some("theirs"));
+    }
+
+    impl Field {
+        /// So long after now, ms, the person does this.
+        fn later(&self, ms: u64, does: impl FnOnce(&mut There, &NSPasteboard) + Send + 'static) {
+            let (there, name) = (self.there.clone(), self.desk.own.0.name().to_string());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(ms));
+                let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+                does(&mut there.lock().unwrap(), &board);
+            });
+        }
+
+        /// The copy there is the person's: it is not given for the selection, and stays.
+        fn leaves(&self, text: &str) {
+            thread::sleep(Duration::from_millis(LATE_COPY_MS + 200));
+            assert_eq!(read(&self.desk.own.0).as_deref(), Some(text));
+            let replaced = self.desk.pasting.replace_selection("x");
+            assert_eq!(replaced, Err(PasteError::Moved));
+        }
+    }
+
+    #[test]
+    fn a_copy_made_in_another_program_meanwhile_is_the_persons() {
+        let field = Field::new(None);
+        field.later(300, |there, board| {
+            there.front = 2;
+            copy(board, "theirs");
+        });
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.leaves("theirs");
+    }
+
+    #[test]
+    fn a_copy_made_after_a_visit_to_another_program_is_the_persons() {
+        let field = Field::new(None);
+        field.later(200, |there, _| there.front = 2);
+        field.later(400, |there, _| there.front = 1);
+        field.later(600, |_, board| copy(board, "theirs"));
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.leaves("theirs");
+    }
+
+    #[test]
+    fn a_copy_made_with_cmd_meanwhile_is_the_persons() {
+        let field = Field::new(None);
+        field.later(300, |there, board| {
+            there.holds = true;
+            copy(board, "theirs");
+        });
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.leaves("theirs");
+    }
+
+    /// The program puts the text there when the keys are up already.
+    #[test]
+    fn a_copy_that_comes_after_cmd_was_let_go_is_still_the_persons() {
+        for late in [false, true] {
+            let field = Field::new(None);
+            let selection = || assert_eq!(field.desk.pasting.selection(), Ok(None));
+            if late {
+                selection();
+            }
+            field.later(100, |there, _| there.holds = true);
+            field.later(200, |there, _| there.holds = false);
+            field.later(300, |_, board| copy(board, "theirs"));
+            if !late {
+                selection();
+            }
+            field.leaves("theirs");
+        }
+    }
+
+    /// Between any two looks of the worker, and right before it reads the text.
+    #[test]
+    fn a_copy_made_as_the_selection_is_read_is_the_persons() {
+        let mut read_first = 0;
+        for looks in 1..12 {
+            let field = Field::new(Some(("text", 0)));
+            field.there().copies_after = Some(looks);
+            let selection = field.desk.pasting.selection().unwrap();
+            let copied = field.there().copies_after.is_none();
+            let Desk { own, pasting } = field.desk;
+            drop(pasting);
+            if copied {
+                assert_eq!(selection, None, "{looks}");
+                assert_eq!(read(&own.0).as_deref(), Some("theirs"), "{looks}");
+            } else {
+                read_first += 1;
+                assert_eq!(selection.as_deref(), Some("text"));
+            }
+        }
+        assert!((1..10).contains(&read_first), "{read_first}");
+    }
+
+    #[test]
+    fn a_copy_made_right_before_the_press_is_what_goes_back() {
+        let field = Field::new(Some(("text", 0)));
+        field.there().copies_after = Some(0);
+        let selection = field.desk.pasting.selection();
+        assert_eq!(selection, Ok(Some("text".into())));
+        let Desk { own, pasting } = field.desk;
+        drop(pasting);
+        assert_eq!(read(&own.0).as_deref(), Some("theirs"));
+    }
+
+    #[test]
+    fn what_the_person_does_right_after_a_copy_counts_too() {
+        let does: [fn(&mut There); 2] = [|there| there.front = 2, |there| there.holds = true];
+        for does in does {
+            let field = Field::new(Some(("text", 200)));
+            field.later(225, move |there, _| does(there));
+            assert_eq!(field.desk.pasting.selection(), Ok(None));
+            field.leaves("text");
+        }
+    }
+
+    /// The key of the action may have ⌘ in it, and the person be slow to let it go.
+    #[test]
+    fn cmd_held_since_before_the_press_is_no_copy_of_the_persons() {
+        for ms in [0, 300] {
+            let field = Field::new(Some(("text", ms)));
+            field.there().holds = true;
+            assert_eq!(field.desk.pasting.selection(), Ok(Some("text".into())));
+            thread::sleep(BACK);
+            assert!(mine(&field.desk));
+        }
+        // Let go and pressed again, it is.
+        let field = Field::new(None);
+        field.there().holds = true;
+        field.later(200, |there, _| there.holds = false);
+        field.later(400, |there, board| {
+            there.holds = true;
+            copy(board, "theirs");
+        });
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.leaves("theirs");
+    }
+
+    #[test]
+    fn a_late_copy_from_another_program_is_the_persons() {
+        let field = Field::new(None);
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.later(100, |there, _| there.front = 2);
+        // Back again, too.
+        field.later(200, |there, _| there.front = 1);
+        field.later(300, |_, board| copy(board, "theirs"));
+        field.leaves("theirs");
+        drop(field); // the tests take turns
+
+        let field = Field::new(None);
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        field.later(100, |_, board| copy(board, "theirs"));
+        field.later(125, |there, _| there.front = 2);
+        field.leaves("theirs");
+    }
+
+    #[test]
+    fn a_copied_picture_is_no_text_and_goes_away() {
+        let field = Field::new(None);
+        let name = field.desk.own.0.name().to_string();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+            board.clearContents();
+            let data = NSData::with_bytes(&[1, 2, 3]);
+            board.setData_forType(Some(&data), &NSString::from_str("public.tiff"));
+        });
+        assert_eq!(field.desk.pasting.selection(), Ok(None));
+        thread::sleep(Duration::from_millis(200));
+        assert!(mine(&field.desk));
+    }
+
+    #[test]
+    fn a_selection_is_replaced_and_selected_again() {
+        let field = Field::new(Some(("ghbdtn", 0)));
+        for _ in 0..2 {
+            assert!(field.desk.pasting.selection().unwrap().is_some());
+            assert_eq!(field.desk.pasting.replace_selection("привет"), Ok(true));
+            let mut there = field.there();
+            assert_eq!(there.pasted.take().as_deref(), Some("привет"));
+            let pressed = std::mem::take(&mut there.pressed);
+            assert_eq!(
+                pressed,
+                [Shortcut::Copy, Shortcut::Paste, Shortcut::SelectBack(6)]
+            );
+        }
+        settle();
+        assert!(mine(&field.desk));
+    }
+
+    #[test]
+    fn a_text_that_arrows_may_miss_is_pasted_and_not_selected() {
+        let field = Field::new(Some(("x", 0)));
+        assert!(field.desk.pasting.selection().unwrap().is_some());
+        assert_eq!(field.desk.pasting.replace_selection("😀"), Ok(false));
+        let there = field.there();
+        assert_eq!(there.pasted.as_deref(), Some("😀"));
+        assert_eq!(there.pressed, [Shortcut::Copy, Shortcut::Paste]);
+    }
+
+    #[test]
+    fn nothing_is_pasted_into_another_program_or_with_no_selection() {
+        let field = Field::new(Some(("x", 0)));
+        let pasting = &field.desk.pasting;
+        assert_eq!(pasting.replace_selection("y"), Err(PasteError::Moved));
+        assert!(pasting.selection().unwrap().is_some());
+        field.there().front = 2;
+        assert_eq!(pasting.replace_selection("y"), Err(PasteError::Moved));
+        assert_eq!(field.there().pressed, [Shortcut::Copy]);
+        thread::sleep(BACK);
+        assert!(mine(&field.desk));
+    }
 
     fn seen(pid: i64, layer: i64, x: f64, width: f64) -> Seen {
         let origin = CGPoint { x, y: 25.0 };

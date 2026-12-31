@@ -5,8 +5,10 @@ use std::cell::RefCell;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
-use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
-use windows::core::Result;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation2, IUIAutomationTextPattern, UIA_TextPatternId,
+};
+use windows::core::{Error, Result};
 
 use crate::FieldKind;
 
@@ -37,6 +39,32 @@ fn ask(kept: &mut Option<IUIAutomation2>) -> Result<bool> {
     unsafe {
         let password = automation.GetFocusedElement()?.CurrentIsPassword()?;
         Ok(password.as_bool())
+    }
+}
+
+/// As `field_kind`. None in a password field.
+pub fn selected_text() -> Option<String> {
+    AUTOMATION.with_borrow_mut(ask_for_text).ok()
+}
+
+/// An error is no text, too.
+fn ask_for_text(kept: &mut Option<IUIAutomation2>) -> Result<String> {
+    let automation = match kept {
+        Some(automation) => automation,
+        None => kept.insert(automation()?),
+    };
+    // SAFETY: COM is on for this thread; what is given is released by its own `Drop`.
+    unsafe {
+        let field = automation.GetFocusedElement()?;
+        if field.CurrentIsPassword()?.as_bool() {
+            return Err(Error::empty());
+        }
+        let text: IUIAutomationTextPattern = field.GetCurrentPatternAs(UIA_TextPatternId)?;
+        let text = text.GetSelection()?.GetElement(0)?.GetText(-1)?;
+        if text.is_empty() {
+            return Err(Error::empty());
+        }
+        Ok(String::from_utf16_lossy(&text))
     }
 }
 

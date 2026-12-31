@@ -19,12 +19,14 @@ mod sys;
 #[cfg(windows)]
 #[path = "win/mod.rs"]
 mod sys;
+mod typing;
 
 pub use field::{FieldKind, ask_field};
 pub use keyboards::{Desktop, SystemKeyboard, keyboards};
 pub use microphone::{MicEnd, MicError, Microphone};
 pub use paste::{Landed, PasteError, Paster, Rect, front_window};
 pub use screens::{Screen, float_over, screens};
+pub use typing::{Stroke, TypeError, press};
 pub use tyts_core::{Input, Verdict};
 
 /// Every key and click of the person, heard before the program in front gets it.

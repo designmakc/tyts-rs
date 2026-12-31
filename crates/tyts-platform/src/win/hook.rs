@@ -35,7 +35,7 @@ use crate::{HookError, HookEvent, Input, Pointer, Verdict, marks};
 #[cfg(test)]
 const TEST: u32 = 0x7e57;
 /// Types nothing; AutoHotkey's choice too.
-const EMPTY_KEY: u16 = 0xe8;
+pub const EMPTY_KEY: u16 = 0xe8;
 /// Ctrl and Shift that nobody pressed: Windows makes up a left Ctrl for AltGr, and lets Shift go
 /// around a key of the number pad.
 const MADE_UP: [u32; 3] = [0x21d, 0x22a, 0x236];

@@ -22,20 +22,36 @@ pub enum FieldKind {
 ///
 /// On a Mac every field is a password while any program has the system's secure input on.
 pub fn ask_field(answered: impl FnOnce(FieldKind) + Send + 'static) {
-    static ASKER: LazyLock<Asker> = LazyLock::new(|| Asker::start(sys::field_kind));
+    static ASKER: LazyLock<Asker<FieldKind>> =
+        LazyLock::new(|| Asker::start(sys::field_kind, || FieldKind::Unknown));
     ASKER.ask(Box::new(answered));
 }
 
-type Answered = Box<dyn FnOnce(FieldKind) + Send>;
-
-struct Asker {
-    tell: Mutex<Sender<Answered>>,
-    busy: Arc<AtomicBool>,
+/// Asks the field with the keyboard for the text selected in it, in the same way but on another
+/// thread. None is also no answer, and a password field.
+#[cfg(windows)]
+pub(crate) fn ask_selection() -> std::sync::mpsc::Receiver<Option<String>> {
+    static ASKER: LazyLock<Asker<Option<String>>> =
+        LazyLock::new(|| Asker::start(sys::selected_text, || None));
+    let (tell, told) = channel();
+    ASKER.ask(Box::new(move |text| {
+        let _ = tell.send(text); // no one waits any more
+    }));
+    told
 }
 
-impl Asker {
-    fn start(ask: impl Fn() -> FieldKind + Send + 'static) -> Asker {
-        let (tell, questions) = channel::<Answered>();
+type Answered<T> = Box<dyn FnOnce(T) + Send>;
+
+struct Asker<T> {
+    tell: Mutex<Sender<Answered<T>>>,
+    busy: Arc<AtomicBool>,
+    unknown: fn() -> T,
+}
+
+impl<T: 'static> Asker<T> {
+    /// `unknown`: the answer when there is none.
+    fn start(ask: impl Fn() -> T + Send + 'static, unknown: fn() -> T) -> Asker<T> {
+        let (tell, questions) = channel::<Answered<T>>();
         let busy = Arc::new(AtomicBool::new(false));
         let done = busy.clone();
         // Without the thread the questions go nowhere, and `ask` answers itself.
@@ -43,28 +59,29 @@ impl Asker {
             .name("tyts-field".into())
             .spawn(move || {
                 for answered in questions {
-                    let kind = catch_unwind(AssertUnwindSafe(&ask)).unwrap_or(FieldKind::Unknown);
+                    let answer = catch_unwind(AssertUnwindSafe(&ask)).unwrap_or_else(|_| unknown());
                     // Before the answer: that may bring the next question.
                     done.store(false, Ordering::Release);
-                    let _ = catch_unwind(AssertUnwindSafe(|| answered(kind)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| answered(answer)));
                 }
             });
         Asker {
             tell: Mutex::new(tell),
             busy,
+            unknown,
         }
     }
 
-    fn ask(&self, answered: Answered) {
+    fn ask(&self, answered: Answered<T>) {
         if self.busy.swap(true, Ordering::AcqRel) {
-            return answered(FieldKind::Unknown);
+            return answered((self.unknown)());
         }
         let tell = self.tell.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = tell.send(answered);
         drop(tell);
         if let Err(refused) = sent {
             self.busy.store(false, Ordering::Release);
-            (refused.0)(FieldKind::Unknown);
+            (refused.0)((self.unknown)());
         }
     }
 }
@@ -76,7 +93,11 @@ mod tests {
 
     use super::*;
 
-    fn ask(asker: &Asker) -> Receiver<(FieldKind, bool)> {
+    fn start(ask: impl Fn() -> FieldKind + Send + 'static) -> Asker<FieldKind> {
+        Asker::start(ask, || FieldKind::Unknown)
+    }
+
+    fn ask(asker: &Asker<FieldKind>) -> Receiver<(FieldKind, bool)> {
         let (tell, told) = channel();
         let caller = thread::current().id();
         asker.ask(Box::new(move |kind| {
@@ -89,7 +110,7 @@ mod tests {
 
     #[test]
     fn it_is_asked_on_a_thread_of_its_own() {
-        let asker = Asker::start(|| FieldKind::Password);
+        let asker = start(|| FieldKind::Password);
         for _ in 0..3 {
             let answer = ask(&asker).recv_timeout(SOON);
             assert_eq!(answer, Ok((FieldKind::Password, false)));
@@ -99,7 +120,7 @@ mod tests {
     #[test]
     fn a_question_during_another_is_not_waited_for() {
         let (go_on, waits) = channel::<()>();
-        let asker = Asker::start(move || {
+        let asker = start(move || {
             waits.recv().unwrap();
             FieldKind::Plain
         });
@@ -118,12 +139,12 @@ mod tests {
 
     #[test]
     fn a_panic_is_no_answer_and_does_not_end_the_asking() {
-        let asker = Asker::start(|| panic!("a test"));
+        let asker = start(|| panic!("a test"));
         for _ in 0..2 {
             let answer = ask(&asker).recv_timeout(SOON);
             assert_eq!(answer, Ok((FieldKind::Unknown, false)));
         }
-        let asker = Asker::start(|| FieldKind::Plain);
+        let asker = start(|| FieldKind::Plain);
         asker.ask(Box::new(|_| panic!("a test")));
         let answered = (0..100).any(|_| {
             thread::sleep(Duration::from_millis(10));
