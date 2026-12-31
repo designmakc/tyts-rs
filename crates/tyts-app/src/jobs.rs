@@ -177,7 +177,8 @@ impl App {
         self.state.dictation.leaving()
             || self.calling.caller.waits_to_quit()
             || match self.jobs.quits {
-                Quits::No => false,
+                // The recording is over, and `ask_quit` is about to be called.
+                Quits::No => self.jobs.agreed.is_some(),
                 Quits::Told => self.is_writing(),
                 Quits::Waits | Quits::Now => true,
             }

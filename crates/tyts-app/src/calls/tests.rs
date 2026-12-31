@@ -2500,6 +2500,110 @@ fn a_paste_that_hangs_makes_the_end_no_later() {
     assert_eq!(whole.app.jobs.quits, Quits::Now);
 }
 
+/// The recording is over, and the loop has not called `ask_quit` yet: see `Does::Quit`.
+fn types_nothing_after(end: impl FnOnce(&mut Whole, &str)) {
+    let (mut whole, id) = Whole::records("Boats");
+    whole.dictated();
+    whole.quit();
+    whole.answers_the_panel(crate::CallWish::Quit);
+    end(&mut whole, &id);
+    assert!(!whole.app.calling.caller.waits_to_quit());
+    assert_eq!(whole.app.jobs.quits, Quits::No);
+    whole.types_nothing();
+    whole.app.ask_quit();
+    whole.finish();
+    whole.log_is_read();
+    assert!(whole.leaves());
+}
+
+#[test]
+fn between_a_saved_call_and_the_end_nothing_is_typed_again() {
+    types_nothing_after(|whole, id| whole.recorded(id));
+}
+
+#[test]
+fn between_a_call_that_is_not_saved_and_the_end_nothing_is_typed_again() {
+    types_nothing_after(|whole, _| {
+        let failed = Ended::Disk(std::io::ErrorKind::StorageFull);
+        whole.app.recorded_call(1, Recorded::Ended(failed));
+    });
+}
+
+#[test]
+fn between_a_recorder_without_a_last_word_and_the_end_nothing_is_typed_again() {
+    types_nothing_after(|whole, _| whole.app.call_waited());
+}
+
+#[test]
+fn a_recording_that_has_not_begun_ends_at_once_and_nothing_is_typed_again() {
+    draw_to_memory();
+    let mut whole = Whole::new();
+    whole.dictated();
+    // Without the queue it only waits, so nobody asks for the microphone.
+    whole.app.calling.caller = crate::call::Caller::new(false);
+    whole.app.record_note();
+    whole.quit();
+    assert!(whole.app.jobs.agreed.is_none(), "only asked");
+    whole.answers_the_panel(crate::CallWish::Quit);
+    assert!(!whole.app.calling.caller.busy());
+    assert_eq!(whole.app.jobs.quits, Quits::No);
+    whole.types_nothing();
+}
+
+/// Nobody can answer, so the recording is saved, and Tyts ends.
+#[test]
+fn a_question_that_is_not_seen_is_agreed_to_and_the_phrase_is_kept() {
+    let (mut whole, _) = Whole::records("Boats");
+    whole.says();
+    whole.quit();
+    whole.app.calling.frame = None;
+    whole.app.call_unseen();
+    whole.only_keeps();
+}
+
+/// It was asked for before the loop called `ask_quit`, which asks about it then.
+#[test]
+fn who_stays_for_a_new_recording_has_the_last_phrase_typed_again() {
+    let (mut whole, id) = Whole::records("Boats");
+    whole.dictated();
+    whole.quit();
+    whole.answers_the_panel(crate::CallWish::Quit);
+    whole.recorded(&id);
+    let mut caller = crate::call::Caller::new(false);
+    caller.note(Instant::now());
+    whole.app.calling.caller = caller;
+    whole.app.ask_quit();
+    assert!(!whole.leaves());
+    whole.answers_the_panel(crate::CallWish::Stay);
+    whole.presses(Action::Again);
+    assert_eq!(whole.phase(), crate::dictation::Phase::Working);
+}
+
+/// The call is saved, and something else is not.
+#[test]
+fn told_of_what_is_not_saved_after_a_call_the_person_may_type_again() {
+    let (mut whole, id) = Whole::records("Boats");
+    whole.dictated();
+    let settings = whole.place.dir.path().join("settings.json");
+    whole.app.state = TytsState::load(Some(&settings));
+    fs::create_dir_all(settings.with_extension("json.new").join("full")).unwrap();
+    whole.app.state.change(|s| s.dictate_key = "F9".into());
+    assert!(whole.app.state.save_failed);
+    whole.quit();
+    whole.answers_the_panel(crate::CallWish::Quit);
+    whole.recorded(&id);
+    whole.app.ask_quit();
+    whole.finish();
+    whole.log_is_read();
+    assert_eq!(whole.app.jobs.quits, Quits::Told);
+    whole.presses(Action::Again);
+    assert_eq!(whole.app.jobs.quits, Quits::No);
+    assert_eq!(whole.phase(), crate::dictation::Phase::Working);
+    whole.lands();
+    whole.presses(Action::Again);
+    assert_eq!(whole.phase(), crate::dictation::Phase::Working);
+}
+
 #[test]
 fn a_paste_that_hangs_has_the_rest_of_its_time() {
     let (mut whole, id) = Whole::records("Boats");

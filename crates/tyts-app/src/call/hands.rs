@@ -45,7 +45,7 @@ pub struct Hands {
     pub folder: PathBuf,
     recorder: Option<Recorder>,
     awake: Option<Awake>,
-    frame: Option<Frame>,
+    pub frame: Option<Frame>,
     /// The program that had the keyboard before a click on the panel.
     front: Option<InFront>,
     /// The system is being asked who holds the microphone.
@@ -177,6 +177,10 @@ impl App {
     pub fn call_keeps_open(&mut self) -> bool {
         let does = self.calling.caller.may_quit(Instant::now());
         let keeps = does.is_some();
+        if keeps && !self.calling.caller.waits_to_quit() && self.jobs.agreed.take().is_some() {
+            // Another recording has begun since, and the person is asked anew.
+            self.update();
+        }
         self.quit_agreed();
         self.do_calls(does.unwrap_or_default());
         keeps
@@ -185,9 +189,12 @@ impl App {
     /// The person has agreed to quit, and only the recording is being saved. By the time it is they may
     /// be in another program. While they are only asked, nothing changes.
     fn quit_agreed(&mut self) {
-        if !self.calling.caller.waits_to_quit() {
-            return;
+        if self.calling.caller.waits_to_quit() {
+            self.type_nothing_more();
         }
+    }
+
+    fn type_nothing_more(&mut self) {
         let first = self.jobs.agreed.is_none();
         self.jobs.agreed.get_or_insert_with(Instant::now);
         self.type_no_more();
@@ -246,6 +253,12 @@ impl App {
         self.show_call();
     }
 
+    /// The last word of the recording did not come.
+    pub fn call_waited(&mut self) {
+        let does = self.calling.caller.waited();
+        self.do_calls(does);
+    }
+
     fn do_calls(&mut self, does: Vec<Does>) {
         for what in does {
             self.do_call(what);
@@ -280,10 +293,7 @@ impl App {
             calling
                 .last_word
                 .start(TimerMode::SingleShot, LAST_WORD, || {
-                    later(|app| {
-                        let does = app.calling.caller.waited();
-                        app.do_calls(does);
-                    });
+                    later(App::call_waited);
                 });
         }
         let recorded = caller.recorded(Instant::now());
@@ -355,8 +365,12 @@ impl App {
             Does::Remove(id) => self.calls.ask(Do::Delete { id }),
             Does::Missed(why) => tyts_core::log!("a call is not recorded: {why}"),
             Does::Changed(id) => self.call_changed(&id),
-            // After what is still to be done here.
-            Does::Quit => later(App::ask_quit),
+            Does::Quit => {
+                // One that has not begun is over at once: nobody has waited for it.
+                self.type_nothing_more();
+                // After what is still to be done here.
+                later(App::ask_quit);
+            }
         }
     }
 
@@ -471,7 +485,7 @@ impl App {
     }
 
     /// The panel had to be seen, and its time is over.
-    fn call_unseen(&mut self) {
+    pub fn call_unseen(&mut self) {
         let frame = &self.calling.frame;
         if frame.as_ref().is_some_and(Frame::stands) {
             return;
@@ -481,6 +495,7 @@ impl App {
             tyts_core::log!("a call is not recorded: nothing on the screen would tell of it");
             self.show();
         }
+        self.quit_agreed();
         self.do_calls(does);
     }
 
