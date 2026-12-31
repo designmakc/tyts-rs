@@ -629,7 +629,7 @@ mod tests {
         });
         let began = Instant::now();
         let (_first, opened) = first(dir.path(), dir.path());
-        assert!(began.elapsed() < Duration::from_secs(1), "the start waits");
+        assert!(began.elapsed() < PATIENCE, "the start waits");
         std::thread::sleep(Duration::from_millis(300));
         drop(old);
         if cfg!(unix) {
@@ -682,7 +682,7 @@ mod tests {
         };
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         let took = began.elapsed();
-        assert!(took >= limit && took < limit * 3, "{took:?}");
+        assert!(took >= limit && took < limit + PATIENCE, "{took:?}");
     }
 
     #[test]

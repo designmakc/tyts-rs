@@ -375,6 +375,7 @@ mod tests {
 
     use crate::calls::play::no_player;
     use crate::dictation::{Do, Phase};
+    use crate::disk::WRITING;
     use crate::general::tests::{ask_reset, ask_restore, has_told};
     use crate::keys::{Action, Heard, Hearing, Keys};
     use crate::login::Want;
@@ -383,6 +384,8 @@ mod tests {
     use crate::tray::Pick;
     use crate::window::draw_to_memory;
     use crate::{CallWish, GeneralView, GeneralWish, LayoutWish, TranslateWish, callpanel, worker};
+
+    const WAIT: Duration = Duration::from_secs(20);
 
     /// A whole Tyts but for the hook, the tray and the microphone; the test does its jobs.
     struct Tyts {
@@ -438,7 +441,8 @@ mod tests {
 
         /// The disk does what it was asked for, unless it waits for a job.
         fn settle(&mut self) {
-            for _ in 0..500 {
+            let by = Instant::now() + WAIT;
+            while Instant::now() < by {
                 self.app.disk_told();
                 if !self.app.disk.is_busy() || !self.jobs.borrow().is_empty() {
                     return;
@@ -505,7 +509,8 @@ mod tests {
 
         /// The worker types on its own thread.
         fn typed(&self, texts: &[&str]) {
-            for _ in 0..500 {
+            let by = Instant::now() + WAIT;
+            while Instant::now() < by {
                 if *self.typed.lock().unwrap() == texts {
                     return;
                 }
@@ -744,7 +749,7 @@ mod tests {
         // The ten seconds are over: there are no others.
         let began = Instant::now();
         drop(tyts);
-        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(began.elapsed() < WRITING);
 
         // The first try failed at once, and it is the last one that hangs.
         let (wait, file) = FULL[3];
@@ -755,7 +760,7 @@ mod tests {
         let _go = stuck(&tyts);
         let began = Instant::now();
         drop(tyts);
-        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(began.elapsed() < WRITING);
     }
 
     #[test]

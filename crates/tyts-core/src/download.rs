@@ -171,6 +171,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
+    /// For a silence that is to be noticed. Elsewhere a slow server must not pass for a silent one.
     const SOON: Duration = Duration::from_millis(300);
 
     enum Then {
@@ -237,14 +238,23 @@ mod tests {
 
     /// The outcome of one reply, which is to leave nothing behind and a file already there as it was.
     fn failed(reply: Vec<u8>, then: fn() -> Then, change: fn(&mut Pinned)) -> DownloadError {
+        failed_within(STALL, reply, then, change)
+    }
+
+    fn failed_within(
+        stall: Duration,
+        reply: Vec<u8>,
+        then: fn() -> Then,
+        change: fn(&mut Pinned),
+    ) -> DownloadError {
         let mut file = pinned(serve(vec![(reply.clone(), then()), (reply, then())]));
         change(&mut file);
         let (_dir, target) = place();
-        let first = fetch_within(&file, &target, SOON, |_| true).unwrap_err();
+        let first = fetch_within(&file, &target, stall, |_| true).unwrap_err();
         assert_eq!(left(&target), [""; 0]);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, "ready").unwrap();
-        let second = fetch_within(&file, &target, SOON, |_| true).unwrap_err();
+        let second = fetch_within(&file, &target, stall, |_| true).unwrap_err();
         assert_eq!(left(&target), ["file.bin"]);
         assert_eq!(fs::read(&target).unwrap(), b"ready");
         assert_eq!(first, second);
@@ -299,13 +309,13 @@ mod tests {
         let half = &body()[..30_000];
         for then in [|| Then::Close, || Then::Silence] {
             assert_eq!(
-                failed(ok(body().len(), half), then, |_| {}),
+                failed_within(SOON, ok(body().len(), half), then, |_| {}),
                 DownloadError::Offline
             );
         }
         // Not even an answer.
         assert_eq!(
-            failed(Vec::new(), || Then::Silence, |_| {}),
+            failed_within(SOON, Vec::new(), || Then::Silence, |_| {}),
             DownloadError::Offline
         );
     }

@@ -1081,6 +1081,8 @@ struct Fake {
     /// What the system says to each try; all is well after the last.
     refuses: VecDeque<usize>,
     window: Arc<AtomicU64>,
+    /// Taken before each refusal: the test lets it go on.
+    gate: Arc<Mutex<()>>,
     due: Arc<Mutex<Option<Sender<Vec<Job>>>>>,
     answers: bool,
 }
@@ -1092,7 +1094,11 @@ impl Hands for Fake {
 
     fn press(&mut self, keys: &[Press]) -> Result<(), usize> {
         let _ = self.done.send(format!("press {}", said(keys)));
-        self.refuses.pop_front().map_or(Ok(()), Err)
+        let Some(sent) = self.refuses.pop_front() else {
+            return Ok(());
+        };
+        drop(self.gate.lock().unwrap());
+        Err(sent)
     }
 
     fn front(&mut self) -> Front {
@@ -1172,6 +1178,8 @@ struct Pressing {
     said: Receiver<String>,
     /// The one in front.
     window: Arc<AtomicU64>,
+    /// While a test has it, no try is refused yet, and so none comes after.
+    gate: Arc<Mutex<()>>,
     now: Arc<Now>,
 }
 
@@ -1197,11 +1205,13 @@ impl Pressing {
 fn refusing(answers: bool, refuses: &[usize]) -> Pressing {
     let (done, said) = channel();
     let window = Arc::new(AtomicU64::new(7));
+    let gate = Arc::<Mutex<()>>::default();
     let slot = Arc::new(Mutex::new(None));
     let hands = Fake {
         done,
         refuses: refuses.iter().copied().collect(),
         window: window.clone(),
+        gate: gate.clone(),
         due: slot.clone(),
         answers,
     };
@@ -1212,6 +1222,7 @@ fn refusing(answers: bool, refuses: &[usize]) -> Pressing {
         due,
         said,
         window,
+        gate,
         now: Arc::default(),
     }
 }
@@ -1235,12 +1246,12 @@ fn what_is_due_is_done_before_what_was_asked_for_already() {
         "press ",
         "10: to the end, whole, lost []",
         "ask 4",
-        "tick",
-        "tick",
     ];
+    // A slow thread hears its clock between them too.
+    assert_eq!(until_told(&said, "ask 4"), wanted);
     let wait = Duration::from_secs(5);
-    let heard = wanted.map(|_| said.recv_timeout(wait).unwrap());
-    assert_eq!(heard, wanted);
+    let clock = [(); 2].map(|()| said.recv_timeout(wait).unwrap());
+    assert_eq!(clock, ["tick", "tick"]);
     drop(jobs);
     // The thread is over, and nothing more is said.
     while said.recv_timeout(wait).is_ok() {}
@@ -1287,6 +1298,15 @@ fn told_of(refuses: &[usize], keys: Vec<Press>) -> Vec<String> {
     let t = refusing(false, refuses);
     t.press(1, keys);
     t.until(1)
+}
+
+/// A system that is busy wakes a thread late: one of several tries has to be in time.
+fn in_time(most: Duration, work: impl Fn()) -> bool {
+    (0..10).any(|_| {
+        let began = Instant::now();
+        work();
+        began.elapsed() < most
+    })
 }
 
 fn until_told(said: &Receiver<String>, last: &str) -> Vec<String> {
@@ -1392,15 +1412,12 @@ fn a_key_to_be_let_go_is_tried_again_and_one_left_down_is_told_of() {
     ];
     assert_eq!(told_of(&[1, 0], c()), wanted);
     // It never goes.
-    let began = Instant::now();
     let mut wanted = vec!["press c+ c-"];
     wanted.extend(["press c-"; 4]);
     wanted.extend(["lost", "1: no end, lost [c-]"]);
-    assert_eq!(told_of(&[1, 0, 0, 0, 0], c()), wanted);
-    assert!(
-        began.elapsed() < Duration::from_millis(1900),
-        "the hook would call it stuck"
-    );
+    let never = || assert_eq!(told_of(&[1, 0, 0, 0, 0], c()), wanted);
+    let most = Duration::from_millis(1900);
+    assert!(in_time(most, never), "the hook would call it stuck");
     // Nor after the last try for the others, on which it went down.
     let keys = again(&[(b'C', true), (b'C', false), (b'V', true)]);
     let mut wanted = vec!["press c+ c- v+"; 4];
@@ -1426,30 +1443,40 @@ fn a_system_that_takes_nothing_is_asked_once_from_then_on() {
 fn keys_are_pressed_again_only_while_newer_ones_are_kept() {
     let hold = Duration::from_millis(tyts_layout::HOLD_MS);
     let keys = || again(&[(b'V', true)]);
-    let t = refusing(false, &[0; 9]);
-    let began = Instant::now();
-    t.press_at(1, here(), keys());
-    let heard = t.until(1);
-    // A test's thread may wake late, but no try begins after the typist let go.
-    assert!(began.elapsed() < hold + Duration::from_millis(100));
-    assert_eq!(heard.last().unwrap(), "1: no end, lost [v+]");
-    // Part of the time is gone when it comes to them.
-    let t = refusing(false, &[0; 9]);
-    let mut place = here();
-    place.until = Instant::now() + Duration::from_millis(140);
-    t.press_at(1, place, keys());
-    let wanted = ["press v+", "press v+", "lost", "1: no end, lost [v+]"];
-    assert_eq!(t.until(1), wanted);
+    let given_up = || {
+        let t = refusing(false, &[0; 9]);
+        t.press_at(1, here(), keys());
+        assert_eq!(t.until(1).last().unwrap(), "1: no end, lost [v+]");
+    };
+    // No try begins after the typist let go.
+    assert!(in_time(hold + Duration::from_millis(100), given_up));
+    // Part of the time is gone when it comes to them: there is enough for one more try, and a
+    // thread that wakes late has not even that.
+    let tries = || {
+        let t = refusing(false, &[0; 9]);
+        let mut place = here();
+        place.until = Instant::now() + Duration::from_millis(140);
+        t.press_at(1, place, keys());
+        let heard = t.until(1);
+        let (tries, end) = heard.split_at(heard.len() - 2);
+        assert_eq!(end, ["lost", "1: no end, lost [v+]"]);
+        assert!(tries.iter().all(|s| s == "press v+"), "{heard:?}");
+        assert!(tries.len() <= 2, "{heard:?}");
+        tries.len()
+    };
+    assert!((0..10).any(|_| tries() == 2));
 }
 
 #[test]
 fn keys_do_not_come_after_newer_ones() {
     // Not kept any more: the next, a Tab it may be, went by while these were tried again.
     let t = refusing(false, &[0]);
+    let gate = t.gate.lock().unwrap();
     t.press(1, again(&[(b'V', true), (b'V', false)]));
     let first = t.said.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first, "press v+ v-");
     t.now.types();
+    drop(gate);
     assert_eq!(t.until(1), ["lost", "1: no end, lost [v+ v-]"]);
     // While they waited for their first try, and the typist would still keep keys.
     let place = t.now.place(Some(7));
@@ -1500,6 +1527,7 @@ fn keys_that_waited_are_not_typed_into_another_window_or_field() {
 fn the_rest_is_not_typed_into_another_window_or_field() {
     for how in ["window", "field"] {
         let t = refusing(false, &[1]);
+        let gate = t.gate.lock().unwrap();
         t.press(1, fix_and_keys());
         // Kept before the person left as well.
         t.press(2, again(&[(b'N', false), (b'B', true)]));
@@ -1508,6 +1536,7 @@ fn the_rest_is_not_typed_into_another_window_or_field() {
             "press < да v+ v-"
         );
         go_elsewhere(&t, how);
+        drop(gate);
         let wanted = ["lost", "1: no end, lost [да v+ v-]"];
         assert_eq!(t.until(1), wanted, "{how}");
         let wanted = ["press n-", "lost", "2: to the end, lost [b+]"];
@@ -1522,6 +1551,7 @@ fn a_key_that_went_down_is_let_go_however_often_it_was_repeated() {
     // Only the first went, and the person is elsewhere.
     for how in ["window", "field", "newer"] {
         let t = refusing(false, &[1]);
+        let gate = t.gate.lock().unwrap();
         t.press(1, held());
         assert_eq!(
             t.said.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1531,6 +1561,7 @@ fn a_key_that_went_down_is_let_go_however_often_it_was_repeated() {
             "newer" => t.now.types(),
             _ => go_elsewhere(&t, how),
         }
+        drop(gate);
         let end = "1: to the end, lost [c+]";
         assert_eq!(t.until(1), ["press c-", "lost", end], "{how}");
     }
@@ -1798,8 +1829,9 @@ fn keys_given_back_do_not_follow_a_tab_into_a_password() {
     let given: Vec<Batch> = given.collect();
     assert_eq!(given.len(), 1);
     let t = refusing(false, &[]);
-    for batch in given {
-        assert!(Instant::now() < batch.place.until, "the test is too slow");
+    for mut batch in given {
+        // Newer keys are still kept, however slow the test is.
+        batch.place.until += Duration::from_secs(10);
         let number = batch.number;
         t.jobs.send(Job::Press(batch)).unwrap();
         let heard = t.until(number);

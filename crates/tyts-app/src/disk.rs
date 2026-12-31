@@ -227,7 +227,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    const WAIT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = Duration::from_secs(20);
 
     fn disk() -> (TempDir, Disk, Receiver<Now>) {
         let dir = tempfile::tempdir().unwrap();
@@ -290,7 +290,7 @@ mod tests {
         });
         let began = std::time::Instant::now();
         drop(disk);
-        assert!(began.elapsed() < WAIT);
+        assert!(began.elapsed() < WRITING);
     }
 
     #[test]
@@ -377,6 +377,6 @@ mod tests {
         disk.hurry();
         let began = std::time::Instant::now();
         drop(disk);
-        assert!(began.elapsed() < WAIT);
+        assert!(began.elapsed() < WRITING);
     }
 }

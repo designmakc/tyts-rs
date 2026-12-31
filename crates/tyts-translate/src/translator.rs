@@ -624,8 +624,8 @@ mod tests {
         b.until("end");
         b.log.take();
         assert_eq!(text(b.answer("B.", "ru", "en")), "en(B.)");
-        assert_eq!(b.log.take()[..2], ["start", "load ru-en"]);
         b.until("end");
+        assert_eq!(b.log.take(), ["start", "load ru-en", "ru-en", "end"]);
     }
 
     #[test]

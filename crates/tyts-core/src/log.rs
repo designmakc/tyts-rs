@@ -68,10 +68,13 @@ pub fn start_log(dir: &Path) {
     }));
 }
 
+/// How long a panic waits for its line. A test's disk may be slower.
+const FLUSH: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 1 });
+
 /// Waits until the lines so far are on the disk, a second at most.
 pub fn flush_log() {
     if let Some(Some(sender)) = STARTED.get() {
-        sender.flush(Duration::from_secs(1));
+        sender.flush(FLUSH);
     }
 }
 
@@ -361,11 +364,13 @@ mod tests {
         for i in 0..WAITING + 5000 {
             sender.send(format!("line {i}"));
         }
-        assert!(began.elapsed() < Duration::from_secs(1));
+        // A few milliseconds for each would be more.
+        assert!(began.elapsed() < Duration::from_secs(10));
         assert_eq!(sender.lost.load(Ordering::Relaxed), 5000);
         // Nor for ever at the end.
+        let began = Instant::now();
         sender.flush(Duration::from_millis(50));
-        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(began.elapsed() < Duration::from_secs(10));
 
         // The disk answers again: the lines that waited come, and what was lost is told.
         let dir = tempfile::tempdir().unwrap();

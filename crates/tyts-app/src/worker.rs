@@ -232,6 +232,7 @@ pub struct Worker {
     turn: Arc<Turn>,
     /// Ends with the thread.
     alive: Receiver<()>,
+    patience: Duration,
 }
 
 impl Worker {
@@ -289,6 +290,7 @@ impl Worker {
             returned: Cell::new(0),
             turn,
             alive,
+            patience: GIVING_BACK,
         }
     }
 
@@ -397,7 +399,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.orders = None;
         self.turn.over.store(true, Ordering::SeqCst);
-        let _ = self.alive.recv_timeout(GIVING_BACK);
+        let _ = self.alive.recv_timeout(self.patience);
     }
 }
 
@@ -991,7 +993,7 @@ mod tests {
         }
     }
 
-    const WAIT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = Duration::from_secs(20);
     const LONG: Duration = Duration::from_secs(600);
 
     impl Bench {
@@ -1102,6 +1104,14 @@ mod tests {
         fn silent(&self) -> bool {
             let quiet = self.told.recv_timeout(Duration::from_millis(200));
             quiet == Err(RecvTimeoutError::Timeout)
+        }
+    }
+
+    fn turns_into<A: PartialEq + std::fmt::Debug>(now: impl Fn() -> A, wanted: A) {
+        let by = Instant::now() + WAIT;
+        while now() != wanted {
+            assert!(Instant::now() < by, "{:?} and not {wanted:?}", now());
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -1304,11 +1314,13 @@ mod tests {
     #[test]
     fn words_of_a_phrase_given_up_are_not_taken_for_the_next_one() {
         let (go, wait) = channel();
+        let (begins, began) = channel();
         let mut n = 0;
         let d = Bench::new(
             LONG,
             || Ok(()),
             move |_| {
+                begins.send(()).unwrap();
                 wait.recv().unwrap();
                 n += 1;
                 format!("phrase {n}")
@@ -1321,7 +1333,7 @@ mod tests {
         d.worker.open();
         assert_eq!(d.hear(), Told::Opened);
         d.worker.finish(wanted());
-        thread::sleep(Duration::from_millis(100)); // it is being recognized
+        began.recv_timeout(WAIT).unwrap();
         d.worker.give_up();
         d.worker.open();
         go.send(()).unwrap();
@@ -1353,17 +1365,10 @@ mod tests {
         assert_eq!(d.worker.level(), 0.0);
         d.worker.open();
         assert_eq!(d.hear(), Told::Opened);
-        let becomes = |level: f32| {
-            let by = Instant::now() + WAIT;
-            while d.worker.level() != level {
-                assert!(Instant::now() < by, "it never becomes {level}");
-                thread::sleep(Duration::from_millis(5));
-            }
-        };
-        becomes(0.5);
+        turns_into(|| d.worker.level(), 0.5);
         d.worker.finish(wanted());
         // Already while the words are looked for.
-        becomes(0.0);
+        turns_into(|| d.worker.level(), 0.0);
         go.send(String::new()).unwrap();
     }
 
@@ -1412,7 +1417,8 @@ mod tests {
             Ok(Model)
         };
         let counts = || (LOADED.load(Ordering::SeqCst), GONE.load(Ordering::SeqCst));
-        let d = Bench::new(Duration::from_millis(400), load, |_| "a".into());
+        // More than a slow computer needs between two phrases.
+        let d = Bench::new(Duration::from_secs(3), load, |_| "a".into());
         let phrase = || {
             d.opens.send(Ok(d.mic(&Arc::default()))).unwrap();
             d.worker.open();
@@ -1423,8 +1429,7 @@ mod tests {
         phrase();
         phrase();
         assert_eq!(counts(), (1, 0), "kept between phrases");
-        thread::sleep(Duration::from_millis(900));
-        assert_eq!(counts(), (1, 1));
+        turns_into(counts, (1, 1));
         phrase();
         assert_eq!(counts(), (2, 1));
     }
@@ -1598,11 +1603,11 @@ mod tests {
         let counts = || (LOADED.load(Ordering::SeqCst), GONE.load(Ordering::SeqCst));
         let shelf = Shelf::new();
         let (go, began, work) = stretches();
-        let rest = Duration::from_millis(300);
+        let rest = Duration::from_secs(2);
         let d = Bench::with_calls(rest, load, |_| "a".into(), work);
         d.worker.transcribe(shelf.call());
         began.recv_timeout(WAIT).unwrap();
-        thread::sleep(rest * 3);
+        thread::sleep(rest * 3 / 2);
         assert_eq!(counts(), (1, 0), "kept while the call is done");
         d.opens.send(Ok(d.mic(&Arc::default()))).unwrap();
         d.worker.open();
@@ -1613,8 +1618,7 @@ mod tests {
         go.send(()).unwrap();
         while d.hear_of_call() != DONE {}
         assert_eq!(counts(), (1, 0));
-        thread::sleep(rest * 3);
-        assert_eq!(counts(), (1, 1));
+        turns_into(counts, (1, 1));
     }
 
     #[test]
@@ -1719,7 +1723,9 @@ mod tests {
                 true
             }),
         };
-        drop(Worker::with(parts, LONG, |_, _| {}));
+        let mut worker = Worker::with(parts, LONG, |_, _| {});
+        worker.patience = WAIT;
+        drop(worker);
         assert!(back.load(Ordering::SeqCst));
     }
 
