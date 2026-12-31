@@ -58,6 +58,11 @@ pub struct Badge {
 }
 
 impl Badge {
+    #[cfg(test)]
+    pub fn tells(&self, why: Trouble) -> bool {
+        self.troubles.contains(&why)
+    }
+
     pub fn tell(&mut self, why: Trouble) {
         self.troubles.push_back(why);
     }

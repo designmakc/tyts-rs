@@ -168,7 +168,8 @@ enum Order {
     Open(u64),
     Finish(u64, Wanted),
     Drop,
-    Paste(u64, String),
+    /// Into this window alone, if it is named.
+    Paste(u64, String, Option<Target>),
     Copy(u64, String),
     Convert(u64, Convert, Option<Target>),
     Select(u64, Option<Target>),
@@ -189,7 +190,7 @@ enum Clip<'a> {
     /// The selection in this window becomes what this makes of it. What came of it goes there.
     Convert(&'a Convert, &'a Target, &'a mut Converted),
     /// True: a program took the text.
-    Paste(&'a str),
+    Paste(&'a str, Option<&'a Target>),
     /// To stay there. True: it is there.
     Copy(&'a str),
     /// In this window. True: the program did as asked, whether or not anything is selected.
@@ -316,7 +317,13 @@ impl Worker {
 
     pub fn paste(&self, text: String) {
         self.borrowed.set(self.borrowed.get() + 1);
-        self.order(Order::Paste(self.next(), text));
+        self.order(Order::Paste(self.next(), text, None));
+    }
+
+    /// As `paste`, but nowhere else than in this window.
+    pub fn paste_into(&self, text: String, window: Target) {
+        self.borrowed.set(self.borrowed.get() + 1);
+        self.order(Order::Paste(self.next(), text, Some(window)));
     }
 
     /// The phrase was typed without the thread, in a window of Tyts: the number to tell of it with.
@@ -520,8 +527,8 @@ where
                 Ok(Order::Open(phrase)) => self.open(phrase),
                 Ok(Order::Finish(phrase, wanted)) => self.finish(phrase, &wanted),
                 Ok(Order::Drop) => self.microphone = None,
-                Ok(Order::Paste(phrase, text)) => {
-                    let landed = (self.parts.clip)(Clip::Paste(&text));
+                Ok(Order::Paste(phrase, text, window)) => {
+                    let landed = (self.parts.clip)(Clip::Paste(&text, window.as_ref()));
                     (self.tell)(phrase, Told::Typed(landed));
                 }
                 Ok(Order::Copy(number, text)) => {
@@ -728,7 +735,10 @@ fn parts<M>(
         transcribe: Arc::new(transcribe),
         clip: Box::new(move |clip| {
             let (done, what) = match clip {
-                Clip::Paste(text) => {
+                Clip::Paste(text, Some(window)) => {
+                    (with(&mut paster, |p| replace(p, text, window)), "typed")
+                }
+                Clip::Paste(text, None) => {
                     let landed = with(&mut paster, |p| p.paste(text));
                     (landed.map(|l| l == Landed::Read), "typed")
                 }
@@ -950,7 +960,11 @@ pub fn silent() -> (Worker, Arc<std::sync::Mutex<Vec<String>>>) {
         transcribe: Arc::new(|(), _, _| Ok(End::Stopped)),
         clip: Box::new(move |clip| {
             match clip {
-                Clip::Paste(text) => types.lock().unwrap().push(text.into()),
+                Clip::Paste(text, None) => types.lock().unwrap().push(text.into()),
+                Clip::Paste(text, Some(window)) => {
+                    let text = format!("into {}: {text}", window.text());
+                    types.lock().unwrap().push(text);
+                }
                 Clip::Copy(text) => types.lock().unwrap().push(format!("copy {text}")),
                 Clip::Convert(..) => types.lock().unwrap().push("convert".into()),
                 Clip::Select(..) | Clip::Replace(..) | Clip::Lend(_) | Clip::GiveBack => {}
@@ -1035,7 +1049,7 @@ mod tests {
                 transcribe: Arc::new(move |_, call, go_on| transcribe(&call.job.id, go_on)),
                 clip: Box::new(move |clip| {
                     types.lock().unwrap().push(match clip {
-                        Clip::Paste(text) => text.into(),
+                        Clip::Paste(text, _) => text.into(),
                         Clip::Copy(text) => format!("copy {text}"),
                         Clip::Convert(convert, window, how) => match take(window) {
                             Ok(was) => {

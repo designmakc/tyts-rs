@@ -24,6 +24,8 @@ export global Fields {
     in property <int> answer;
     // Something was written in a field.
     in-out property <bool> written;
+    // How many times the person came into a field: the same number, and they have not left it.
+    in-out property <int> entered;
 }
 
 // Around the part that Tab has reached. A click does not show it.
@@ -836,7 +838,10 @@ export component TextField inherits Rectangle {
                 if (self.has-focus) { root.moved(self.cursor-position-byte-offset); }
             }
             changed has-focus => {
-                if (self.has-focus) { Reveal.show(root.absolute-position.y, root.height); }
+                if (self.has-focus) {
+                    Fields.entered += 1;
+                    Reveal.show(root.absolute-position.y, root.height);
+                }
                 else if (root.waits != 0) {
                     root.waits = 0;
                     root.too-late = true;

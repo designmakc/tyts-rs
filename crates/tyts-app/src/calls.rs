@@ -282,14 +282,14 @@ impl CallsPage {
             CallsWish::PlayLine => {
                 let lines = self.there().map(|there| &there.lines);
                 if let Some(line) = lines.zip(line).and_then(|(lines, i)| lines.get(i)) {
-                    self.at = line.start;
+                    self.at = self.place(line.start);
                     self.play();
                 }
             }
             CallsWish::Seek => {
                 let plays = self.playing.is_some();
                 self.pause();
-                self.at = (f64::from(number) / 1000.0).clamp(0.0, self.length());
+                self.at = self.place(f64::from(number) / 1000.0);
                 if plays {
                     self.play();
                 }
@@ -983,7 +983,13 @@ impl CallsPage {
     }
 
     fn length(&self) -> f64 {
-        self.there().map_or(0.0, |there| there.call.seconds)
+        // `max` makes 0 of what is no number too: the file may be damaged.
+        self.there()
+            .map_or(0.0, |there| there.call.seconds.max(0.0))
+    }
+
+    fn place(&self, seconds: f64) -> f64 {
+        seconds.max(0.0).min(self.length())
     }
 
     /// The line that is heard, or would be.

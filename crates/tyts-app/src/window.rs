@@ -338,7 +338,17 @@ pub fn come_forward(ui: &impl ComponentHandle) {
     take_keyboard(ui);
 }
 
+// In a test no window has the keyboard, unless it says so.
+#[cfg(test)]
+thread_local! {
+    pub static KEYBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn has_keyboard(ui: &impl ComponentHandle) -> bool {
+    #[cfg(test)]
+    if KEYBOARD.get() {
+        return true;
+    }
     ui.window().with_winit_window(|w| w.has_focus()) == Some(true)
 }
 
@@ -355,6 +365,34 @@ where
     fields.set_written(false);
     press(ui, text);
     fields.get_written()
+}
+
+/// A field of Tyts's own, for as long as the person does not leave it.
+pub struct Field<U: ComponentHandle> {
+    ui: slint::Weak<U>,
+    entered: i32,
+}
+
+impl<U: ComponentHandle + 'static> Field<U>
+where
+    for<'a> Fields<'a>: Global<'a, U>,
+{
+    pub fn now(ui: &U) -> Field<U> {
+        Field {
+            ui: ui.as_weak(),
+            entered: ui.global::<Fields>().get_entered(),
+        }
+    }
+
+    /// False: the person is not there any more.
+    pub fn type_here(&self, text: &str) -> bool {
+        let there =
+            |ui: &U| has_keyboard(ui) && ui.global::<Fields>().get_entered() == self.entered;
+        self.ui
+            .upgrade()
+            .filter(there)
+            .is_some_and(|ui| type_here(&ui, text))
+    }
 }
 
 /// The clipboard is free: the field that wanted it does so, if the person is still in it and
@@ -375,7 +413,7 @@ where
     );
 }
 
-fn press(ui: &impl ComponentHandle, text: &str) {
+pub fn press(ui: &impl ComponentHandle, text: &str) {
     let text = SharedString::from(text);
     let window = ui.window();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -1058,7 +1096,7 @@ mod tests {
                 state: State::load(None),
                 hearing: Hearing::Works,
                 old_tyts: false,
-                phrases: Phrases::default(),
+                phrases: Phrases::new(None),
                 microphone: Access::Allowed,
                 words_full: false,
                 layouts: Layouts::load(None),
@@ -1124,7 +1162,7 @@ mod tests {
             for text in said {
                 log.add((*text).into(), None).unwrap();
             }
-            self.phrases.log = Some(log);
+            self.phrases.log = log;
             dir
         }
 
@@ -1711,7 +1749,7 @@ mod tests {
         d.press(Key::End);
         d.type_text("!");
         // A new phrase comes meanwhile, and the window is drawn anew.
-        let log = d.phrases.log.as_mut().unwrap();
+        let log = &mut d.phrases.log;
         log.add("a new one".into(), None).unwrap();
         d.picture();
         d.type_text("?");
@@ -1881,7 +1919,7 @@ mod tests {
         d.show();
         slint::platform::update_timers_and_animations();
         d.type_text("!");
-        let log = d.phrases.log.as_mut().unwrap();
+        let log = &mut d.phrases.log;
         log.add("a new one".into(), None).unwrap();
         assert_eq!(log.list().len(), 200);
         d.picture();
@@ -1986,7 +2024,7 @@ mod tests {
         slint::platform::update_timers_and_animations();
         d.type_text("!");
         d.write();
-        let log = d.phrases.log.as_mut().unwrap();
+        let log = &mut d.phrases.log;
         log.add("a new one".into(), None).unwrap();
         assert!(!log.list().iter().any(|p| p.at == at));
         d.picture();
@@ -2633,7 +2671,7 @@ mod tests {
             d.press(Key::RightArrow);
             d.answer();
             save(&d.picture(), &file("gone"));
-            d.phrases = Phrases::default();
+            d.phrases = Phrases::new(None);
             let _dir = d.say(&said.each_ref().map(String::as_str));
             let at = d.at(0);
             let was = d.phrases.text(at).unwrap().to_owned();
@@ -2643,7 +2681,7 @@ mod tests {
             d.words_full = true;
             save(&d.picture(), &file("remember"));
             d.words_full = false;
-            d.phrases = Phrases::default();
+            d.phrases = Phrases::new(None);
             d.state.settings.vocabulary.clear();
             d.state.settings.corrections.clear();
             save(&d.picture(), &file("empty"));

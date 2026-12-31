@@ -130,6 +130,17 @@ impl Here {
         translations.map_or(Ok(()), TranslationLog::ready)
     }
 
+    /// What is not on the disk is tried once more.
+    pub fn write_again(&mut self) {
+        if let Some(file) = &self.settings_file {
+            self.settings_unsaved = self.settings_unsaved && self.settings.save(file).is_err();
+        }
+        self.learning_unsaved = self.learning_unsaved && self.learning.save().is_err();
+        let phrases = self.phrases.as_mut().filter(|log| log.is_unsaved());
+        // It knows what came of it.
+        let _ = phrases.map(PhraseLog::write_back);
+    }
+
     /// Before others replace the settings. False: they could not be put aside, and are to stay.
     fn put_aside(&mut self) -> bool {
         let Some(file) = &self.settings_file else {

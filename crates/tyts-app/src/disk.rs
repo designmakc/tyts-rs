@@ -17,7 +17,7 @@ use tyts_core::{Translated, TranslationLog};
 pub const WRITING: Duration = Duration::from_secs(10);
 
 /// And once that is over, for the last try.
-const LAST_TRY: Duration = Duration::from_secs(1);
+pub const LAST_TRY: Duration = Duration::from_secs(1);
 
 type OnLog = Box<dyn FnOnce(&mut TranslationLog) -> io::Result<()> + Send>;
 

@@ -31,8 +31,6 @@ use crate::{App, CallWish, Copying, later};
 const WATCH: Duration = Duration::from_secs(5);
 /// How long a recording by the key waits for the name of its program.
 const NAME: Duration = Duration::from_secs(1);
-/// How long Tyts, asked to quit, waits for the last word of a recording.
-const LAST_WORD: Duration = Duration::from_secs(10);
 /// How long a panel that must be seen may take to come on the screen.
 const APPEARS: Duration = Duration::from_secs(2);
 /// How soon the window of the panel is looked for again.
@@ -56,7 +54,7 @@ pub struct Hands {
     stand: Timer,
     watch: Timer,
     name: Timer,
-    last_word: Timer,
+    pub last_word: Timer,
     unseen: Timer,
 }
 
@@ -260,7 +258,7 @@ impl App {
         self.do_calls(does);
     }
 
-    fn do_calls(&mut self, does: Vec<Does>) {
+    pub fn do_calls(&mut self, does: Vec<Does>) {
         for what in does {
             self.do_call(what);
         }
@@ -293,7 +291,7 @@ impl App {
         } else if !calling.last_word.running() {
             calling
                 .last_word
-                .start(TimerMode::SingleShot, LAST_WORD, || {
+                .start(TimerMode::SingleShot, self.jobs.time_left(), || {
                     later(App::call_waited);
                 });
         }

@@ -280,6 +280,10 @@ impl Frame {
         window::type_here(&self.ui, text)
     }
 
+    pub fn field(&self) -> window::Field<CardWindow> {
+        window::Field::now(&self.ui)
+    }
+
     pub fn use_clipboard(&self, what: Clip, number: i32) {
         window::use_clipboard(&self.ui, what, number);
     }

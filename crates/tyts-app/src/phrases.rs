@@ -1,6 +1,7 @@
 //! The phrases dictated lately, and the one the person corrects in the window.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use jiff::{Timestamp, tz::TimeZone};
 use tyts_core::{Correction, Found, Lang, Phrase, PhraseLog, find_correction};
@@ -16,10 +17,10 @@ pub struct Line<'a> {
     pub draft: Option<&'a str>,
 }
 
-#[derive(Default)]
 pub struct Phrases {
-    /// None: there is no place to keep it in.
-    pub log: Option<PhraseLog>,
+    pub log: PhraseLog,
+    /// Else there is no place to keep it in, and what is said lasts until Tyts quits.
+    has_file: bool,
     /// What the person is writing in place of each phrase. A phrase is known by its time: the list
     /// changes meanwhile. Only here, never on the disk or in the log of errors.
     drafts: BTreeMap<Timestamp, String>,
@@ -30,21 +31,31 @@ pub struct Phrases {
 }
 
 impl Phrases {
-    pub fn new(log: Option<PhraseLog>) -> Phrases {
+    /// None: the system names no folder.
+    pub fn new(file: Option<&Path>) -> Phrases {
         Phrases {
-            log,
-            ..Phrases::default()
+            // No system opens such a file.
+            log: PhraseLog::load(file.unwrap_or(Path::new("\0"))),
+            has_file: file.is_some(),
+            drafts: BTreeMap::new(),
+            begun: None,
+            outcome: None,
         }
     }
 
     /// The newest first.
     pub fn list(&self) -> &[Phrase] {
-        self.log.as_ref().map_or(&[], PhraseLog::list)
+        self.log.list()
+    }
+
+    pub fn has_file(&self) -> bool {
+        self.has_file
     }
 
     /// The last change is not on the disk.
     pub fn is_unsaved(&self) -> bool {
-        self.log.as_ref().is_some_and(PhraseLog::is_unsaved)
+        // With no file nothing is left of what was deleted.
+        self.log.is_unsaved() && (self.has_file || !self.list().is_empty())
     }
 
     fn phrase(&self, at: Timestamp) -> Option<&Phrase> {
@@ -137,10 +148,8 @@ impl Phrases {
     }
 
     fn change(&mut self, change: impl FnOnce(&mut PhraseLog) -> std::io::Result<()>) {
-        if let Some(log) = &mut self.log {
-            // The log knows that it is not on the disk.
-            let _ = change(log);
-        }
+        // The log knows that it is not on the disk.
+        let _ = change(&mut self.log);
     }
 }
 
@@ -170,7 +179,8 @@ mod tests {
         for text in texts {
             log.add((*text).into(), None).unwrap();
         }
-        (dir, Phrases::new(Some(log)))
+        let phrases = Phrases::new(Some(&dir.path().join("dictation.json")));
+        (dir, phrases)
     }
 
     fn at(phrases: &Phrases, text: &str) -> Timestamp {
@@ -238,7 +248,7 @@ mod tests {
         let (_dir, mut p) = said(&["first phrase"]);
         let at = at(&p, "first phrase");
         p.start_fix(at);
-        p.log.as_mut().unwrap().add("second".into(), None).unwrap();
+        p.log.add("second".into(), None).unwrap();
         p.fix(at, "first sentence");
         let texts: Vec<_> = p.list().iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts, ["second", "first sentence"]);

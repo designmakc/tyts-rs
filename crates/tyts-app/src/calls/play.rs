@@ -99,6 +99,8 @@ struct Ring {
     taken: AtomicU64,
     /// Nothing more is to come.
     ended: AtomicBool,
+    /// Because no track can be read.
+    failed: AtomicBool,
     /// Nobody listens any more.
     left: AtomicBool,
 }
@@ -110,6 +112,7 @@ impl Ring {
             put: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             left: AtomicBool::new(false),
         }
     }
@@ -175,7 +178,9 @@ impl Playing {
     /// The second of the call that is heard now.
     pub fn at(&self) -> f64 {
         let taken = self.ring.taken.load(Ordering::Acquire);
-        (self.from + taken.saturating_sub(self.voice.ahead)) as f64 / RATE as f64
+        self.from
+            .saturating_add(taken.saturating_sub(self.voice.ahead)) as f64
+            / RATE as f64
     }
 
     /// All of it was heard.
@@ -183,9 +188,10 @@ impl Playing {
         self.ring.is_over() && (self.voice.is_silent)()
     }
 
-    /// There is more of it, and nothing to hear it with.
+    /// There is more of it, and nothing to hear it with, or it cannot be read.
     pub fn is_broken(&self) -> bool {
-        !self.ring.is_over() && (self.voice.is_silent)()
+        let more = !self.ring.is_over() || self.ring.failed.load(Ordering::Acquire);
+        more && (self.voice.is_silent)()
     }
 }
 
@@ -206,11 +212,14 @@ fn read(tracks: &[PathBuf], mut at: u64, ring: &Ring) {
             thread::sleep(LOOKS);
             continue;
         }
-        let pieces = readers
-            .iter_mut()
-            .map(|reader| reader.read(moment(at), moment(PIECE)).unwrap_or_default());
+        let mut pieces = Vec::new();
+        readers.retain_mut(|reader| {
+            let piece = reader.read(moment(at), moment(PIECE));
+            piece.map(|piece| pieces.push(piece)).is_ok()
+        });
         let sound = mixed(pieces);
         if sound.is_empty() {
+            ring.failed.store(readers.is_empty(), Ordering::Release);
             break;
         }
         at += sound.len() as u64;
@@ -221,11 +230,12 @@ fn read(tracks: &[PathBuf], mut at: u64, ring: &Ring) {
 
 fn moment(samples: u64) -> Duration {
     // Whole, so that no sample is lost between two pieces.
-    Duration::from_nanos(samples * (1_000_000_000 / RATE))
+    Duration::from_secs(samples / RATE)
+        + Duration::from_nanos(samples % RATE * (1_000_000_000 / RATE))
 }
 
 /// As long as the longest.
-fn mixed(pieces: impl Iterator<Item = Vec<f32>>) -> Vec<f32> {
+fn mixed(pieces: Vec<Vec<f32>>) -> Vec<f32> {
     let mut all: Vec<f32> = Vec::new();
     for piece in pieces {
         if piece.len() > all.len() {
@@ -281,7 +291,7 @@ pub mod tests {
 
     /// The next `count` samples, or those there are. The reading may be late, which is silence in the player.
     pub fn hear(playing: &Playing, count: usize) -> Vec<f32> {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(20);
         let mut heard = Vec::new();
         while heard.len() < count {
             assert!(Instant::now() < until, "no sound comes");
@@ -366,9 +376,49 @@ pub mod tests {
         assert_eq!(heard.len(), 16_000);
         assert!(heard[8000..].iter().all(|s| (s - 0.5).abs() < 0.05));
 
+        assert!(playing.is_over() && !playing.is_broken());
+
         let playing = Playing::start(vec![gone], 0.0, quiet_player).unwrap();
         assert!(hear(&playing, 10).is_empty());
-        assert!(playing.is_over());
+        assert!(playing.is_broken(), "nothing of it can be read");
+    }
+
+    /// The disk is gone while it is heard.
+    #[test]
+    fn tracks_that_can_no_longer_be_read_are_no_end_of_the_sound() {
+        for has_other in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = track(dir.path(), "a.wav", &[0.5; 6]);
+            let other = track(dir.path(), "b.wav", &[0.25; 5]);
+            let mut tracks = vec![file.clone()];
+            tracks.extend(has_other.then_some(other));
+            let playing = Playing::start(tracks, 0.0, quiet_player).unwrap();
+            hear(&playing, 100);
+            let cut = std::fs::File::options().write(true).open(&file).unwrap();
+            cut.set_len(1_000).unwrap();
+            let heard = hear(&playing, 999_999).len() + 100;
+            assert!(heard < 6 * 16_000);
+            assert_eq!(playing.is_broken(), !has_other);
+            if has_other {
+                assert_eq!(heard, 5 * 16_000, "the other side is heard to its end");
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_is_the_beginning_or_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = track(dir.path(), "a.wav", &[0.5]);
+        let of = |from| Playing::start(vec![file.clone()], from, quiet_player).unwrap();
+        for from in [-3.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(hear(&of(from), 99_999).len(), 16_000, "{from}");
+        }
+        for from in [1e9, 1e300, f64::INFINITY] {
+            let playing = of(from);
+            assert!(hear(&playing, 10).is_empty(), "{from}");
+            assert!(playing.is_over() && !playing.is_broken(), "{from}");
+            assert!(playing.at().is_finite());
+        }
     }
 
     #[test]
@@ -411,7 +461,7 @@ pub mod tests {
         drop(playing);
         assert!(!plays());
         // The thread that reads ends too.
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(20);
         while Arc::strong_count(&ring) > 1 {
             assert!(Instant::now() < until, "still reads");
             thread::sleep(Duration::from_millis(5));

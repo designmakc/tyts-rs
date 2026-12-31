@@ -281,7 +281,7 @@ pub fn put_right(heard: &str, settings: &Settings) -> String {
 /// The log first: whatever happens to the typing, the phrase is not lost. False: the log could not be written.
 /// The space after the text is for the next word.
 pub fn keep_and_type(
-    log: Option<&mut PhraseLog>,
+    log: &mut PhraseLog,
     text: String,
     heard: String,
     paste: impl FnOnce(String),
@@ -292,8 +292,8 @@ pub fn keep_and_type(
 }
 
 /// False: it is not on the disk.
-pub fn keep(log: Option<&mut PhraseLog>, text: String, heard: String) -> bool {
-    log.is_some_and(|log| log.add(text, Some(heard)).is_ok())
+pub fn keep(log: &mut PhraseLog, text: String, heard: String) -> bool {
+    log.add(text, Some(heard)).is_ok()
 }
 
 #[cfg(test)]
@@ -301,6 +301,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::fs;
+    use std::path::Path;
     use tyts_core::Correction;
 
     fn nothing() -> Vec<Do> {
@@ -583,7 +584,7 @@ mod tests {
         assert_eq!(text, "Tyts работает");
 
         let typed = Cell::new(None);
-        let kept = keep_and_type(Some(&mut log), text, heard.into(), |text| {
+        let kept = keep_and_type(&mut log, text, heard.into(), |text| {
             assert!(fs::read_to_string(&file).unwrap().contains("Tyts работает"));
             typed.set(Some(text));
         });
@@ -599,15 +600,15 @@ mod tests {
         // A folder in the file's place.
         let file = dir.path().join("dictation.json");
         fs::create_dir(&file).unwrap();
-        let mut log = PhraseLog::load(&file);
-        for with in [Some(&mut log), None] {
+        for file in [&*file, Path::new("\0")] {
+            let mut log = PhraseLog::load(file);
             let typed = Cell::new(None);
-            assert!(!keep_and_type(with, "a".into(), "a".into(), |t| {
+            assert!(!keep_and_type(&mut log, "a".into(), "a".into(), |t| {
                 typed.set(Some(t));
             }));
             assert_eq!(typed.take().as_deref(), Some("a "));
+            assert_eq!(log.list()[0].text, "a", "still in the list");
         }
-        assert_eq!(log.list()[0].text, "a", "still in the list");
     }
 
     #[test]

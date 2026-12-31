@@ -37,7 +37,7 @@ use slint::winit_030::winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use slint::winit_030::{CustomApplicationHandler, EventResult};
 use slint::{Timer, TimerMode};
 use tyts_calls::Calls;
-use tyts_core::{PhraseLog, add_correction, flush_log, hints, start_log, word_entries};
+use tyts_core::{add_correction, flush_log, hints, start_log, word_entries};
 use tyts_platform::{
     Access, InFront, Permission, access, ask_for_microphone, front_window, open_access_settings,
     started_at_login,
@@ -311,7 +311,7 @@ impl App {
         let (tell, told) = channel();
         App {
             state,
-            phrases: Phrases::new(file("dictation.json").as_deref().map(PhraseLog::load)),
+            phrases: Phrases::new(file("dictation.json").as_deref()),
             worker,
             keys,
             layouts: Layouts::load(dir.as_deref()),
@@ -799,6 +799,8 @@ impl App {
                         among: self.state.languages(),
                         hints: hints(&words).into_iter().map(str::to_owned).collect(),
                     });
+                    // After that: a Mac may take its time to say.
+                    self.jobs.said_in = SaidIn::now(&self.window, &self.translation);
                 }
                 Do::Drop => self.worker.give_up(),
                 Do::Type { text, heard } => {
@@ -1007,16 +1009,48 @@ fn own_field<'a>(settings: &'a Option<AppWindow>, card: &'a Hands) -> Option<Own
     settings.map(Own::Settings).or(card.map(Own::Card))
 }
 
+/// Where the person was when they had said a phrase. It may have to wait, and they go elsewhere.
+enum SaidIn {
+    Program(Target),
+    Settings(window::Field<AppWindow>),
+    Card(window::Field<CardWindow>),
+}
+
+impl SaidIn {
+    /// None: it is not known.
+    fn now(settings: &Option<AppWindow>, card: &Hands) -> Option<SaidIn> {
+        match own_field(settings, card) {
+            Some(Own::Settings(ui)) => Some(SaidIn::Settings(window::Field::now(ui))),
+            Some(Own::Card(card)) => Some(SaidIn::Card(card.field())),
+            None => InFront::now().map(|window| SaidIn::Program(Target::Window(window))),
+        }
+    }
+
+    /// As `type_out`, but only there.
+    fn type_out(self, worker: &Worker, text: &str) {
+        let landed = match self {
+            SaidIn::Program(window) => return worker.paste_into(text.into(), window),
+            SaidIn::Settings(field) => field.type_here(text),
+            SaidIn::Card(field) => field.type_here(text),
+        };
+        tell_typed(worker, landed);
+    }
+}
+
+fn tell_typed(worker: &Worker, landed: bool) {
+    let number = worker.typed_here();
+    later(move |app| app.heard(Heard::Told(number, Told::Typed(landed))));
+}
+
 /// Types where the person is. A field of Tyts itself gets the text without the clipboard, which
 /// on a Mac the main thread may not read while the worker has it.
 fn type_out(worker: &Worker, own: Option<Own>, text: String) {
     let Some(own) = own else {
         return worker.paste(text);
     };
-    let number = worker.typed_here();
     let landed = match own {
         Own::Settings(ui) => window::type_here(ui, &text),
         Own::Card(card) => card.type_here(&text),
     };
-    later(move |app| app.heard(Heard::Told(number, Told::Typed(landed))));
+    tell_typed(worker, landed);
 }

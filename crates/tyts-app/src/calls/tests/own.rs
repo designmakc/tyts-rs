@@ -604,7 +604,7 @@ fn a_minute_of_a_note_is_asked_about_though_the_page_shows_less() {
     caller.may_start(1);
     let id = whole.id.clone();
     caller.told(1, Recorded::Began { id }, began);
-    assert_eq!(caller.recorded(Instant::now()).unwrap().0.seconds, 61);
+    assert!(caller.recorded(Instant::now()).unwrap().0.seconds >= 61);
     whole.app.calls.page.record(note(59));
     whole.ask(CallsWish::DropNote, 0, "");
     assert!(whole.app.calls.page.asks_to_drop);

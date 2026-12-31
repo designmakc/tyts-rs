@@ -1011,11 +1011,14 @@ fn a_phrase_and_an_edit_not_written_are_told_of_once() {
     whole.ask(CallsWish::WriteNotes, 0, "two boats");
     whole.quit();
     whole.finish();
+    // Both are tried once more.
+    whole.disk_answers();
     assert_eq!(whole.app.jobs.quits, Quits::Told);
     assert_eq!((whole.loses(), whole.app.unsaved()), (1, 2));
     let ui = whole.app.window.as_ref().unwrap();
     assert!(ui.get_page() == Page::Dictation, "it is copied there");
     whole.quit();
+    whole.disk_answers();
     assert_eq!(whole.app.jobs.quits, Quits::Now);
 }
 
@@ -1233,13 +1236,15 @@ impl Whole {
 
     /// An open window has read the translations by now, unless a job has them.
     fn log_is_read(&mut self) {
-        for _ in 0..500 {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
             self.app.disk_told();
             if !self.app.disk.is_busy() || !self.jobs.borrow().is_empty() {
-                break;
+                return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        panic!("the disk does not answer");
     }
 
     /// How many times the window tells that quitting loses something.
@@ -1273,7 +1278,8 @@ impl Whole {
     /// One that is done after all the others, so that they are done too.
     fn copied(&self) -> Vec<String> {
         self.app.worker.paste("last".into());
-        for _ in 0..500 {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
             let mut typed = self.typed.lock().unwrap().clone();
             if typed.pop_if(|text| text == "last").is_some() {
                 return typed;
@@ -1364,7 +1370,7 @@ fn what_is_not_saved_is_neither_copied_nor_exported_as_it_was() {
 #[test]
 fn a_copy_that_comes_late_is_nobodys() {
     let phrase = |whole: &mut Whole| {
-        let log = whole.app.phrases.log.as_mut().unwrap();
+        let log = &mut whole.app.phrases.log;
         log.add("the fog lifts".into(), None).unwrap();
         let at = whole.app.phrases.list()[0].at;
         whole.app.asked(Asked::Copy(at));
@@ -1479,7 +1485,7 @@ impl Desk {
             ui,
             state: TytsState::load(None),
             layouts: Layouts::load(None),
-            phrases: Phrases::default(),
+            phrases: Phrases::new(None),
             general: General::default(),
             asked,
             all: Vec::new(),
@@ -2591,6 +2597,20 @@ fn a_question_that_is_not_seen_is_agreed_to_and_the_phrase_is_kept() {
     whole.only_keeps();
 }
 
+/// It has what is left of the time, and no time of its own.
+#[test]
+fn the_last_word_of_a_recording_is_waited_for_no_longer_than_all_the_rest() {
+    let (mut whole, _) = Whole::records("Boats");
+    whole.quit();
+    whole.answers_the_panel(crate::CallWish::Quit);
+    assert!(whole.app.calling.last_word.running());
+    whole.app.calling.last_word.stop();
+    whole.agreed_long_ago();
+    whole.app.do_calls(vec![]);
+    let waits = whole.app.calling.last_word.interval();
+    assert_eq!(waits, crate::disk::LAST_TRY);
+}
+
 /// It was asked for before the loop called `ask_quit`, which asks about it then.
 #[test]
 fn who_stays_for_a_new_recording_has_the_last_phrase_typed_again() {
@@ -2624,6 +2644,7 @@ fn told_of_what_is_not_saved_after_a_call_the_person_may_type_again() {
     whole.recorded(&id);
     whole.app.ask_quit();
     whole.finish();
+    whole.disk_answers();
     whole.log_is_read();
     assert_eq!(whole.app.jobs.quits, Quits::Told);
     whole.presses(Action::Again);
@@ -2878,6 +2899,52 @@ fn a_device_that_is_gone_stops_the_sound_where_it_was_and_is_told_of() {
     assert!(place.page.playing.is_none());
     assert_eq!(place.page.at(), 1.0);
     assert!(place.page.outcome == Some(Outcome::NotPlayed));
+}
+
+#[test]
+fn a_call_whose_sound_cannot_be_read_says_so_and_keeps_the_place() {
+    let (mut place, id) = Place::with_call();
+    place.open(&id);
+    place.ask(CallsWish::Seek, 1_000, "");
+    for track in [Track::Microphone, Track::Computer] {
+        let _ = fs::remove_file(place.calls.track(&id, track).unwrap());
+    }
+    place.wish(CallsWish::Play);
+    let playing = place.page.playing.as_ref().unwrap();
+    assert!(hear_sound(playing, 10).is_empty());
+    place.page.tick();
+    assert!(place.page.outcome == Some(Outcome::NotPlayed));
+    assert_eq!(place.page.at(), 1.0);
+}
+
+/// The file of the call is damaged.
+#[test]
+fn times_that_cannot_be_stop_nothing() {
+    let (mut place, id) = Place::with_call();
+    place.change(&id, |call| call.seconds = -5.0);
+    place.open(&id);
+    assert_eq!(place.page.length(), 0.0);
+    place.ask(CallsWish::Seek, 1_000, "");
+    assert_eq!(place.page.at(), 0.0);
+    place.change(&id, |call| call.seconds = 3.0);
+    for (start, at) in [(-7.0, 0.0), (1e300, 3.0), (f64::NAN, 0.0), (1.5, 1.5)] {
+        place.open(&id);
+        let there = place
+            .page
+            .open
+            .as_mut()
+            .unwrap()
+            .there
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .ok()
+            .unwrap();
+        there.lines[0].start = start;
+        place.ask(CallsWish::PlayLine, 0, "");
+        assert_eq!(place.page.at(), at, "{start}");
+        place.page.pause();
+    }
 }
 
 #[test]

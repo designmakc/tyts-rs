@@ -99,25 +99,27 @@ pub struct Kept<'a> {
 }
 
 impl Kept<'_> {
-    fn here(&self) -> Here {
+    pub fn here(&self) -> Here {
         Here {
             settings: self.state.settings.clone(),
             settings_file: self.state.file().map(Path::to_owned),
             settings_unsaved: self.state.save_failed,
             learning: self.layouts.learning.clone(),
             learning_unsaved: self.layouts.save_failed,
-            phrases: self.phrases.log.clone(),
+            phrases: self.phrases.has_file().then(|| self.phrases.log.clone()),
             translations: None,
         }
     }
 
-    fn put(&mut self, here: Here) {
+    pub fn put(&mut self, here: Here) {
         self.state.settings = here.settings;
         self.state.save_failed = here.settings_unsaved;
         self.layouts.learning = here.learning;
         self.layouts.save_failed = here.learning_unsaved;
         self.layouts.tell_anew();
-        self.phrases.log = here.phrases;
+        if let Some(log) = here.phrases {
+            self.phrases.log = log;
+        }
     }
 }
 
@@ -443,7 +445,7 @@ impl App {
         );
     }
 
-    fn kept(&mut self) -> Kept<'_> {
+    pub fn kept(&mut self) -> Kept<'_> {
         Kept {
             state: &mut self.state,
             layouts: &mut self.layouts,
@@ -564,7 +566,7 @@ pub fn show(ui: &AppWindow, view: &View) {
     let lang = view.state.settings.ui_language;
     let going = view.going.or(general.reading.then_some(Going::Restore));
     page.set_going(match going {
-        None => GeneralGoing::Nothing,
+        None | Some(Going::Again) => GeneralGoing::Nothing,
         Some(Going::Backup) => GeneralGoing::Backup,
         Some(Going::Restore) => GeneralGoing::Restore,
         Some(Going::Reset) => GeneralGoing::Reset,
@@ -671,7 +673,7 @@ pub mod tests {
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     use slint::{LogicalPosition, Rgba8Pixel, SharedPixelBuffer};
     use tempfile::TempDir;
-    use tyts_core::{PhraseLog, Theme, TranslationLog};
+    use tyts_core::{Theme, TranslationLog};
     use tyts_layout::LearnedList;
     use tyts_platform::{Access, AtLogin};
 
@@ -705,7 +707,7 @@ pub mod tests {
             Tyts {
                 state: State::load(Some(&file("settings.json"))),
                 layouts: Layouts::load(Some(dir.path())),
-                phrases: Phrases::new(Some(PhraseLog::load(&file("dictation.json")))),
+                phrases: Phrases::new(Some(&file("dictation.json"))),
                 translations: Some(TranslationLog::load(&file("translations.json"))),
                 going: None,
                 general: General::new(Some(dir.path().into())),
@@ -730,7 +732,7 @@ pub mod tests {
             let words = words.as_object().unwrap().clone();
             assert_eq!(tyts.layouts.learning.add_backup(words), 1);
             tyts.layouts.save();
-            let log = tyts.phrases.log.as_mut().unwrap();
+            let log = &mut tyts.phrases.log;
             log.add("the heron waits".into(), None).unwrap();
             log.add("the fog lifts".into(), None).unwrap();
             let translations = tyts.translations.as_mut().unwrap();
@@ -990,7 +992,7 @@ pub mod tests {
     fn without_a_folder_there_is_no_backup() {
         let mut tyts = Tyts::full();
         tyts.phrases = Phrases::new(None);
-        assert!(backup_of(&tyts.kept().here()).is_err());
+        assert!(backup_of(&tyts.here()).is_err());
     }
 
     #[test]

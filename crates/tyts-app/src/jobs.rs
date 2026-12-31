@@ -6,14 +6,15 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use slint::TimerMode;
-use tyts_core::{PhraseLog, TranslationLog};
+use tyts_core::TranslationLog;
 
 use crate::dictation::{Phase, Trouble, keep, keep_and_type};
+use crate::disk::LAST_TRY;
 use crate::window::Asked;
-use crate::{App, LEAVING, Page, later, own_field, type_out};
+use crate::{App, LEAVING, Page, SaidIn, later, own_field, type_out};
 
 /// What is done with what came of a job, on the main thread.
 pub type Answer = Box<dyn FnOnce(&mut App) + Send>;
@@ -25,6 +26,8 @@ pub enum Going {
     Restore,
     Reset,
     Report,
+    /// What could not be written is tried again.
+    Again,
 }
 
 enum Waits {
@@ -33,6 +36,7 @@ enum Waits {
         text: String,
         heard: String,
         typed: bool,
+        said_in: Option<SaidIn>,
     },
     Change(Box<dyn FnOnce(&mut App)>),
 }
@@ -44,6 +48,8 @@ pub enum Quits {
     Waits,
     /// The same, but it takes too long: the person knows what is lost if they ask once more.
     Told,
+    /// They have asked once more: when the last try is over, whatever comes of it.
+    Last,
     Now,
 }
 
@@ -56,6 +62,10 @@ pub struct Jobs {
     pub quits: Quits,
     /// When the person agreed to quit: nothing is typed since, and nobody waits twice for what was.
     pub agreed: Option<Instant>,
+    /// What could not be written is to be tried once more before the person is told, or Tyts ends.
+    tries: bool,
+    /// Where the phrase was said that is being recognized.
+    pub said_in: Option<SaidIn>,
 }
 
 /// On a thread of its own.
@@ -72,11 +82,19 @@ impl Jobs {
             line: VecDeque::new(),
             quits: Quits::No,
             agreed: None,
+            tries: false,
+            said_in: None,
         }
     }
 
     pub fn holds(&self) -> bool {
         self.holds
+    }
+
+    /// What is left of the time Tyts, asked to quit, waits: once for everything. A last try has a moment.
+    pub fn time_left(&self) -> Duration {
+        let had = self.agreed.map_or(Duration::ZERO, |at| at.elapsed());
+        LEAVING.saturating_sub(had).max(LAST_TRY)
     }
 }
 
@@ -122,22 +140,47 @@ impl App {
 
     /// The log first, then the program in front.
     pub fn keep_phrase(&mut self, text: String, heard: String, typed: bool) {
+        let said_in = self.jobs.said_in.take();
         if self.jobs.holds {
-            let phrase = Waits::Phrase { text, heard, typed };
-            return self.jobs.line.push_back(phrase);
+            return self.jobs.line.push_back(Waits::Phrase {
+                text,
+                heard,
+                typed,
+                said_in,
+            });
         }
-        let log = self.phrases.log.as_mut();
         if !typed {
-            if !keep(log, text, heard) {
-                tyts_core::log!("{:?}", Trouble::NotKept);
-            }
-            return;
+            return self.only_keep(text, heard);
         }
         let worker = &self.worker;
         let place = own_field(&self.window, &self.translation);
         let paste = |text: String| type_out(worker, place, text);
-        if !keep_and_type(log, text, heard, paste) {
+        if !keep_and_type(&mut self.phrases.log, text, heard, paste) {
             self.state.dictation.not_kept();
+        }
+    }
+
+    fn only_keep(&mut self, text: String, heard: String) {
+        if !keep(&mut self.phrases.log, text, heard) {
+            tyts_core::log!("{:?}", Trouble::NotKept);
+        }
+    }
+
+    /// A phrase that had to wait: the person may be in another program by now, and it is not for that one.
+    fn keep_waited(&mut self, text: String, heard: String, said_in: Option<SaidIn>) {
+        let worker = &self.worker;
+        let knows = said_in.is_some();
+        let paste = |text: String| {
+            if let Some(place) = said_in {
+                place.type_out(worker, &text);
+            }
+        };
+        if !keep_and_type(&mut self.phrases.log, text, heard, paste) {
+            self.state.dictation.not_kept();
+        }
+        if !knows {
+            let does = self.state.dictation.typed(false);
+            self.perform(does);
         }
     }
 
@@ -146,7 +189,13 @@ impl App {
             && let Some(next) = self.jobs.line.pop_front()
         {
             match next {
-                Waits::Phrase { text, heard, typed } => self.keep_phrase(text, heard, typed),
+                Waits::Phrase {
+                    text,
+                    heard,
+                    typed: true,
+                    said_in,
+                } => self.keep_waited(text, heard, said_in),
+                Waits::Phrase { text, heard, .. } => self.only_keep(text, heard),
                 Waits::Change(change) => change(self),
             }
         }
@@ -156,9 +205,18 @@ impl App {
 
     /// After every answer of the disk, and when a phrase is over.
     pub fn quit_when_written(&mut self) {
+        if self.jobs.quits == Quits::Last {
+            if self.jobs.going.is_none() && !self.write_again() {
+                self.leave();
+            }
+            return;
+        }
         let asked = matches!(self.jobs.quits, Quits::Waits | Quits::Told);
         // One work may begin another.
         if !asked || self.state.dictation.leaving() || self.is_writing() {
+            return;
+        }
+        if self.write_again() {
             return;
         }
         if self.unsaved() == 0 {
@@ -180,7 +238,7 @@ impl App {
                 // The recording is over, and `ask_quit` is about to be called.
                 Quits::No => self.jobs.agreed.is_some(),
                 Quits::Told => self.is_writing(),
-                Quits::Waits | Quits::Now => true,
+                Quits::Waits | Quits::Last | Quits::Now => true,
             }
     }
 
@@ -218,19 +276,25 @@ impl App {
         }
         match self.jobs.quits {
             Quits::No => self.type_no_more(),
-            Quits::Waits | Quits::Now => return,
+            Quits::Waits | Quits::Last | Quits::Now => return,
             Quits::Told => {
                 // It has had its time.
                 self.disk.hurry();
-                self.write_again();
+                self.jobs.tries = true;
                 // The translations are tried once more as Tyts ends.
                 tyts_core::log!("not saved yet, as Tyts ends: {}", self.unsaved());
-                return self.leave();
+                if !self.write_again() {
+                    return self.leave();
+                }
+                self.jobs.quits = Quits::Last;
+                self.wait_to_leave();
+                return self.update();
             }
         }
         self.finish_calls();
         // The card closes: its width and what it was last about are written too.
         self.stop_translating();
+        self.jobs.tries = true;
         self.write_again();
         let writes = self.is_writing();
         if !writes && self.unsaved() == 0 {
@@ -246,15 +310,19 @@ impl App {
         if !writes && self.calls.page.unsaved() == 0 {
             return self.tell_quit_loses();
         }
-        self.leaving.start(TimerMode::SingleShot, LEAVING, || {
-            later(App::waited);
-        });
+        self.wait_to_leave();
         let recognizes = self.state.dictation.recognizes();
         if self.window.is_some() && recognizes && !self.disk_works() && self.unsaved() == 1 {
             // Nothing but the phrase is waited for: the icon alone stays.
             return self.asked(Asked::Closed);
         }
         self.update();
+    }
+
+    fn wait_to_leave(&self) {
+        let left = self.jobs.time_left();
+        self.leaving
+            .start(TimerMode::SingleShot, left, || later(App::waited));
     }
 
     /// The phrases said so far go into the log alone, even if the person changes their mind: by the
@@ -281,23 +349,33 @@ impl App {
         }
     }
 
-    /// What could not be written may be by now: the disk is not full any more.
-    fn write_again(&mut self) {
-        if self.jobs.holds {
-            return;
+    /// What could not be written may be by now: the disk is not full any more. True: it is being tried, on
+    /// a thread of its own, once for each time `tries` is set. After another work, if one goes on.
+    fn write_again(&mut self) -> bool {
+        if self.jobs.going.is_some() || !std::mem::take(&mut self.jobs.tries) {
+            return false;
         }
-        if self.state.save_failed {
-            self.state.change(|_| {});
-        }
-        if self.layouts.save_failed {
-            self.layouts.save();
-        }
-        let phrases = self.phrases.log.as_mut().filter(|log| log.is_unsaved());
-        // It knows what came of it.
-        let _ = phrases.map(PhraseLog::write_back);
         if self.disk.now.not_saved {
             self.disk.lend(TranslationLog::write_back);
         }
+        if self.files_unsaved() == self.disk.unsaved() {
+            return false;
+        }
+        let mut here = self.kept().here();
+        self.start_job(
+            Going::Again,
+            true,
+            move || {
+                here.write_again();
+                here
+            },
+            |app, here| {
+                if let Some(here) = here {
+                    app.kept().put(here);
+                }
+            },
+        );
+        true
     }
 
     /// How many of the person's files are not on the disk as they are here; of the translations, each.
@@ -321,6 +399,9 @@ impl App {
 
     /// The disk has not answered for as long as Tyts waits.
     pub fn disk_waited(&mut self) {
+        if self.jobs.quits == Quits::Last {
+            return self.leave();
+        }
         if self.jobs.quits != Quits::Waits {
             return;
         }
@@ -365,9 +446,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
 
     use slint::ComponentHandle;
+    use slint::platform::Key;
     use tempfile::TempDir;
     use tyts_core::{PhraseLog, Settings, Theme, TranslationLog};
     use tyts_layout::Told;
@@ -382,7 +463,7 @@ mod tests {
     use crate::login::tests::{by_hand, says};
     use crate::translate::Does;
     use crate::tray::Pick;
-    use crate::window::draw_to_memory;
+    use crate::window::{KEYBOARD, draw_to_memory, press};
     use crate::{CallWish, GeneralView, GeneralWish, LayoutWish, TranslateWish, callpanel, worker};
 
     const WAIT: Duration = Duration::from_secs(20);
@@ -402,20 +483,18 @@ mod tests {
         }
 
         fn at(dir: TempDir) -> Tyts {
+            let folder = dir.path().to_owned();
+            Tyts::made(dir, Some(folder))
+        }
+
+        /// `folder`: that the system names for the files.
+        fn made(dir: TempDir, folder: Option<PathBuf>) -> Tyts {
             let jobs = Rc::<RefCell<VecDeque<Job>>>::default();
             let (line, (worker, typed)) = (jobs.clone(), worker::silent());
             let keys = Keys::new(std::sync::mpsc::channel().0);
             let run = move |job| line.borrow_mut().push_back(job);
             let calls = Some(dir.path().join("calls"));
-            let app = App::new(
-                Some(dir.path().into()),
-                calls,
-                worker,
-                keys,
-                None,
-                no_player,
-                run,
-            );
+            let app = App::new(folder, calls, worker, keys, None, no_player, run);
             Tyts {
                 app,
                 jobs,
@@ -468,8 +547,22 @@ mod tests {
 
         /// As when a phrase was just recognized.
         fn dictate(&mut self, text: &str) {
+            let window = worker::Target::Made("fog");
+            self.app.jobs.said_in = Some(SaidIn::Program(window));
             let (text, heard) = (text.to_owned(), text.to_owned());
             self.app.perform(vec![Do::Type { text, heard }]);
+        }
+
+        /// The same from its beginning.
+        fn dictate_in(&mut self, text: &str, place: Option<SaidIn>) {
+            let dictation = &mut self.app.state.dictation;
+            dictation.pressed(1);
+            dictation.opened(Instant::now());
+            dictation.finish();
+            self.app.jobs.said_in = place;
+            let does = (self.app.state.dictation).recognized(text.to_owned(), text.to_owned());
+            assert!(matches!(does[..], [Do::Type { .. }]));
+            self.app.perform(does);
         }
 
         /// As when Tyts was ending.
@@ -623,7 +716,7 @@ mod tests {
         answer(&mut tyts.app);
         tyts.settle();
         assert_eq!(tyts.app.jobs.going, None);
-        tyts.typed(&["before ", "the reeds bend "]);
+        tyts.typed(&["before ", "into fog: the reeds bend "]);
         let mut phrases = tyts.phrases();
         assert_eq!(phrases.remove(0), "the reeds bend");
         phrases.sort();
@@ -784,7 +877,7 @@ mod tests {
         tyts.dictate("the reeds bend");
         tyts.finish();
         assert_eq!(tyts.phrases(), ["the reeds bend"]);
-        tyts.typed(&["the reeds bend "]);
+        tyts.typed(&["into fog: the reeds bend "]);
         assert_eq!(tyts.app.jobs.going, None);
     }
 
@@ -1024,6 +1117,7 @@ mod tests {
         // To be copied.
         assert_eq!(tyts.app.phrases.list()[0].text, "the last");
         tyts.app.picked(Pick::Quit);
+        tyts.finish();
         assert_eq!(tyts.app.jobs.quits, Quits::Now);
         tyts.typed_nothing();
     }
@@ -1095,6 +1189,8 @@ mod tests {
         }
         answer(&mut tyts.app);
         tyts.settle();
+        // Once more, as it may be another thing that was not written before.
+        tyts.finish();
         tyts
     }
 
@@ -1127,6 +1223,7 @@ mod tests {
                 _ => assert_eq!(tyts.app.disk.now.list[0].text, "fog"),
             }
             tyts.app.picked(Pick::Quit);
+            tyts.finish();
             assert_eq!(tyts.app.jobs.quits, Quits::Now, "{i}: the person knows");
             tyts.typed_nothing();
         }
@@ -1139,6 +1236,7 @@ mod tests {
             let mut tyts = full(wait, file);
             fs::remove_dir_all(tyts.file(file)).unwrap();
             tyts.app.picked(Pick::Quit);
+            tyts.finish();
             tyts.settle();
             assert_eq!(tyts.app.jobs.quits, Quits::Now);
             let there = match file {
@@ -1160,16 +1258,168 @@ mod tests {
         tyts.dictate("the reeds bend");
         tyts.app.state.dictation.typed(true);
         tyts.app.picked(Pick::Quit);
+        tyts.finish();
         assert_eq!(tyts.app.jobs.quits, Quits::Told);
-        tyts.settle();
 
         // The person stays: Tyts works as before, and quitting is another wish.
         tyts.app.stay();
         assert_eq!(tyts.app.jobs.quits, Quits::No);
         fs::remove_dir_all(new).unwrap();
         tyts.app.picked(Pick::Quit);
+        tyts.finish();
         assert_eq!(tyts.app.jobs.quits, Quits::Now);
         assert_eq!(tyts.phrases(), ["the reeds bend"]);
+    }
+
+    /// What waits for the disk goes nowhere but to where it was said.
+    #[test]
+    fn a_phrase_that_waited_of_a_place_not_known_is_kept_and_told_of() {
+        draw_to_memory();
+        let mut tyts = Tyts::new();
+        tyts.restore();
+        tyts.dictate_in("the reeds bend", None);
+        assert_eq!(tyts.app.state.dictation.phase(), Phase::Working);
+        tyts.finish();
+        assert_eq!(tyts.phrases()[0], "the reeds bend");
+        assert_eq!(tyts.app.state.dictation.phase(), Phase::Idle);
+        assert!(tyts.app.badge.tells(Trouble::NotTyped));
+        tyts.typed_nothing();
+    }
+
+    #[test]
+    fn the_place_is_noted_when_the_phrase_is_over() {
+        let mut tyts = Tyts::new();
+        let old = || Some(SaidIn::Program(worker::Target::Made("old")));
+        tyts.app.jobs.said_in = old();
+        tyts.app.perform(vec![Do::Finish]);
+        let place = tyts.app.jobs.said_in.take();
+        assert!(!matches!(
+            place,
+            Some(SaidIn::Program(worker::Target::Made(_)))
+        ));
+        // One phrase has nothing of another.
+        tyts.app.jobs.said_in = old();
+        tyts.dictate("before");
+        assert!(tyts.app.jobs.said_in.is_none());
+    }
+
+    #[test]
+    fn a_field_of_tyts_gets_a_phrase_that_waited_unless_the_person_has_left_it() {
+        draw_to_memory();
+        for (leaves, looks_away) in [(false, false), (true, false), (false, true)] {
+            let mut tyts = Tyts::new();
+            tyts.app.open_window();
+            tyts.app.show_page(Page::General);
+            let ui = tyts.app.window.as_ref().unwrap().clone_strong();
+            let tab = |ui: &crate::AppWindow, times| {
+                for _ in 0..times {
+                    press(ui, &slint::SharedString::from(Key::Tab));
+                }
+            };
+            let message = |ui: &crate::AppWindow| ui.global::<GeneralView>().get_message();
+            let fields = |ui: &crate::AppWindow| ui.global::<crate::Fields>().get_entered();
+            // To the field of the report.
+            let mut tabs = 0;
+            while fields(&ui) == 0 {
+                tab(&ui, 1);
+                tabs += 1;
+                assert!(tabs < 60, "no field");
+            }
+            KEYBOARD.set(true);
+            let place = SaidIn::now(&tyts.app.window, &tyts.app.translation);
+            assert!(matches!(place, Some(SaidIn::Settings(_))));
+            tyts.restore();
+            tyts.dictate_in("the reeds bend", place);
+            if leaves {
+                tab(&ui, 1);
+                press(&ui, &slint::SharedString::from(Key::Backtab));
+            }
+            KEYBOARD.set(!looks_away);
+            tyts.finish();
+            KEYBOARD.set(false);
+            let typed = if leaves || looks_away {
+                ""
+            } else {
+                "the reeds bend "
+            };
+            assert_eq!(message(&ui), typed, "{leaves} {looks_away}");
+            assert_eq!(tyts.phrases()[0], "the reeds bend");
+            tyts.typed_nothing();
+        }
+    }
+
+    /// The system names no folder.
+    #[test]
+    fn a_phrase_with_no_file_to_keep_it_in_is_told_of_before_the_end() {
+        draw_to_memory();
+        let mut tyts = Tyts::made(tempfile::tempdir().unwrap(), None);
+        said(&mut tyts);
+        tyts.app.picked(Pick::Quit);
+        assert_eq!(tyts.app.jobs.quits, Quits::Waits);
+        tell(&mut tyts, worker::Told::Heard("the last".into()));
+        tyts.finish();
+        assert_eq!(tyts.app.jobs.quits, Quits::Told);
+        assert_eq!(tyts.app.unsaved(), 1);
+        let ui = tyts.app.window.as_ref().unwrap();
+        assert_eq!(ui.get_page(), Page::Dictation);
+        assert_eq!(tyts.app.phrases.list()[0].text, "the last");
+        // They have copied it, and throw it away.
+        tyts.app.stay();
+        tyts.app.phrases.clear();
+        assert_eq!(tyts.app.unsaved(), 0);
+        tyts.app.picked(Pick::Quit);
+        assert_eq!(tyts.app.jobs.quits, Quits::Now);
+    }
+
+    /// The window answers all the time, and the disk only so long as there is time.
+    #[test]
+    fn what_was_not_written_is_tried_again_beside_the_window() {
+        draw_to_memory();
+        let (wait, file) = FULL[2];
+        let mut tyts = full(wait, file);
+        assert_eq!(tyts.app.jobs.quits, Quits::Told);
+        tyts.app.picked(Pick::Quit);
+        assert_eq!(tyts.app.jobs.quits, Quits::Last);
+        assert_eq!(tyts.jobs.borrow().len(), 1);
+        assert!(tyts.app.quits_now());
+        // Again and again changes nothing.
+        tyts.app.picked(Pick::Quit);
+        assert_eq!(tyts.app.jobs.quits, Quits::Last);
+        // The disk does not answer.
+        tyts.app.waited();
+        assert_eq!(tyts.app.jobs.quits, Quits::Now);
+    }
+
+    #[test]
+    fn a_change_made_while_it_is_tried_again_is_not_lost() {
+        draw_to_memory();
+        let mut tyts = Tyts::new();
+        let new = tyts.file("settings.json.new");
+        fs::create_dir_all(new.join("full")).unwrap();
+        tyts.app.state.change(|s| s.dictate_key = "F9".into());
+        tyts.app.picked(Pick::Quit);
+        assert_eq!(tyts.app.jobs.quits, Quits::Waits);
+        let answer = tyts.work();
+        tyts.app.asked(Asked::Theme(Theme::Dark));
+        fs::remove_dir_all(new).unwrap();
+        answer(&mut tyts.app);
+        tyts.settle();
+        assert_eq!(tyts.app.jobs.quits, Quits::Now);
+        assert_eq!(tyts.settings().theme, Theme::Dark);
+        assert_eq!(tyts.settings().dictate_key, "F9");
+    }
+
+    #[test]
+    fn the_time_to_end_is_one_for_everything() {
+        let mut tyts = Tyts::new();
+        let left = |tyts: &mut Tyts, secs| {
+            tyts.app.jobs.agreed = Some(Instant::now() - Duration::from_secs(secs));
+            tyts.app.jobs.time_left()
+        };
+        assert_eq!(tyts.app.jobs.time_left(), LEAVING);
+        assert!(left(&mut tyts, 4) <= Duration::from_secs(6));
+        assert!(left(&mut tyts, 4) > LAST_TRY);
+        assert_eq!(left(&mut tyts, 60), LAST_TRY, "the last try has a moment");
     }
 
     /// The translations are read for it first.
