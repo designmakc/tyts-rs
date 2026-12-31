@@ -3,16 +3,19 @@
 //! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
 //! and Control is Super.
 
+mod awake;
 // Each system uses a part of it, and copying a selection (a later stage) takes the rest.
 #[allow(dead_code)]
 mod clipguard;
 mod field;
 mod held;
 mod keyboards;
+mod listen;
 mod marks;
 mod microphone;
 mod ocr;
 mod paste;
+mod rate;
 mod screens;
 mod snip;
 #[cfg(target_os = "macos")]
@@ -23,8 +26,10 @@ mod sys;
 mod sys;
 mod typing;
 
+pub use awake::Awake;
 pub use field::{FieldKind, ask_field};
 pub use keyboards::{Desktop, SystemKeyboard, keyboards};
+pub use listen::{Listener, Sound, Source};
 pub use microphone::{MicEnd, MicError, Microphone};
 pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize};
 pub use paste::{Landed, PasteError, Paster, Rect, front_window};

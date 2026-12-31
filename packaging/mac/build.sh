@@ -7,7 +7,7 @@ for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
   [ -s "models/$model" ] || { echo "no models/$model: run ./scripts/fetch-models.sh" >&2; exit 1; }
 done
 
-export MACOSX_DEPLOYMENT_TARGET=14.0
+export MACOSX_DEPLOYMENT_TARGET=14.2
 target=aarch64-apple-darwin
 cargo build --release --locked -p tyts-app --target "$target"
 version=$(cargo pkgid -p tyts-app | sed 's/.*[#@]//')

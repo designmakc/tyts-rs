@@ -7,13 +7,10 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
-use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
 
+use crate::rate::{RATE, To16k};
 use crate::{Access, Permission, access};
 
-/// The rate the speech models take, Hz.
-const RATE: usize = 16_000;
 /// How long the first sound may take. A Bluetooth headset needs up to a second.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// The pause before a device that changed is opened again.
@@ -214,7 +211,7 @@ fn open(limit: Duration, deadline: Instant) -> Result<(cpal::Stream, Arc<Line>),
     Ok((stream, line))
 }
 
-fn trouble(kind: ErrorKind) -> MicError {
+pub(crate) fn trouble(kind: ErrorKind) -> MicError {
     match kind {
         ErrorKind::PermissionDenied => MicError::NotAllowed,
         ErrorKind::DeviceNotAvailable => MicError::NoDevice,
@@ -293,14 +290,7 @@ impl Line {
 struct Ear {
     channels: usize,
     rate: usize,
-    /// `None` when the device gives 16 kHz itself.
-    resampler: Option<Fft<f32>>,
-    /// Mono sound of the device, less than the resampler takes at once.
-    waiting: Vec<f32>,
-    /// What the resampler gave last.
-    resampled: Vec<f32>,
-    /// The resampler's delay: so many more of its first samples are not sound.
-    skip: usize,
+    to_16k: To16k,
     sound: Vec<f32>,
     /// Frames of the device taken, and how many may be.
     taken: usize,
@@ -324,28 +314,15 @@ impl Ear {
         if channels == 0 || rate == 0 {
             return Err(ErrorKind::UnsupportedConfig);
         }
-        let resampler = (rate != RATE)
-            .then(|| Fft::new(rate, RATE, 1024, 1, FixedSync::Both))
-            .transpose()
-            .map_err(|_| ErrorKind::UnsupportedConfig)?;
-        let (chunk, given, skip) = resampler.as_ref().map_or((0, 0, 0), |r| {
-            (
-                r.input_frames_max(),
-                r.output_frames_max(),
-                r.output_delay(),
-            )
-        });
+        let to_16k = To16k::new(rate).ok_or(ErrorKind::UnsupportedConfig)?;
         let frames = |rate: usize| (limit.as_secs_f64() * rate as f64).round() as usize;
         Ok(Ear {
             channels,
             rate,
-            resampler,
-            waiting: Vec::with_capacity(chunk),
-            resampled: vec![0.0; given],
-            skip,
             // All at once: the system's sound thread must not wait for memory. The system gives
             // it only as the sound comes.
-            sound: Vec::with_capacity(frames(RATE) + 2 * given),
+            sound: Vec::with_capacity(frames(RATE) + 2 * to_16k.most_given()),
+            to_16k,
             taken: 0,
             limit: frames(rate),
             squares: 0.0,
@@ -413,36 +390,15 @@ impl Ear {
     }
 
     fn keep(&mut self, x: f32) {
-        let Some(resampler) = &mut self.resampler else {
-            self.sound.push(x);
-            return;
-        };
-        self.waiting.push(x);
-        if self.waiting.len() < resampler.input_frames_next() {
-            return;
+        if self.to_16k.push(x, &mut self.sound).is_none() {
+            self.fail(ErrorKind::Other);
         }
-        let given = resample(resampler, &self.waiting, &mut self.resampled);
-        self.waiting.clear();
-        let Some(given) = given else {
-            return self.fail(ErrorKind::Other);
-        };
-        let skipped = self.skip.min(given);
-        self.skip -= skipped;
-        self.sound.extend(&self.resampled[skipped..given]);
     }
 
     /// Everything heard. Nothing is left here and no more is taken.
     fn finish(&mut self) -> Vec<f32> {
         let whole = (self.taken as f64 * RATE as f64 / self.rate as f64).round() as usize;
-        // The end of the sound is still in the resampler: silence pushes it out. Two chunks are
-        // more than it holds.
-        for _ in 0..2 * self.waiting.capacity() {
-            if self.sound.len() >= whole {
-                break;
-            }
-            self.keep(0.0);
-        }
-        self.sound.truncate(whole);
+        self.to_16k.finish(whole, &mut self.sound);
         let sound = std::mem::take(&mut self.sound);
         self.close();
         sound
@@ -453,15 +409,6 @@ impl Ear {
         self.closed = true;
         self.sound = Vec::new();
     }
-}
-
-/// How many samples it gave. `None` is a mistake of ours in the sizes.
-fn resample(resampler: &mut Fft<f32>, from: &[f32], to: &mut [f32]) -> Option<usize> {
-    let from = InterleavedSlice::new(from, 1, from.len()).ok()?;
-    let room = to.len();
-    let mut to = InterleavedSlice::new_mut(to, 1, room).ok()?;
-    let (_, given) = resampler.process_into_buffer(&from, &mut to, None).ok()?;
-    Some(given)
 }
 
 #[cfg(test)]

@@ -28,12 +28,14 @@ is CFBundleIdentifier com.tyts.rs
 is CFBundleShortVersionString "$version"
 is CFBundleVersion "$version"
 is LSUIElement true
-is LSMinimumSystemVersion 14.0
-plutil -extract NSMicrophoneUsageDescription raw "$plist" >/dev/null || fail "no word on the microphone"
-said=$(for lang in en uk ru; do
-  plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Resources/$lang.lproj/InfoPlist.strings"
-done | sort -u | wc -l)
-[ "$said" -eq 3 ] || fail "the word on the microphone is not in three languages"
+is LSMinimumSystemVersion 14.2
+for word in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription; do
+  plutil -extract "$word" raw "$plist" >/dev/null || fail "no $word"
+  said=$(for lang in en uk ru; do
+    plutil -extract "$word" raw "$app/Contents/Resources/$lang.lproj/InfoPlist.strings"
+  done | sort -u | wc -l)
+  [ "$said" -eq 3 ] || fail "$word is not in three languages"
+done
 
 for model in en-ru-uk.tzf silero_vad.onnx tinylid.bin; do
   cmp -s "models/$model" "$app/Contents/Resources/models/$model" || fail "$model differs or is missing"
@@ -45,7 +47,7 @@ done
 
 program="$app/Contents/MacOS/tyts"
 [ "$(lipo -archs "$program")" = arm64 ] || fail "not for arm64"
-[ "$(vtool -show-build "$program" | awk '$1 == "minos" { print $2 }')" = 14.0 ] || fail "not built for macOS 14"
+[ "$(vtool -show-build "$program" | awk '$1 == "minos" { print $2 }')" = 14.2 ] || fail "not built for macOS 14.2"
 codesign --verify --strict --deep "$app" || fail "the signature is broken"
 
 # With settings there it starts by the clock, without a window where the keys are allowed.
