@@ -3,6 +3,7 @@
 //! Keys are Windows virtual-key codes on both: on a Mac, Cmd is Control, Option is Alt
 //! and Control is Super.
 
+mod about;
 mod awake;
 // Each system uses a part of it, and copying a selection (a later stage) takes the rest.
 #[allow(dead_code)]
@@ -26,6 +27,7 @@ mod sys;
 mod sys;
 mod typing;
 
+pub use about::{AboutSystem, about_system};
 pub use awake::Awake;
 pub use field::{FieldKind, ask_field};
 pub use keyboards::{Desktop, SystemKeyboard, keyboards};
