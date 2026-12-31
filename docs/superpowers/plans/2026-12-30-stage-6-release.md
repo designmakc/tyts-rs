@@ -45,10 +45,19 @@
 // tyts-core
 pub struct OldFound { pub settings: usize, pub keys: usize, pub words: usize, pub phrases: usize, pub translations: usize }   // числа для окна
 pub fn old_found() -> Option<OldFound>;
-pub fn take_over_all(settings: &mut Settings, phrases: &mut PhraseLog, translations: &mut TranslationLog, keys: bool) -> OldFound;   // сколько добавлено
+pub struct TakeKeys { pub keys: bool, pub old_runs: bool }              // галочка; включён ли старый Tyts
+pub enum KeyOf { Window, Pause, Dictate, Again, Switch, Fix, Layout(String), Translate, Text, InPlace, Type, Call }
+pub struct KeyBusy { pub key: Hotkey, pub of: KeyOf, pub by: KeyOf }    // чья она там и кем занята здесь
+pub struct OldTaken { pub added: OldFound, pub busy: Vec<KeyBusy>, pub waits: bool, pub unsaved: bool }
+pub fn take_over_all(settings: &mut Settings, phrases: &mut PhraseLog, translations: &mut TranslationLog, keys: TakeKeys) -> OldTaken;
+pub fn keep_earlier(settings_file: &Path) -> io::Result<()>;            // settings.json.earlier рядом, одна последняя копия
 // tyts-calls
 pub fn old_calls(folder: &Path) -> OldCalls;  impl OldCalls { pub fn count(&self) -> usize; pub fn bytes(&self) -> u64; pub fn take_over(&self, to: &Calls, go_on: impl FnMut(usize) -> bool) -> io::Result<usize>; }
 ```
+
+- Старый Tyts включён — не переносятся клавиши, «исправлять на ходу» и запись созвонов сама: в двух программах они сработали бы дважды. `waits` говорит, что такое осталось.
+- Настройка переносится, только если здесь она по умолчанию, клавиша — только на свободное место. Что уже перенесено, помнит поле `oldTaken` настроек: второй перенос не вернёт то, что человек потом убрал. Удалённое здесь слово, фраза или перевод при втором переносе вернётся, если ещё есть в старом Tyts.
+- Порядок для ui: копия настроек в памяти → `take_over_all` → изменилась — `keep_earlier` (не вышло — не сохранять и сказать) → сохранить.
 
 - [ ] Тесты до кода на выдуманной папке старого Tyts: всё есть; части нет; файл испорчен; второй перенос ничего не добавляет; клавиша, занятая здесь другим действием, не переносится и названа. Настоящие файлы человека не открывать.
 - [ ] Коммиты `core: what the old Tyts leaves`, `calls: the old Tyts's calls`, `app: moving from the old Tyts`.
