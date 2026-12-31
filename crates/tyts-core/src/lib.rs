@@ -4,12 +4,14 @@ mod corrections;
 mod download;
 mod files;
 mod hotkey;
+mod log;
 mod matcher;
 mod oldtyts;
 mod paths;
 mod phraselog;
 pub mod phrases;
 mod recent;
+mod report;
 mod settings;
 mod translationlog;
 mod worddiff;
@@ -19,6 +21,9 @@ pub use corrections::{Correction, Found, add_correction, apply_corrections, find
 pub use download::{DownloadError, Pinned, copy_pinned, fetch};
 pub use files::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
+#[doc(hidden)]
+pub use log::write_log;
+pub use log::{flush_log, start_log};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
 pub use oldtyts::{OldLayout, OldWords, old_layout, old_words, take_over, take_over_layout};
 pub use paths::{
@@ -26,6 +31,7 @@ pub use paths::{
 };
 pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
+pub use report::{Facts, Names, Report, make_report, report_name};
 pub use settings::{CallAuto, Settings, Theme, add_kept};
 pub use translationlog::{Translated, TranslationLog};
 pub use words::{WordEntry, add_word, hints, spell, word_entries};

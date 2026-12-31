@@ -1008,6 +1008,65 @@ phrases! {
     }
     "calls.notDeleted" { en: "Could not delete it", uk: "Не вдалося видалити", ru: "Не удалось удалить" }
     "calls.keep" { en: "Keep", uk: "Залишити", ru: "Оставить" }
+
+    "nav.about" { en: "About", uk: "Про програму", ru: "О программе" }
+    "about.version" { en: "Version {version}", uk: "Версія {version}", ru: "Версия {version}" }
+    "about.local" {
+        en: "Everything works on this computer: no cloud and no account.",
+        uk: "Усе працює на цьому комп’ютері: без хмари й облікового запису.",
+        ru: "Всё работает на этом компьютере: без облака и учётной записи."
+    }
+    "report.title" { en: "Report a problem", uk: "Повідомити про проблему", ru: "Сообщить о проблеме" }
+    "report.what" { en: "What happened", uk: "Що сталося", ru: "Что произошло" }
+    "report.placeholder" {
+        en: "What did you do, what happened, and what did you expect? The steps that make it happen again help most.",
+        uk: "Що ви робили, що сталося і чого ви очікували? Найбільше допомагають кроки, які відтворюють проблему.",
+        ru: "Что вы делали, что произошло и чего вы ожидали? Больше всего помогают шаги, которые воспроизводят проблему."
+    }
+    "report.anyLanguage" {
+        en: "In any language; it goes as you wrote it.",
+        uk: "Будь-якою мовою; у звіт потрапить так, як ви написали.",
+        ru: "На любом языке; в отчёт попадёт так, как вы написали."
+    }
+    "report.save" { en: "Save the report", uk: "Зберегти звіт", ru: "Сохранить отчёт" }
+    "report.saveNote" {
+        en: "One file for you to send yourself: Tyts sends nothing.",
+        uk: "Один файл, який ви надішлете самі: Тиць нічого не надсилає.",
+        ru: "Один файл, который вы отправите сами: Тиць ничего не отправляет."
+    }
+    "report.saved" { en: "Saved: {file}", uk: "Збережено: {file}", ru: "Сохранено: {file}" }
+    "report.failed" { en: "The report could not be saved", uk: "Не вдалося зберегти звіт", ru: "Не удалось сохранить отчёт" }
+    "report.showInFolder" { en: "Show in the folder", uk: "Показати в папці", ru: "Показать в папке" }
+    "report.holds" { en: "What the report holds", uk: "Що містить звіт", ru: "Что содержит отчёт" }
+    "report.log" { en: "Tyts’s log", uk: "Журнал Тиць", ru: "Журнал Тиць" }
+    "report.logNote" {
+        en: "What went wrong lately and when",
+        uk: "Що останнім часом пішло не так і коли",
+        ru: "Что в последнее время пошло не так и когда"
+    }
+    "report.computer" { en: "This computer and Tyts", uk: "Цей комп’ютер і Тиць", ru: "Этот компьютер и Тиць" }
+    "report.computerNote" {
+        en: "The versions of the system and of Tyts, the models, what the system allows",
+        uk: "Версії системи й Тиць, моделі, надані дозволи",
+        ru: "Версии системы и Тиць, модели, выданные разрешения"
+    }
+    "report.settings" { en: "Your settings", uk: "Ваші налаштування", ru: "Ваши настройки" }
+    "report.settingsNote" {
+        en: "Your own lists are only counted: words, names and terms, programs",
+        uk: "Ваші списки лише пораховано: слова, імена й терміни, програми",
+        ru: "Ваши списки только посчитаны: слова, имена и термины, программы"
+    }
+    "report.never" {
+        en: "Never in it: what you typed or said, translations and calls. The names of your account and computer are taken out, except in what you write here yourself.",
+        uk: "Ніколи не потрапляють: те, що ви друкували чи говорили, переклади й дзвінки. Імена вашого облікового запису й комп’ютера вилучено, крім тексту, який ви самі напишете тут.",
+        ru: "Никогда не попадают: то, что вы печатали или говорили, переводы и созвоны. Имена вашей учётной записи и компьютера убраны, кроме текста, который вы сами напишете здесь."
+    }
+    "report.folder" { en: "Tyts’s folder", uk: "Папка Тиць", ru: "Папка Тиць" }
+    "report.folderNote" {
+        en: "The log is there, to look at yourself",
+        uk: "Там лежить журнал, його можна переглянути самостійно",
+        ru: "Там лежит журнал, его можно посмотреть самостоятельно"
+    }
 }
 
 #[cfg(test)]
@@ -1417,6 +1476,37 @@ mod tests {
             ("calls.soundDeleted", &["size"][..]),
         ] {
             assert_eq!(slots(phrase(key, Lang::En).expect(key)), filled, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_report_has_its_words() {
+        for key in [
+            "nav.about",
+            "about.local",
+            "report.title",
+            "report.what",
+            "report.placeholder",
+            "report.anyLanguage",
+            "report.save",
+            "report.saveNote",
+            "report.failed",
+            "report.showInFolder",
+            "report.holds",
+            "report.log",
+            "report.logNote",
+            "report.computer",
+            "report.computerNote",
+            "report.settings",
+            "report.settingsNote",
+            "report.never",
+            "report.folder",
+            "report.folderNote",
+        ] {
+            assert!(slots(phrase(key, Lang::En).expect(key)).is_empty(), "{key}");
+        }
+        for (key, slot) in [("about.version", "version"), ("report.saved", "file")] {
+            assert_eq!(slots(phrase(key, Lang::En).expect(key)), [slot], "{key}");
         }
     }
 }
