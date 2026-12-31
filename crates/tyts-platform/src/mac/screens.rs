@@ -111,6 +111,8 @@ pub fn float_over(window: WindowHandle) {
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
     window.setHasShadow(false);
+    // ⌘H hides the other windows of Tyts: that it is recording must always be seen.
+    window.setCanHide(false);
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
         layer.setCornerRadius(CORNER);

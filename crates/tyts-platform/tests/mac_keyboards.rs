@@ -15,7 +15,9 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn the_menu_bar_is_no_free_part() {
     let screens = tyts_platform::screens();
-    let main = screens[0];
+    let Some(main) = screens.first() else {
+        return; // they are asleep
+    };
     assert_eq!((main.bounds.x, main.bounds.y), (0, 0));
     assert!(main.work.y > 0 && main.work.height < main.bounds.height);
     for screen in screens {

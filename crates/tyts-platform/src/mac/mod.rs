@@ -10,6 +10,7 @@ mod login;
 mod micusers;
 mod ocr;
 mod paste;
+mod quit;
 mod reader;
 mod screens;
 mod snip;
@@ -29,6 +30,7 @@ pub use micusers::microphone_users;
 #[cfg(test)]
 pub use micusers::tells_who_listens;
 pub use paste::{Pasting, front_window};
+pub use quit::on_quit;
 pub use reader::{read_picture_if_asked, recognize_while};
 pub use screens::{float_over, screens};
 pub use space::free_space;

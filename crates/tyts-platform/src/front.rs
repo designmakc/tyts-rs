@@ -48,6 +48,12 @@ impl InFront {
     pub fn has_the_keyboard(&self) -> bool {
         self.0.has_the_keyboard()
     }
+
+    /// As `has_the_keyboard`, but when the program does not say which its window is, by the program
+    /// and its first window on the screen.
+    pub(crate) fn may_be_read(&self) -> bool {
+        self.0.may_be_read()
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -57,11 +63,15 @@ mod tests {
 
     #[test]
     fn the_pointer_is_on_one_of_the_screens() {
+        let screens = screens();
+        if screens.is_empty() {
+            return; // they are asleep
+        }
         let (x, y) = pointer().unwrap();
         let on = |s: &crate::Screen| {
             let b = s.bounds;
             (b.x..b.x + b.width).contains(&x) && (b.y..b.y + b.height).contains(&y)
         };
-        assert!(screens().iter().any(on), "{x}, {y}");
+        assert!(screens.iter().any(on), "{x}, {y}");
     }
 }

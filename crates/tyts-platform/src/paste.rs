@@ -149,6 +149,9 @@ pub(crate) enum Place {
     Window(InFront),
     #[cfg(test)]
     Made(Arc<dyn Fn() -> bool + Send + Sync>),
+    /// Its program does not tell its window.
+    #[cfg(all(test, target_os = "macos"))]
+    Unnamed(Arc<dyn Fn() -> bool + Send + Sync>),
 }
 
 impl Place {
@@ -158,6 +161,20 @@ impl Place {
             Place::Window(window) => window.has_the_keyboard(),
             #[cfg(test)]
             Place::Made(is_there) => is_there(),
+            #[cfg(all(test, target_os = "macos"))]
+            Place::Unnamed(_) => false,
+        }
+    }
+
+    /// The same, but by its program and what is on the screen when the program does not tell its
+    /// window: enough to read what is selected there, and not to write over it.
+    pub fn may_be_read(&self) -> bool {
+        match self {
+            Place::Window(window) => window.may_be_read(),
+            #[cfg(test)]
+            Place::Made(is_there) => is_there(),
+            #[cfg(all(test, target_os = "macos"))]
+            Place::Unnamed(is_there) => is_there(),
         }
     }
 
@@ -166,6 +183,8 @@ impl Place {
             Place::Window(window) => window.give_back(),
             #[cfg(test)]
             Place::Made(_) => false,
+            #[cfg(all(test, target_os = "macos"))]
+            Place::Unnamed(_) => false,
         }
     }
 }
@@ -330,6 +349,16 @@ impl Paster {
     /// Not for the main thread, nor for the hook's.
     pub fn selected(&self) -> Result<Option<Selection>, PasteError> {
         self.pasting.selected()
+    }
+
+    /// As `selected`, but only in the window of `place`: looked at right before Ctrl+C or ⌘C, after
+    /// the modifier keys are let go. `Moved`, with nothing pressed, when the keyboard is in another
+    /// window; `Moved` too when the person goes to another before the answer.
+    ///
+    /// Some programs of a Mac do not tell which their window is. What is on the screen then tells
+    /// their windows apart, and the text is read all the same, but `replace` of it is `Moved`.
+    pub fn selected_in(&self, place: &InFront) -> Result<Option<Selection>, PasteError> {
+        self.pasting.selected_in(Place::Window(place.clone()))
     }
 
     /// Pastes a text in place of `was`, and selects it again.

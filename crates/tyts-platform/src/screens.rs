@@ -23,9 +23,9 @@ pub fn screens() -> Vec<Screen> {
 }
 
 /// Makes a window one that says something over the others: on a Mac over a program on the full
-/// screen and on every Space, on Windows without a button on the taskbar. Its corners are rounded
-/// as the system can (Windows 10 cannot). A click does not bring it forward; to let clicks through
-/// and to show it without the keyboard is the caller's part.
+/// screen, on every Space and after ⌘H, on Windows without a button on the taskbar. Its corners
+/// are rounded as the system can (Windows 10 cannot). A click does not bring it forward; to let
+/// clicks through and to show it without the keyboard is the caller's part.
 ///
 /// Once, before it is shown, on the thread that made it. Nothing is done to a window of another
 /// thread or system.

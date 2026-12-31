@@ -28,6 +28,9 @@ pub struct InFront {
     app: Retained<NSRunningApplication>,
     /// `None` when the program does not say.
     window: Option<Window>,
+    /// The process and the number of its first window on the screen. `None` when another program's
+    /// was the first, or the person went elsewhere meanwhile.
+    first: Option<(i64, i64)>,
 }
 
 /// A window as Accessibility knows it: equal only to itself.
@@ -148,6 +151,23 @@ fn is_there<W: PartialEq>(
     })
 }
 
+/// As `is_there`, of a program that does not say which its window is: `was` is what was first on
+/// the screen. Such a program may not say either that it has the keyboard, but another that says so
+/// is a no.
+fn is_first(
+    process: i32,
+    was: Option<(i64, i64)>,
+    front: impl Fn() -> Front,
+    keyboard: impl FnOnce() -> Option<i32>,
+) -> bool {
+    let before = front();
+    was.is_some()
+        && before.is_active
+        && before.first == was
+        && keyboard().is_none_or(|owner| owner == process)
+        && front() == before
+}
+
 impl InFront {
     pub fn now() -> Option<InFront> {
         InFront::of(NSWorkspace::sharedWorkspace().frontmostApplication()?)
@@ -163,9 +183,15 @@ impl InFront {
     fn of(app: Retained<NSRunningApplication>) -> Option<InFront> {
         let own = std::process::id().cast_signed();
         let process = app.processIdentifier();
-        (process != own).then(|| InFront {
-            window: Look::new().window(process),
-            app,
+        (process != own).then(|| {
+            let before = first_window();
+            let window = Look::new().window(process);
+            let is_its = |&(owner, _): &(i64, i64)| owner == i64::from(process);
+            InFront {
+                app,
+                window,
+                first: before.filter(|first| is_its(first) && first_window() == before),
+            }
         })
     }
 
@@ -192,14 +218,34 @@ impl InFront {
     pub fn has_the_keyboard(&self) -> bool {
         let process = self.app.processIdentifier();
         let look = Look::new();
-        let front = || Front {
+        let window = || look.window(process);
+        is_there(
+            process,
+            self.window.as_ref(),
+            || self.front(),
+            window,
+            || look.keyboard(),
+        )
+    }
+
+    pub fn may_be_read(&self) -> bool {
+        if self.window.is_some() {
+            return self.has_the_keyboard();
+        }
+        let process = self.app.processIdentifier();
+        is_first(
+            process,
+            self.first,
+            || self.front(),
+            || Look::new().keyboard(),
+        )
+    }
+
+    fn front(&self) -> Front {
+        Front {
             first: first_window(),
             is_active: self.app.isActive(),
-        };
-        let window = || look.window(process);
-        is_there(process, self.window.as_ref(), front, window, || {
-            look.keyboard()
-        })
+        }
     }
 }
 
@@ -243,6 +289,49 @@ mod tests {
             (FRONT, || Some(7), || Some(5));
         change(&mut front, &mut keyboard, &mut window);
         is_there(7, Some(&5), || front, window, keyboard)
+    }
+
+    #[test]
+    fn a_program_that_does_not_tell_its_window_is_known_by_its_first_one() {
+        let is_first = |was, front, keyboard| is_first(7, was, || front, || keyboard);
+        let was = Some((7, 70));
+        assert!(is_first(was, FRONT, Some(7)));
+        assert!(is_first(was, FRONT, None));
+        // It was not known where the person was.
+        assert!(!is_first(None, FRONT, Some(7)));
+        let nothing = Front {
+            first: None,
+            ..FRONT
+        };
+        assert!(!is_first(None, nothing, Some(7)));
+        // Spotlight is over it.
+        assert!(!is_first(was, FRONT, Some(9)));
+        let not_active = Front {
+            is_active: false,
+            ..FRONT
+        };
+        assert!(!is_first(was, not_active, Some(7)));
+        // Another window of the same program, and one of another.
+        for first in [(7, 71), (8, 70)] {
+            let front = Front {
+                first: Some(first),
+                ..FRONT
+            };
+            assert!(!is_first(was, front, Some(7)));
+        }
+    }
+
+    #[test]
+    fn who_goes_to_its_second_window_during_the_question_is_not_there() {
+        let front = Cell::new(FRONT);
+        let keyboard = || {
+            front.set(Front {
+                first: Some((7, 71)),
+                ..FRONT
+            });
+            Some(7)
+        };
+        assert!(!is_first(7, FRONT.first, || front.get(), keyboard));
     }
 
     #[test]

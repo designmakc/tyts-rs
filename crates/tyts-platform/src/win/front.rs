@@ -62,6 +62,11 @@ impl InFront {
     pub fn has_the_keyboard(&self) -> bool {
         front() == self.window() && self.is_open()
     }
+
+    /// Windows always tells the window.
+    pub fn may_be_read(&self) -> bool {
+        self.has_the_keyboard()
+    }
 }
 
 /// Neither folded nor on another desktop, where Windows would take the person to.

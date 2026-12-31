@@ -6,11 +6,14 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, IUIAutomationTextPattern, UIA_TextPatternId,
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
+    UIA_TextPatternId,
 };
 use windows::core::{Error, Result};
 
 use crate::FieldKind;
+use crate::field::{Selected, read_there};
+use crate::paste::Place;
 
 /// How long the program in front may take to answer, in milliseconds; Windows would wait for 2 s
 /// and then for 20 s.
@@ -31,31 +34,36 @@ pub fn field_kind() -> FieldKind {
 }
 
 fn ask(kept: &mut Option<IUIAutomation2>) -> Result<bool> {
+    let field = focused(kept)?;
+    // SAFETY: COM is on for this thread.
+    let password = unsafe { field.CurrentIsPassword()? };
+    Ok(password.as_bool())
+}
+
+/// As `field_kind`, but only in `place`. None in a password field.
+pub fn selected_text(place: &Place) -> Selected {
+    AUTOMATION.with_borrow_mut(|kept| {
+        read_there(
+            || place.may_be_read(),
+            || focused(kept).ok(),
+            |field| text_of(&field).ok(),
+        )
+    })
+}
+
+fn focused(kept: &mut Option<IUIAutomation2>) -> Result<IUIAutomationElement> {
     let automation = match kept {
         Some(automation) => automation,
         None => kept.insert(automation()?),
     };
     // SAFETY: COM is on for this thread; the element is released by its own `Drop`.
-    unsafe {
-        let password = automation.GetFocusedElement()?.CurrentIsPassword()?;
-        Ok(password.as_bool())
-    }
-}
-
-/// As `field_kind`. None in a password field.
-pub fn selected_text() -> Option<String> {
-    AUTOMATION.with_borrow_mut(ask_for_text).ok()
+    unsafe { automation.GetFocusedElement() }
 }
 
 /// An error is no text, too.
-fn ask_for_text(kept: &mut Option<IUIAutomation2>) -> Result<String> {
-    let automation = match kept {
-        Some(automation) => automation,
-        None => kept.insert(automation()?),
-    };
+fn text_of(field: &IUIAutomationElement) -> Result<String> {
     // SAFETY: COM is on for this thread; what is given is released by its own `Drop`.
     unsafe {
-        let field = automation.GetFocusedElement()?;
         if field.CurrentIsPassword()?.as_bool() {
             return Err(Error::empty());
         }
