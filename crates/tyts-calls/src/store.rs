@@ -15,6 +15,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -35,6 +37,10 @@ const SOUND: [&str; 2] = ["mic.wav", "computer.wav"];
 const NUMBER: &str = "%Y-%m-%d_%H%M%S";
 /// Words before and after the one that was looked for.
 const AROUND: (usize, usize) = (4, 7);
+/// How long all the files are waited for that another program has at the start, and how often they are tried: on
+/// Windows whatever looks for viruses may keep a file to itself for a moment.
+const PATIENCE: Duration = Duration::from_secs(1);
+const TRY: Duration = Duration::from_millis(50);
 
 /// A side of the call: I am on the microphone, the others come out of the computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,8 +305,19 @@ impl Calls {
     }
 
     /// Puts in order what was going on when the program was killed: the calls that now wait to be transcribed. One
-    /// without any sound is `Failed`, and a file that was being read is deleted: the person has it, whole. Once, at the start, before anything is recorded.
+    /// without any sound is `Failed`, and a file that was being read is deleted: the person has it, whole. One whose
+    /// files another program has is waited for a little, and then left as it is for the next start. Once, at the
+    /// start, before anything is recorded; not for the thread of a window.
     pub fn recover(&self) -> Vec<String> {
+        self.recover_in(PATIENCE)
+    }
+
+    fn recover_in(&self, patience: Duration) -> Vec<String> {
+        let until = Instant::now() + patience;
+        // One that cannot be read is `Failed` in the list, though it may have been recorded.
+        for id in self.numbers() {
+            let _ = patiently(until, || fs::read(self.folder.join(&id).join(CALL)));
+        }
         let mut waiting = Vec::new();
         for call in self.list() {
             if !matches!(call.state, State::Recording | State::Transcribing) {
@@ -311,19 +328,29 @@ impl Calls {
                 let _ = self.remove(&call.id);
                 continue;
             }
-            let lengths = [Track::Microphone, Track::Computer].map(|track| {
-                let length = self.track(&call.id, track).and_then(|file| repair(&file));
-                length.unwrap_or_default().as_secs_f64()
-            });
-            let seconds = lengths[0].max(lengths[1]);
+            let length = |track| {
+                let length = patiently(until, || repair(&self.track(&call.id, track)?));
+                match length {
+                    Ok(length) => Some(length.as_secs_f64()),
+                    Err(e) if is_taken(&e) => None,
+                    Err(_) => Some(0.0),
+                }
+            };
+            let (Some(mine), Some(theirs)) = (length(Track::Microphone), length(Track::Computer))
+            else {
+                continue;
+            };
+            let seconds = mine.max(theirs);
             let state = if seconds > 0.0 {
                 State::Waiting
             } else {
                 State::Failed
             };
-            let changed = self.change(&call.id, |call| {
-                call.state = state;
-                call.seconds = seconds;
+            let changed = patiently(until, || {
+                self.change(&call.id, |call| {
+                    call.state = state;
+                    call.seconds = seconds;
+                })
             });
             if changed.is_ok() && state == State::Waiting {
                 waiting.push(call.id);
@@ -374,6 +401,30 @@ impl Calls {
         }
         Ok(folder)
     }
+}
+
+/// Tries again while another program has the file.
+fn patiently<T>(until: Instant, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match work() {
+            Err(e) if is_taken(&e) && Instant::now() < until => thread::sleep(TRY),
+            done => return done,
+        }
+    }
+}
+
+/// Whether the file may well be good and only cannot be had now. Windows has several errors for it, and not all of them
+/// have a name here: so by what it is not.
+fn is_taken(e: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, InvalidInput, NotADirectory, NotFound, Unsupported};
+    let lasting = [
+        InvalidData,
+        InvalidInput,
+        NotADirectory,
+        NotFound,
+        Unsupported,
+    ];
+    !lasting.contains(&e.kind())
 }
 
 /// An error when a link or a file stands in the place of a folder of Tyts's; there may be nothing yet.
@@ -669,7 +720,7 @@ mod tests {
     fn changes_from_two_sides_do_not_undo_each_other() {
         let (_dir, calls) = library();
         let id = calls.create(Kind::Call, "", None).unwrap().id;
-        std::thread::scope(|s| {
+        thread::scope(|s| {
             s.spawn(|| {
                 (0..40).for_each(|_| drop(calls.change(&id, |c| c.seconds += 1.0).unwrap()))
             });
@@ -948,6 +999,86 @@ mod tests {
         );
         assert!(calls.recover().is_empty());
         assert_eq!(calls.list().len(), 6);
+    }
+
+    /// Another program has the file: until this is dropped nobody else reads or writes it.
+    struct Kept {
+        #[cfg(windows)]
+        _open: fs::File,
+        #[cfg(unix)]
+        file: PathBuf,
+    }
+
+    fn keep(file: &Path) -> Kept {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = fs::File::options();
+            Kept {
+                _open: alone.read(true).share_mode(0).open(file).unwrap(),
+            }
+        }
+        #[cfg(unix)]
+        {
+            allow(file, 0o000);
+            Kept { file: file.into() }
+        }
+    }
+
+    #[cfg(unix)]
+    fn allow(file: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            allow(&self.file, 0o644);
+        }
+    }
+
+    /// A call that was being recorded when the program was killed: 2 s of me, 3 s of them.
+    fn killed(calls: &Calls) -> String {
+        let id = calls.create(Kind::Call, "t", None).unwrap().id;
+        record(calls, &id, Track::Microphone, 2);
+        record(calls, &id, Track::Computer, 3);
+        id
+    }
+
+    #[test]
+    fn a_killed_recording_another_program_reads_for_a_moment_is_waited_for() {
+        for name in [CALL, SOUND[0], SOUND[1]] {
+            let (_dir, calls) = library();
+            let id = killed(&calls);
+            let kept = keep(&calls.folder(&id).unwrap().join(name));
+            let other = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                drop(kept);
+            });
+            let back = calls.recover_in(Duration::from_secs(60));
+            other.join().unwrap();
+            assert_eq!(back, [id], "{name}");
+            let call = calls.list().remove(0);
+            assert!(
+                call.state == State::Waiting && call.seconds == 3.0,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_killed_recording_that_cannot_be_read_is_found_at_the_next_start() {
+        for name in [CALL, SOUND[0], SOUND[1]] {
+            let (_dir, calls) = library();
+            let (id, other) = (killed(&calls), killed(&calls));
+            let kept = keep(&calls.folder(&id).unwrap().join(name));
+            assert_eq!(calls.recover_in(Duration::ZERO), [other], "{name}");
+            drop(kept);
+            assert_eq!(calls.recover(), std::slice::from_ref(&id), "{name}");
+            let call = calls.list().into_iter().find(|call| call.id == id).unwrap();
+            assert!(call.title == "t" && call.seconds == 3.0, "{name}");
+        }
     }
 
     #[test]

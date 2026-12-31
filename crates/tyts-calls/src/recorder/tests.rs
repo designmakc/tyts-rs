@@ -7,7 +7,16 @@ use tempfile::TempDir;
 use super::*;
 use crate::TrackReader;
 
-const SOON: Duration = Duration::from_secs(10);
+/// How long a computer that has much else to do may take. Nothing here waits so long when all is well.
+const SOON: Duration = Duration::from_secs(60);
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let from = Instant::now();
+    while !done() {
+        assert!(from.elapsed() < SOON, "never: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 /// How a side opens.
 #[derive(Clone, Copy)]
@@ -19,7 +28,10 @@ enum Opens {
 }
 
 /// A sound, and what holds the thread up while it takes it.
-type Said = (Sound, Option<Arc<Mutex<()>>>);
+type Said = (Sound, Option<Held>);
+
+/// Tells that the thread has come to it, and waits to be let go.
+struct Held(Sender<()>, Receiver<()>);
 
 struct Device(Arc<AtomicUsize>);
 
@@ -88,7 +100,10 @@ fn bench_of(kind: Kind, opens: [Opens; 2], free: u64, spoil: impl FnOnce(&TempDi
             Ok(Device(Arc::clone(&opened)))
         },
         |(sound, held)| {
-            drop(held.as_ref().map(|held| held.lock()));
+            if let Some(Held(come, go)) = held {
+                come.send(()).unwrap();
+                let _ = go.recv_timeout(SOON);
+            }
             sound
         },
         move || Some(left.load(Ordering::SeqCst)),
@@ -154,9 +169,19 @@ impl Bench {
         self.ended()
     }
 
-    /// Until all that was said is on the disk.
+    /// Until all that was said is on the disk, and every order is followed.
     fn settle(&self) {
-        thread::sleep(PACE * 5);
+        let rounds = &self.recorder.as_ref().unwrap().rounds;
+        // The round that goes on may have looked already; the next one takes everything, and ends as another begins.
+        let end = rounds.load(Ordering::SeqCst) + 2;
+        wait_until("all is taken", || rounds.load(Ordering::SeqCst) >= end);
+    }
+
+    /// Until the side is there, which opens late.
+    fn opened(&self, track: Track) {
+        wait_until("it opens", || {
+            self.lines.lock().unwrap()[track as usize].is_some()
+        });
     }
 
     /// The loudness of each 10 ms of a side.
@@ -230,13 +255,10 @@ fn a_side_is_recorded_while_the_other_opens() {
     // More than waits in the channel at once.
     for i in 0..PORTIONS as u64 + 20 {
         b.say(Track::Microphone, i * 10, 10, 0.5);
-        thread::sleep(Duration::from_millis(1));
     }
     b.settle();
     b.late.send(()).unwrap();
-    while b.lines.lock().unwrap()[1].is_none() {
-        thread::sleep(Duration::from_millis(1));
-    }
+    b.opened(Track::Computer);
     b.say(Track::Computer, 2000, 100, 0.125);
     b.say(Track::Microphone, 2000, 100, 0.25);
     b.settle();
@@ -255,10 +277,8 @@ fn a_side_that_opens_too_late_is_missing_and_closed() {
     assert_eq!(b.next(), missing);
     assert!(b.zero.elapsed() >= OPENS);
     b.late.send(()).unwrap();
-    while b.lines.lock().unwrap()[1].is_none() || b.open.load(Ordering::SeqCst) > 1 {
-        assert!(b.zero.elapsed() < SOON);
-        thread::sleep(Duration::from_millis(1));
-    }
+    b.opened(Track::Computer);
+    wait_until("it closes", || b.open.load(Ordering::SeqCst) == 1);
     b.say(Track::Microphone, 5000, 100, 0.5);
     b.settle();
     assert_eq!(b.stop(6000), saved(&id, Why::Asked));
@@ -285,9 +305,7 @@ fn a_side_lost_while_the_other_opens_does_not_end_it() {
     drop(b.lines.lock().unwrap()[0].take());
     assert_eq!(b.next(), Recorded::Lost(Track::Microphone));
     b.late.send(()).unwrap();
-    while b.lines.lock().unwrap()[1].is_none() {
-        thread::sleep(Duration::from_millis(1));
-    }
+    b.opened(Track::Computer);
     b.say(Track::Computer, 1000, 100, 0.25);
     assert_eq!(b.next(), Recorded::Heard(Track::Computer));
     assert_eq!(b.stop(2000), saved(&id, Why::Asked));
@@ -349,15 +367,14 @@ fn nothing_said_in_a_pause_is_recorded_whenever_it_comes() {
 fn an_order_given_while_the_sound_is_taken_is_heard_before_it_is_written() {
     let b = bench(BOTH);
     let id = b.began();
-    let held = Arc::<Mutex<()>>::default();
-    let holds = held.lock().unwrap();
+    let ((come, came), (let_go, go)) = (channel(), channel());
     let line = b.lines.lock().unwrap()[1].clone().unwrap();
     let (at, samples) = (b.at(1000), vec![0.7; 1600]);
-    line.send((Sound::Heard { at, samples }, Some(Arc::clone(&held))))
+    line.send((Sound::Heard { at, samples }, Some(Held(come, go))))
         .unwrap();
-    b.settle();
+    came.recv_timeout(SOON).unwrap();
     b.order(Order::Stop(b.at(1000)));
-    drop(holds);
+    let_go.send(()).unwrap();
     assert_eq!(b.ended(), saved(&id, Why::Asked));
     assert!(b.heard(&id, Track::Computer).iter().all(|v| *v < 0.01));
 }
@@ -401,6 +418,7 @@ fn a_disk_that_fails_at_the_very_end_is_said() {
         sound: |sound: Sound| sound,
         free: &|| None,
         tell: &|_| {},
+        rounds: &AtomicU64::new(0),
     };
     let call = calls.create(Kind::Call, "t", None).unwrap();
     let writer = TrackWriter::create(&calls.track(&call.id, Track::Microphone).unwrap());
@@ -505,12 +523,10 @@ fn stopped_while_it_begins_it_leaves_nothing_and_closes_what_opens_later() {
         assert!(b.calls.list().is_empty());
         b.late.send(()).unwrap();
         b.late.send(()).unwrap();
-        while b.lines.lock().unwrap().iter().any(Option::is_none)
-            || b.open.load(Ordering::SeqCst) > 0
-        {
-            assert!(b.zero.elapsed() < SOON);
-            thread::sleep(Duration::from_millis(1));
+        for track in SIDES {
+            b.opened(track);
         }
+        wait_until("they close", || b.open.load(Ordering::SeqCst) == 0);
     }
 }
 
@@ -583,7 +599,7 @@ fn when_the_space_ends_it_stops_and_is_saved() {
     let b = bench(BOTH);
     let id = b.began();
     b.free.store(TO_GO_ON - 1, Ordering::SeqCst);
-    let (_, ended) = b.told.recv_timeout(LOOK * 2).unwrap();
+    let (_, ended) = b.told.recv_timeout(SOON).unwrap();
     let why = Why::SpaceOver;
     assert_eq!(ended, Recorded::Ended(Ended::Saved { id, why }));
     assert!(b.call().state == State::Waiting);
@@ -675,6 +691,7 @@ fn somebody_heard_is_told_once_a_second_and_a_hum_is_not() {
     b.began();
     b.say(Track::Computer, 0, 100, HEARD / 2.0);
     b.settle();
+    let from = Instant::now();
     for i in 1..5 {
         b.say(Track::Computer, i * 100, 100, 0.1);
     }
@@ -689,7 +706,9 @@ fn somebody_heard_is_told_once_a_second_and_a_hum_is_not() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(heard, [1, 1]);
+    // On a computer that was held up here for a second it may be told again.
+    let most = 1 + from.elapsed().as_secs();
+    assert!(heard.iter().all(|n| (1..=most).contains(n)), "{heard:?}");
 }
 
 #[test]

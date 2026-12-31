@@ -33,11 +33,15 @@ impl Queue {
     /// What was left at the last end of the program, the oldest first. Before anything is recorded: a recording
     /// that was broken off is put in order here.
     pub fn start(calls: &Calls) -> Queue {
-        calls.recover();
+        let found = calls.recover();
         let mut queue = Queue::default();
         let calls = calls.list().into_iter().rev();
         for call in calls.filter(|call| call.state == State::Waiting) {
             queue.waiting.push_back(call.id);
+        }
+        // Another program may have had one just now, and then it is `Failed` in the list.
+        for id in found.iter().rev() {
+            queue.add(id);
         }
         queue
     }

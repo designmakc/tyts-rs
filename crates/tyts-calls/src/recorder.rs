@@ -23,7 +23,7 @@ const LOOK: Duration = Duration::from_secs(10);
 /// How often the sound is taken: all that has come goes to the disk.
 const PACE: Duration = Duration::from_millis(50);
 /// A side that does not open in this time is not recorded. A device itself is waited for 5 s.
-const OPENS: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+const OPENS: Duration = Duration::from_secs(10);
 /// The portions of a side that wait to be taken, of a fifth of a second: more than come while it opens.
 const PORTIONS: usize = 64;
 /// Louder than this somebody is heard (RMS).
@@ -126,6 +126,9 @@ pub struct Recorder {
     /// Where the tracks start.
     #[cfg(test)]
     zero: Instant,
+    /// How many times the thread has begun to take what there is.
+    #[cfg(test)]
+    rounds: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Held while an order gets its time and is sent, and while the orders are taken: so what was heard before the
@@ -150,6 +153,10 @@ impl Recorder {
         let (orders, receiver) = channel();
         let moment = Moment::default();
         let held = Arc::clone(&moment);
+        #[cfg(test)]
+        let rounds = Arc::<std::sync::atomic::AtomicU64>::default();
+        #[cfg(test)]
+        let counted = Arc::clone(&rounds);
         thread::spawn(move || {
             let number = wanted.number;
             let desk = Desk {
@@ -159,6 +166,8 @@ impl Recorder {
                 sound,
                 free: &free,
                 tell: &|what| tell(number, what),
+                #[cfg(test)]
+                rounds: &counted,
             };
             let ended = desk.record(wanted, lang, open, zero);
             tell(number, Recorded::Ended(ended));
@@ -168,6 +177,8 @@ impl Recorder {
             moment,
             #[cfg(test)]
             zero,
+            #[cfg(test)]
+            rounds,
         }
     }
 
@@ -306,6 +317,8 @@ struct Desk<'a, M> {
     sound: fn(M) -> Sound,
     free: &'a dyn Fn() -> Option<u64>,
     tell: &'a dyn Fn(Recorded),
+    #[cfg(test)]
+    rounds: &'a std::sync::atomic::AtomicU64,
 }
 
 impl<M: Send + 'static> Desk<'_, M> {
@@ -416,6 +429,9 @@ impl<M: Send + 'static> Desk<'_, M> {
         let mut looked = Instant::now();
         let mut next = None;
         let why = loop {
+            #[cfg(test)]
+            self.rounds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.settle(&mut sides, &mut missing, since);
             for (track, missing) in SIDES.into_iter().zip(&mut missing) {
                 if let Some(why) = missing.take() {
