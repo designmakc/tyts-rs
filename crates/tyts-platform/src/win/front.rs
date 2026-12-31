@@ -85,9 +85,9 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
-    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_MINIMIZE, SW_SHOWNOACTIVATE, SetCursorPos,
+        CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetCursorPos,
         ShowWindowAsync, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::PCWSTR;
@@ -164,26 +164,50 @@ mod tests {
         drop(ours);
     }
 
+    /// Our window has kept the front and the keyboard, also once Windows is done with `step`.
+    #[track_caller]
+    fn assert_kept(ours: &Front, was: &InFront, step: &str) {
+        pump(Duration::from_millis(100), || false);
+        let whose = |window: HWND| match process_of(window) {
+            _ if window == ours.window => "ours",
+            _ if window == was.window() => "the other program's",
+            None => "none",
+            Some(process) if process == std::process::id() => "another one of ours",
+            Some(_) => "a third program's",
+        };
+        // SAFETY: only asks the system.
+        let focus = unsafe { GetFocus() };
+        let now = (whose(front()), whose(focus));
+        assert_eq!(now, ("ours", "ours"), "(in front, focus) after: {step}");
+    }
+
     #[test]
     fn a_window_that_is_folded_or_gone_is_left_alone() {
         let _turn = real_windows();
         let (other, was) = Other::new();
         let ours = Front::new();
+        assert_kept(&ours, &was, "our window came");
+        // Not `SW_MINIMIZE`: that one also activates the next window in the Z order, by itself.
         // SAFETY: passes numbers.
         unsafe {
-            let _ = ShowWindowAsync(was.window(), SW_MINIMIZE);
+            let _ = ShowWindowAsync(was.window(), SW_SHOWMINNOACTIVE);
             pump(LONG, || IsIconic(was.window()).as_bool());
             assert!(IsIconic(was.window()).as_bool());
         }
+        assert_kept(&ours, &was, "the other one was folded");
         assert!(!was.give_back());
+        assert_kept(&ours, &was, "give_back to the folded one");
         // SAFETY: as above.
         unsafe {
             let _ = ShowWindowAsync(was.window(), SW_SHOWNOACTIVATE);
             pump(LONG, || !IsIconic(was.window()).as_bool());
+            assert!(!IsIconic(was.window()).as_bool());
         }
+        assert_kept(&ours, &was, "the other one was unfolded");
         drop(other);
+        assert_kept(&ours, &was, "the other program ended");
         assert!(!was.give_back());
-        assert!(ours.is_in_front());
+        assert_kept(&ours, &was, "give_back to the one that is gone");
     }
 
     #[test]
