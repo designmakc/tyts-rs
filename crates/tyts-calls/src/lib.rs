@@ -4,19 +4,25 @@
 //! says anything of them.
 
 mod apps;
+mod desk;
 mod echo;
 mod export;
 mod merge;
+mod queue;
 mod quiet;
+mod recorder;
 mod store;
 mod track;
 mod transcribe;
 mod watch;
 
 pub use apps::{CALL_PROGRAMS, app_of, call_title, only_app};
+pub use desk::{CallDesk, CallDo, Note, Panel, PanelStage};
 pub use export::{Format, render};
 pub use merge::{Line, Said, meeting, solo};
+pub use queue::{Job, Queue};
 pub use quiet::{Quiet, quiet};
+pub use recorder::{Ended, NoSource, Recorded, Recorder, Sound, Wanted, Why};
 pub use store::{Call, Calls, Draft, Kind, State, Track};
 pub use track::{TrackReader, TrackWriter, repair, shrink};
 pub use transcribe::{CallError, End, transcribe};

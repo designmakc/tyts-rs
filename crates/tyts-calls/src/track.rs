@@ -87,6 +87,21 @@ impl TrackWriter {
         Ok(())
     }
 
+    /// How long the track is by now.
+    pub fn length(&self) -> Duration {
+        length_of(self.length)
+    }
+
+    /// As if `file` held so many samples.
+    #[cfg(test)]
+    pub(crate) fn over(file: File, samples: u64) -> TrackWriter {
+        TrackWriter {
+            file,
+            length: samples,
+            safe: samples,
+        }
+    }
+
     /// Puts the header right; how long the track is.
     pub fn finish(mut self) -> io::Result<Duration> {
         close(&mut self.file, self.length)
