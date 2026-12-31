@@ -150,14 +150,14 @@ pub fn ask_field(answered: impl FnOnce(FieldKind) + Send + 'static);   // сво
 ```rust
 pub enum Stroke { Key(u16), Text(String), Again { vk: u16, down: bool }, CapsLock }
 pub fn press(keys: &[Stroke]) -> Result<(), TypeError>;     // NotAllowed, System(i32)
-impl Paster { pub fn selection(&self) -> Result<Option<String>, PasteError>; pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError>; }  // true: новый текст снова выделен
+impl Paster { pub fn selected_in(&self, place: &InFront) -> Result<Option<Selection>, PasteError>; pub fn replace(&self, text: &str, was: &Selection) -> Result<Replaced, PasteError>; }
 ```
 
 - Каждый `press`, и пустой тоже, заканчивается событием-пустышкой со своей меткой: перехват съедает его и сообщает `Typed`. Так всё, что стояло в потоке раньше, уже увидено.
 - Свои нажатия несут метку Tyts, повторённые — метку повтора: первые перехват не слышит, вторые приходят как `Replayed`.
-- `selection` копирует через `ClipboardGuard` (`claim`): буфер возвращается; ничего не выделено — `None`.
-- Уточнено 2026-12-31. На Windows поле, которое не ответило на Ctrl+C за 0,6 с, читается через UI Automation, как в старом Tyts (`main.ts:119`). Между `selection` и `replace_selection` впереди оказалось другое окно (на Mac — другая программа): `PasteError::Moved`, ничего не вставлено.
-- `true` у `replace_selection` значит «клавиши выделения посланы»: что программа выделила, узнать нельзя. `press` не зовётся из потока перехвата, методы `Paster` — ещё и из главного.
+- `selected_in` копирует через `ClipboardGuard` (`claim`): буфер возвращается; ничего не выделено — `None`.
+- Уточнено 2026-12-31. На Windows поле, которое не ответило на Ctrl+C за 0,6 с, читается через UI Automation, как в старом Tyts (`main.ts:119`). Между `selected_in` и `replace` впереди оказалось другое окно (на Mac — другая программа): `PasteError::Moved`, ничего не вставлено.
+- `Replaced` о выделении значит «клавиши выделения посланы»: что программа выделила, узнать нельзя. `press` не зовётся из потока перехвата, методы `Paster` — ещё и из главного.
 
 - [ ] **Шаг 1.** Тесты: порядок и метки событий; текст с символами вне BMP. В своём окне: стереть 6, напечатать «привет», повторить две клавиши — поле верное; выделение заменено, буфер прежний. Windows — в CI.
 - [ ] **Шаг 2.** Код. Коммит `platform: typing a fix`.

@@ -125,7 +125,7 @@ pub fn paragraphs(lines: &[Seen]) -> String;                                    
 ```rust
 pub enum Snip { Picture(Vec<u8>), Cancelled }                      // PNG
 impl Paster { pub fn snip(&self) -> Result<Snip, SnipError>; }     // свой поток, до 2 минут; NotAllowed — нет разрешения на экран (Mac), Busy, System(i32)
-pub fn recognize(png: &[u8], languages: &[String]) -> Result<Vec<(String, Vec<SeenLine>)>, OcrError>;   // по чтению на каждый движок; NoEngine — ни одного языка, Picture — картинку не прочитать
+pub fn recognize_while(png: &[u8], languages: &[String], wanted: impl Fn() -> bool) -> Option<Result<Readings, OcrError>>;   // по чтению на каждый движок; NoEngine — ни одного языка, Picture — картинку не прочитать
 ```
 
 - Mac: выделение самой macOS (`/usr/sbin/screencapture -i`, файл во временной папке удаляется сразу), Vision. Windows: `ms-screenclip:` и картинка из буфера в течение двух минут, буфер возвращается; копия без картинки — человек передумал; `Windows.Media.Ocr` прямо из Rust, без PowerShell, мелкий текст увеличивается вдвое.
