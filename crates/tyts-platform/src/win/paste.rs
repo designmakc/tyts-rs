@@ -1136,6 +1136,22 @@ mod tests {
             has
         }
 
+        /// Waits for it, marks and all. How long that takes is not told: the computer may be busy.
+        fn gets_back(&mut self, before: &Formats) {
+            let by = Instant::now() + Duration::from_secs(20);
+            loop {
+                let (marks, has): (Formats, Formats) = self
+                    .has()
+                    .into_iter()
+                    .partition(|(format, _)| self.board.marks.contains(format));
+                if marks.len() == self.board.marks.len() && has == *before {
+                    return;
+                }
+                assert!(Instant::now() < by, "the clipboard has not gone back");
+                pump(Duration::from_millis(50), || false);
+            }
+        }
+
         fn field(&self) -> String {
             let mut text = [0; 64];
             // SAFETY: a window of ours, on this thread.
@@ -1210,14 +1226,17 @@ mod tests {
     /// From another thread. This one answers its messages meanwhile, as it may be the worker's:
     /// Windows tells the clipboard's owner that it is being emptied, and waits for the answer.
     fn copy_elsewhere(text: &'static str) {
+        put_elsewhere(TEXT, utf16(text));
+    }
+
+    fn put_elsewhere(format: u32, data: Vec<u8>) {
         let copying = thread::spawn(move || {
             let window = Window::new().unwrap();
             let mut board = Board::new(window.0).unwrap();
             patiently(|| {
                 let over = board.sequence();
-                let text = utf16(text);
                 board
-                    .replace(&[(TEXT, &text)], None, Marks::Without, over)
+                    .replace(&[(format, &data)], None, Marks::Without, over)
                     .ok()
             });
         });
@@ -1261,8 +1280,7 @@ mod tests {
             assert_eq!(person.field(), format!("a {new} b"));
             assert_eq!(person.selected(), (2, 8));
         }
-        settle();
-        assert_eq!(person.has_back(), before);
+        person.gets_back(&before);
     }
 
     #[test]
@@ -1273,8 +1291,7 @@ mod tests {
         let pasting = Pasting::start().unwrap();
         let selection = person.lives_while(|| pasting.selection());
         assert_eq!(selection, Ok(Some("one".into())));
-        pump(Duration::from_millis(GOES_ON_MS + 300), || false);
-        assert_eq!(person.has_back(), before);
+        person.gets_back(&before);
         assert_eq!(person.selected(), (0, 3));
     }
 
@@ -1299,15 +1316,51 @@ mod tests {
         let pasting = Pasting::start().unwrap();
         assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
         copy_elsewhere("late");
-        pump(Duration::from_millis(500), || false);
-        assert_eq!(person.has_back(), before);
+        person.gets_back(&before);
     }
 
     /// What the person does while a selection is waited for: whether the test's window is in front,
     /// and whether they hold Ctrl.
+    #[derive(Default)]
     struct Does {
         elsewhere: AtomicBool,
         holds: AtomicBool,
+        /// Each after so many more looks of the worker, on its thread: a busy computer looks
+        /// seldom, and in time alone an act could pass unseen. That look still tells of what was
+        /// before.
+        acts: Mutex<Vec<(u32, Act)>>,
+    }
+
+    type Act = Box<dyn FnOnce(&Does) + Send>;
+
+    impl Does {
+        fn after(&self, looks: u32, act: impl FnOnce(&Does) + Send + 'static) {
+            self.acts.lock().unwrap().push((looks, Box::new(act)));
+        }
+
+        fn look(&self) {
+            let due: Vec<_> = {
+                let mut acts = self.acts.lock().unwrap();
+                let (due, left) = std::mem::take(&mut *acts)
+                    .into_iter()
+                    .partition(|(looks, _)| *looks == 0);
+                *acts = left;
+                for (looks, _) in &mut *acts {
+                    *looks -= 1;
+                }
+                due
+            };
+            for (_, act) in due {
+                act(self);
+            }
+        }
+
+        /// Waits until all is done, while this thread's windows live.
+        fn acts(&self) {
+            let done = || self.acts.lock().unwrap().is_empty();
+            pump(Duration::from_secs(20), done);
+            assert!(done(), "the worker does not look");
+        }
     }
 
     /// Ctrl+C is pressed for nobody: what comes is only the person's copy.
@@ -1317,11 +1370,9 @@ mod tests {
             let_go: Box::new(|_| true),
             press: Box::new(|_| Ok(())),
             front: Box::new(move || {
-                if its.elsewhere.load(Relaxed) {
-                    -1
-                } else {
-                    front()
-                }
+                let elsewhere = its.elsewhere.load(Relaxed);
+                its.look();
+                if elsewhere { -1 } else { front() }
             }),
             copies: Box::new(move || holds.holds.load(Relaxed)),
         })
@@ -1331,43 +1382,35 @@ mod tests {
     /// From before Ctrl+C.
     fn does(holds: bool) -> Arc<Does> {
         Arc::new(Does {
-            elsewhere: false.into(),
             holds: holds.into(),
+            ..Does::default()
         })
     }
 
-    fn after(ms: u64, work: impl FnOnce() + Send + 'static) {
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(ms));
-            work();
-        });
+    /// What is on the clipboard is the person's: not given for the selection, and it stays.
+    fn leaves_theirs(person: &mut Person, pasting: &Pasting, case: &str) {
+        pump(Duration::from_millis(LATE_COPY_MS + 300), || false);
+        let has = person.has();
+        assert_eq!(text_of(&has).as_deref(), Some("theirs"), "{case}");
+        let replaced = person.lives_while(|| pasting.replace_selection("x"));
+        assert_eq!(replaced, Err(PasteError::Moved), "{case}");
     }
 
     #[test]
     fn a_copy_of_the_persons_meanwhile_is_not_the_selection_and_stays() {
         let mut person = Person::in_a_field();
-        type Act = fn(&Does);
-        let elsewhere: Act = |does| does.elsewhere.store(true, Relaxed);
-        let ctrl: Act = |does| does.holds.store(true, Relaxed);
-        let back: Act = |does| {
-            does.elsewhere.store(true, Relaxed);
-            thread::sleep(Duration::from_millis(100));
-            does.elsewhere.store(false, Relaxed);
-        };
-        // The program puts the text there when the keys are up already.
-        let tapped: Act = |does| {
-            does.holds.store(true, Relaxed);
-            thread::sleep(Duration::from_millis(100));
-            does.holds.store(false, Relaxed);
-        };
-        // Before the copy, and right after it.
-        for (act, at) in [
-            (elsewhere, 100),
-            (ctrl, 100),
-            (back, 100),
-            (tapped, 100),
-            (elsewhere, 325),
-            (ctrl, 325),
+        type Set = fn(&Does);
+        let elsewhere: Set = |does| does.elsewhere.store(true, Relaxed);
+        let ctrl: Set = |does| does.holds.store(true, Relaxed);
+        let no_ctrl: Set = |does| does.holds.store(false, Relaxed);
+        let copy: Set = |_| copy_elsewhere("theirs");
+        // Before the copy, and right after it. In the second the program puts the text there when
+        // the keys are up already.
+        for (case, acts) in [
+            ("ctrl", &[(1, ctrl), (2, copy)][..]),
+            ("tapped", &[(1, ctrl), (2, no_ctrl), (3, copy)]),
+            ("ctrl after", &[(1, copy), (2, ctrl)]),
+            ("elsewhere after", &[(1, copy), (2, elsewhere)]),
         ] {
             for late in [false, true] {
                 person.copies(&[(TEXT, &utf16("mine"))]);
@@ -1376,26 +1419,49 @@ mod tests {
                 if late {
                     assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
                 }
-                let its = does.clone();
-                after(at, move || act(&its));
-                after(300, || copy_elsewhere("theirs"));
+                for &(looks, act) in acts {
+                    does.after(looks, act);
+                }
                 if !late {
                     assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
                 }
-                pump(Duration::from_millis(LATE_COPY_MS + 300), || false);
-                assert_eq!(
-                    text_of(&person.has()).as_deref(),
-                    Some("theirs"),
-                    "{at} {late}"
-                );
-                let replaced = person.lives_while(|| pasting.replace_selection("x"));
-                assert_eq!(replaced, Err(PasteError::Moved));
+                does.acts();
+                leaves_theirs(&mut person, &pasting, &format!("{case}, late: {late}"));
             }
         }
     }
 
-    /// Holds the clipboard open after it, as clipboard programs do.
-    fn copy_elsewhere_and_hold(text: &'static str, time: Duration) {
+    /// Whether they are back by then or not.
+    #[test]
+    fn a_copy_made_after_a_visit_to_another_window_is_the_persons() {
+        let mut person = Person::in_a_field();
+        for (back, late) in [(false, false), (false, true), (true, false), (true, true)] {
+            person.copies(&[(TEXT, &utf16("mine"))]);
+            let does = does(false);
+            let pasting = with_a_person(&does);
+            if late {
+                assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
+            }
+            does.after(1, |does| does.elsewhere.store(true, Relaxed));
+            if late {
+                does.after(2, |_| {}); // the look that tells of it
+                does.acts();
+            } else {
+                assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
+            }
+            does.elsewhere.store(!back, Relaxed);
+            copy_elsewhere("theirs");
+            leaves_theirs(
+                &mut person,
+                &pasting,
+                &format!("back: {back}, late: {late}"),
+            );
+        }
+    }
+
+    /// Holds the clipboard open after it, as clipboard programs do, until told.
+    fn copy_elsewhere_and_hold(text: &'static str, release: Receiver<()>) {
+        let (ready, holds) = channel();
         thread::spawn(move || {
             let window = Window::new().unwrap();
             let mut board = Board::new(window.0).unwrap();
@@ -1406,22 +1472,26 @@ mod tests {
                 board.replace(&formats, None, Marks::Without, over).ok()
             });
             let _open = patiently(|| Open::new(window.0));
-            thread::sleep(time);
+            ready.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(10)); // the test is over
         });
+        while holds.try_recv() == Err(TryRecvError::Empty) {
+            rest(Duration::from_millis(10));
+        }
     }
 
     #[test]
     fn a_copy_others_hold_is_waited_for() {
         let mut person = Person::in_a_field();
         let before = person.has();
-        let pasting = with_a_person(&does(false));
-        after(100, || {
-            copy_elsewhere_and_hold("text", Duration::from_millis(400))
-        });
+        let does = does(false);
+        let pasting = with_a_person(&does);
+        let (release, released) = channel();
+        does.after(1, |_| copy_elsewhere_and_hold("text", released));
+        does.after(10, move |_| release.send(()).unwrap());
         let selection = person.lives_while(|| pasting.selection());
         assert_eq!(selection, Ok(Some("text".into())));
-        pump(Duration::from_millis(GOES_ON_MS + 300), || false);
-        assert_eq!(person.has_back(), before);
+        person.gets_back(&before);
     }
 
     #[test]
@@ -1429,11 +1499,11 @@ mod tests {
         let mut person = Person::in_a_field();
         let does = does(false);
         let pasting = with_a_person(&does);
-        after(100, || {
-            copy_elsewhere_and_hold("theirs", Duration::from_millis(500))
-        });
-        after(400, move || does.elsewhere.store(true, Relaxed));
+        let (release, released) = channel();
+        does.after(1, |_| copy_elsewhere_and_hold("theirs", released));
+        does.after(10, |does| does.elsewhere.store(true, Relaxed));
         assert_eq!(person.lives_while(|| pasting.selection()), Ok(None));
+        release.send(()).unwrap();
         pump(Duration::from_millis(500), || false);
         assert_eq!(text_of(&person.has()).as_deref(), Some("theirs"));
     }
@@ -1455,10 +1525,13 @@ mod tests {
     fn a_promised_selection_is_read_and_the_clipboard_goes_back() {
         let mut person = Person::in_a_field();
         let before = person.has();
-        let pasting = with_a_person(&does(false));
+        let does = does(false);
+        let pasting = with_a_person(&does);
+        let (go, goes) = channel();
+        does.after(1, move |_| go.send(()).unwrap());
         let (ends, ended) = channel::<()>();
         let program = thread::spawn(move || {
-            rest(Duration::from_millis(100));
+            goes.recv().unwrap();
             let window = Window::new().unwrap();
             let mut board = Board::new(window.0).unwrap();
             patiently(|| {
@@ -1474,11 +1547,10 @@ mod tests {
             GUARD.set(None);
         });
         let selection = person.lives_while(|| pasting.selection());
-        pump(Duration::from_millis(GOES_ON_MS + 300), || false);
+        assert_eq!(selection, Ok(Some("promised".into())));
+        person.gets_back(&before);
         ends.send(()).unwrap();
         program.join().unwrap();
-        assert_eq!(selection, Ok(Some("promised".into())));
-        assert_eq!(person.has_back(), before);
     }
 
     /// The key of the action may have Ctrl in it, and the person be slow to let it go.
@@ -1486,12 +1558,12 @@ mod tests {
     fn ctrl_held_since_before_the_press_is_no_copy_of_the_persons() {
         let mut person = Person::in_a_field();
         let before = person.has();
-        let pasting = with_a_person(&does(true));
-        after(100, || copy_elsewhere("text"));
+        let does = does(true);
+        let pasting = with_a_person(&does);
+        does.after(1, |_| copy_elsewhere("text"));
         let selection = person.lives_while(|| pasting.selection());
         assert_eq!(selection, Ok(Some("text".into())));
-        pump(Duration::from_millis(GOES_ON_MS + 300), || false);
-        assert_eq!(person.has_back(), before);
+        person.gets_back(&before);
     }
 
     /// A plain field answers UI Automation. Its Ctrl+C is not pressed here.
