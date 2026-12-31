@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::clipguard::Trouble;
 use crate::sys;
+use crate::{Snip, SnipError};
 
 /// How long the modifier keys may stay held.
 pub(crate) const LET_GO: Duration = Duration::from_millis(1500);
@@ -257,6 +258,26 @@ impl Paster {
     /// Not for the main thread, nor for the hook's.
     pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
         self.0.replace_selection(text)
+    }
+
+    /// Lets the person select a piece of the screen with the system's own selection, for up to
+    /// 2 minutes, and gives its picture. Whatever else is asked of the `Paster` meanwhile, or
+    /// `cancel_snip`, closes the selection first and ends this with `Cancelled`: the person's
+    /// words come before a picture.
+    ///
+    /// `NotAllowed` starts and asks nothing: see `Permission::ScreenRecording`. On Windows the
+    /// picture comes through the clipboard, which goes back as it was. There Esc cannot be seen:
+    /// the call goes on until its time is out or the person copies something else.
+    ///
+    /// Not for the main thread, nor for the hook's, nor for the one that pastes.
+    pub fn snip(&self) -> Result<Snip, SnipError> {
+        self.0.snip()
+    }
+
+    /// Ends the `snip` that is going on. Before quitting: a `Paster` lives until its `snip` is
+    /// over.
+    pub fn cancel_snip(&self) {
+        self.0.cancel_snip();
     }
 }
 

@@ -24,14 +24,21 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGGeometry", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDistributedNotificationCenter", "NSEnumerator", "NSGeometry", "NSNotification", "NSString", "NSURL"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"] }
 
-# For the example with a window of its own.
+# For the example with a window of its own, and for the pictures drawn in tests.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSControl", "NSEvent", "NSGraphics", "NSResponder", "NSRunningApplication", "NSScreen", "NSSecureTextField", "NSText", "NSTextField", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImageRep", "NSResponder", "NSRunningApplication", "NSScreen", "NSSecureTextField", "NSStringDrawing", "NSText", "NSTextField", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSRange"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -56,6 +63,11 @@ windows = { version = "0.101", features = [
 # A Mac tells of layouts on the main thread alone, and the usual tests run on others.
 [[test]]
 name = "mac_keyboards"
+harness = false
+
+# The program starts itself to read a picture, so it needs a `main` of its own.
+[[test]]
+name = "mac_ocr"
 harness = false
 
 [lints]

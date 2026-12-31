@@ -261,7 +261,7 @@ fn ids() -> Vec<String> {
 }
 
 /// The window, its thread and its process; zeros when there is none.
-fn front() -> (HWND, u32, u32) {
+pub fn front() -> (HWND, u32, u32) {
     let mut process = 0;
     // SAFETY: only asks the system; the place is ours.
     unsafe {
@@ -272,7 +272,7 @@ fn front() -> (HWND, u32, u32) {
 }
 
 /// "chrome.exe"
-fn file_of(process: u32) -> Option<String> {
+pub fn file_of(process: u32) -> Option<String> {
     let mut path = [0; 1024];
     let mut length = path.len() as u32;
     // SAFETY: Windows writes no more than `length` units; the handle is ours, closed once.

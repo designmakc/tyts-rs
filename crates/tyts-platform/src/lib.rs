@@ -11,8 +11,10 @@ mod held;
 mod keyboards;
 mod marks;
 mod microphone;
+mod ocr;
 mod paste;
 mod screens;
+mod snip;
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]
 mod sys;
@@ -24,8 +26,10 @@ mod typing;
 pub use field::{FieldKind, ask_field};
 pub use keyboards::{Desktop, SystemKeyboard, keyboards};
 pub use microphone::{MicEnd, MicError, Microphone};
+pub use ocr::{OcrError, SeenLine, read_picture_if_asked, recognize};
 pub use paste::{Landed, PasteError, Paster, Rect, front_window};
 pub use screens::{Screen, float_over, screens};
+pub use snip::{Snip, SnipError};
 pub use typing::{Stroke, TypeError, press};
 pub use tyts_core::{Input, Verdict};
 
@@ -136,7 +140,7 @@ pub enum Permission {
 pub enum Access {
     Allowed,
     /// Also when it was never asked for, where the system does not tell the two apart:
-    /// a Mac does only for the microphone.
+    /// a Mac does only for the microphone, and not for the screen.
     Denied,
     NotAsked,
 }
@@ -157,4 +161,11 @@ pub fn open_access_settings(p: Permission) {
 /// at all. `answered` may run on any thread.
 pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
     sys::ask_for_microphone(answered);
+}
+
+/// Asks the person for the screen, with the system's own question. A Mac asks once; from then on
+/// this does nothing, and only its settings help (`open_access_settings`). The answer is not told:
+/// look at `access`, which may stay `Denied` until Tyts is started anew. Windows asks nothing.
+pub fn ask_for_screen_recording() {
+    sys::ask_for_screen_recording();
 }

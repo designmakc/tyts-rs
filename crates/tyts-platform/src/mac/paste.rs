@@ -4,8 +4,8 @@
 //! The system asks on the main thread, whatever thread promised. Refusing the reader is no use:
 //! the next one is then told that there is nothing. And a Mac does not say who reads.
 
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::access::access;
+use super::snip::Snips;
 use crate::clipguard::{
     AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, written,
 };
@@ -34,7 +35,7 @@ use crate::paste::{
     ANSWERED_BY, Answerer, BEFORE_ARROWS, COPIED_BY, Call, Copied, Copying, GOES_ON_MS, LAST_WAIT,
     LATE_COPY_MS, LET_GO, LOOK, Late, PASTES, PRESSED_BY, Shortcut, arrows,
 };
-use crate::{Access, Landed, PasteError, Permission, Rect, marks};
+use crate::{Access, Landed, PasteError, Permission, Rect, Snip, SnipError, marks};
 
 /// The keys, by their places: ⌘V then works in a layout without Latin letters too.
 const V: u16 = 9;
@@ -100,11 +101,12 @@ pub struct Pasting {
     tell: Mutex<Sender<Event>>,
     /// Ends when the thread does.
     ended: Mutex<Receiver<()>>,
+    snips: Snips,
 }
 
 impl Pasting {
     pub fn start() -> Result<Pasting, PasteError> {
-        Pasting::with(|tell| {
+        Pasting::with(Snips::new(), |tell| {
             let board = Board::new(NSPasteboard::generalPasteboard(), tell, main_answers);
             let keys = Keys {
                 allowed: Box::new(allowed),
@@ -119,6 +121,7 @@ impl Pasting {
 
     /// `build` runs on the new thread.
     fn with(
+        snips: Snips,
         build: impl FnOnce(Sender<Event>) -> (Board, Keys) + Send + 'static,
     ) -> Result<Pasting, PasteError> {
         let (tell, events) = channel();
@@ -143,6 +146,7 @@ impl Pasting {
         Ok(Pasting {
             tell: Mutex::new(tell),
             ended: Mutex::new(ended),
+            snips,
         })
     }
 
@@ -165,12 +169,26 @@ impl Pasting {
         self.ask(|call, answer| Event::Replace { text, call, answer })
     }
 
+    pub fn snip(&self) -> Result<Snip, SnipError> {
+        // A paste under way is finished first: the selection would take its ⌘V.
+        self.snips.snip(self.turn())
+    }
+
+    pub fn cancel_snip(&self) {
+        self.snips.end();
+    }
+
+    fn turn(&self) -> MutexGuard<'_, Sender<Event>> {
+        self.tell.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn ask<T>(
         &self,
         event: impl FnOnce(Call, Sender<Result<T, PasteError>>) -> Event,
     ) -> Result<T, PasteError> {
         let call = Call::now();
-        let tell = self.tell.lock().unwrap_or_else(|e| e.into_inner());
+        let tell = self.turn();
+        self.snips.end();
         let (answer, answered) = channel();
         tell.send(event(call.clone(), answer))
             .map_err(|_| PasteError::System(0))?;
@@ -952,6 +970,7 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGSize};
     use objc2_core_graphics::CGEventType;
 
+    use super::super::snip::tests::{Fake, WAITS};
     use super::*;
     use crate::clipguard::READ_WAIT_MS;
 
@@ -1508,10 +1527,19 @@ mod tests {
         let_go: impl Fn(&NSPasteboard, Instant) + Send + 'static,
         press: impl Fn(&NSPasteboard) -> Result<(), PasteError> + Send + 'static,
     ) -> Desk {
+        desk_with_snips(Fake::new("").snips, main, let_go, press)
+    }
+
+    fn desk_with_snips(
+        snips: Snips,
+        main: fn() -> bool,
+        let_go: impl Fn(&NSPasteboard, Instant) + Send + 'static,
+        press: impl Fn(&NSPasteboard) -> Result<(), PasteError> + Send + 'static,
+    ) -> Desk {
         let own = Own::new();
         own.put(&[&[(TEXT, b"mine")]]);
         let name = own.0.name().to_string();
-        let pasting = Pasting::with(move |tell| {
+        let pasting = Pasting::with(snips, move |tell| {
             let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
             let (waiting, pressed) = (board.clone(), board.clone());
             let keys = Keys {
@@ -1918,7 +1946,7 @@ mod tests {
             own.put(&[&[(TEXT, b"mine")]]);
             let name = own.0.name().to_string();
             let its = there.clone();
-            let pasting = Pasting::with(move |tell| {
+            let pasting = Pasting::with(Fake::new("").snips, move |tell| {
                 let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
                 let (pressed, front, copies) = (its.clone(), its.clone(), its);
                 let (of_keys, looked) = (board.clone(), board.clone());
@@ -2281,5 +2309,78 @@ mod tests {
         if let Some(window) = front_window() {
             assert!(window.width > 0 && window.height > 0);
         }
+    }
+
+    fn is_cancelled(snip: Result<Snip, SnipError>) -> bool {
+        matches!(snip, Ok(Snip::Cancelled))
+    }
+
+    /// The system's selection lies over all windows, and would take ⌘V.
+    #[test]
+    fn a_text_dictated_during_a_selection_ends_it_and_lands() {
+        let Fake { snips, folder } = Fake::new(WAITS);
+        let folder = Arc::new(folder);
+        let seen = folder.clone();
+        let desk = desk_with_snips(
+            snips,
+            || true,
+            |_, _| {},
+            move |board| {
+                assert_eq!(seen.left(), 0, "the selection is still there");
+                assert_eq!(read(board).as_deref(), Some("проба"));
+                Ok(())
+            },
+        );
+        thread::scope(|scope| {
+            let snip = scope.spawn(|| is_cancelled(desk.pasting.snip()));
+            folder.waits_for("started");
+            assert_eq!(desk.pasting.paste("проба"), Ok(Landed::Read));
+            assert!(snip.join().unwrap());
+        });
+        comes_back(&desk);
+    }
+
+    /// The one who selects holds the `Pasting`: it is dropped after that.
+    #[test]
+    fn quitting_ends_a_selection() {
+        let Fake { snips, folder } = Fake::new(WAITS);
+        let desk = desk_with_snips(snips, || true, |_, _| {}, |_| Ok(()));
+        let pasting = Arc::new(desk.pasting);
+        let selecting = pasting.clone();
+        let snip = thread::spawn(move || is_cancelled(selecting.snip()));
+        folder.waits_for("started");
+        let began = Instant::now();
+        pasting.cancel_snip();
+        assert!(snip.join().unwrap());
+        assert_eq!(folder.left(), 0);
+        drop(pasting);
+        assert!(began.elapsed() < LAST_WAIT);
+    }
+
+    #[test]
+    fn a_selection_asked_for_during_a_paste_begins_after_it() {
+        let Fake { snips, folder } = Fake::new("printf picture > \"$3\"");
+        let folder = Arc::new(folder);
+        let seen = folder.clone();
+        let (began, begun) = channel();
+        let desk = desk_with_snips(
+            snips,
+            || true,
+            move |_, _| {
+                began.send(()).unwrap();
+                thread::sleep(Duration::from_millis(400));
+            },
+            move |board| {
+                assert_eq!(seen.left(), 0, "the selection has begun");
+                read(board);
+                Ok(())
+            },
+        );
+        thread::scope(|scope| {
+            let paste = scope.spawn(|| desk.pasting.paste("проба"));
+            begun.recv().unwrap();
+            assert!(matches!(desk.pasting.snip(), Ok(Snip::Picture(_))));
+            assert_eq!(paste.join().unwrap(), Ok(Landed::Read));
+        });
     }
 }

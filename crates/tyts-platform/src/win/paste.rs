@@ -6,8 +6,8 @@
 //! so that thread never waits without looking at its messages.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_LOCALE, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_LOCALE, CF_UNICODETEXT};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN, VK_SHIFT,
@@ -40,17 +40,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::hook::{pressed, send};
+use super::snip::{self, Taken};
 use super::typing::{half, tap};
 use crate::clipguard::{
     AFTER_READ_MS, Clipboard, Guard, Marks, To, Took, Trouble, any_data, can_go_back, next_format,
     written,
 };
 use crate::field::ask_selection;
+use crate::ocr::size_of_png;
 use crate::paste::{
     ANSWERED_BY, Answerer, BEFORE_ARROWS, COPIED_BY, Call, Copied, Copying, GOES_ON_MS, LAST_WAIT,
     LATE_COPY_MS, LET_GO, LOOK, Late, PASTES, PRESSED_BY, Shortcut, arrows,
 };
-use crate::{Landed, PasteError, Rect, marks};
+use crate::snip::{SNIP_WAIT, bmp_of};
+use crate::{Landed, PasteError, Rect, Snip, SnipError, marks};
 
 const V: u16 = 0x56;
 const C: u16 = 0x43;
@@ -58,6 +61,7 @@ const C: u16 = 0x43;
 /// of Claude in VS Code never does.
 const ASK_FIELD: Duration = Duration::from_millis(600);
 const TEXT: u32 = CF_UNICODETEXT.0 as u32;
+const DIB: u32 = CF_DIB.0 as u32;
 const LOCALE: u32 = CF_LOCALE.0 as u32;
 /// A format with more data than this is not kept, and is lost.
 const MOST_BYTES: usize = 128 * 1024 * 1024;
@@ -92,12 +96,23 @@ enum Event {
         call: Call,
         answer: Sender<Result<bool, PasteError>>,
     },
+    Snip {
+        call: Call,
+        answer: Sender<SnipAnswer>,
+    },
     Stop,
 }
+
+/// None: cancelled.
+type SnipAnswer = Result<Option<Taken>, SnipError>;
 
 pub struct Pasting {
     /// One paste at a time.
     tell: Mutex<Sender<Event>>,
+    /// Past that turn: a snip lasts, and a paste must not wait for it.
+    tell_of_snip: Sender<Event>,
+    /// The latest, which may be over.
+    snip: Mutex<Option<(Call, Sender<SnipAnswer>)>>,
     /// The thread's window: a number, as another thread only posts to it.
     window: isize,
     /// Ends when the thread does.
@@ -111,6 +126,8 @@ impl Pasting {
             press: Box::new(press),
             front: Box::new(front),
             copies: Box::new(|| pressed(VK_CONTROL.0)),
+            select: Box::new(snip::open),
+            unselect: Box::new(|| snip::close(|| let_go(Instant::now() + LET_GO), rest)),
         })
     }
 
@@ -141,6 +158,7 @@ impl Pasting {
                         keys,
                         selected_in: None,
                         late: None,
+                        snip: None,
                     }
                     .run();
                 }
@@ -152,7 +170,9 @@ impl Pasting {
         // The thread is gone without a word only if it panicked.
         let window = started.recv().unwrap_or(Err(PasteError::System(0)))?;
         Ok(Pasting {
+            tell_of_snip: tell.clone(),
             tell: Mutex::new(tell),
+            snip: Mutex::default(),
             window,
             ended: Mutex::new(ended),
         })
@@ -175,6 +195,48 @@ impl Pasting {
     pub fn replace_selection(&self, text: &str) -> Result<bool, PasteError> {
         let text = text.into();
         self.ask(|call, answer| Event::Replace { text, call, answer })
+    }
+
+    pub fn snip(&self) -> Result<Snip, SnipError> {
+        let call = Call::now();
+        let (answer, answered) = channel();
+        self.cancel(Some((call.clone(), answer.clone())));
+        let event = Event::Snip {
+            call: call.clone(),
+            answer,
+        };
+        self.tell_of_snip
+            .send(event)
+            .map_err(|_| SnipError::System(0))?;
+        wake(self.window).map_err(|e| {
+            call.give_up();
+            SnipError::System(e.code().0)
+        })?;
+        // No answer: the clipboard's thread waits for a program that has promised something.
+        let taken = answered
+            .recv_timeout(SNIP_WAIT + ANSWERED_BY)
+            .unwrap_or_else(|_| {
+                call.give_up();
+                Err(SnipError::Busy)
+            })?;
+        match taken {
+            Some(taken) => Ok(Snip::Picture(taken.into_png()?)),
+            None => Ok(Snip::Cancelled),
+        }
+    }
+
+    pub fn cancel_snip(&self) {
+        self.cancel(None);
+        let _ = wake(self.window); // else it looks by itself a moment later
+    }
+
+    /// Answers at once, whatever the clipboard's thread is busy with.
+    fn cancel(&self, next: Option<(Call, Sender<SnipAnswer>)>) {
+        let mut snip = self.snip.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((call, answer)) = std::mem::replace(&mut *snip, next) {
+            call.give_up();
+            let _ = answer.send(Ok(None)); // it is over already
+        }
     }
 
     fn ask<T>(
@@ -233,6 +295,20 @@ struct Keys {
     front: Box<dyn FnMut() -> isize>,
     /// The person holds Ctrl: a copy made now is theirs.
     copies: Box<dyn FnMut() -> bool>,
+    /// Shows Windows' own selection of a piece of the screen.
+    select: Box<dyn FnMut() -> Result<(), SnipError>>,
+    /// Closes it, if it is still there.
+    unselect: Box<dyn FnMut()>,
+}
+
+/// A piece of the screen being selected.
+struct Selecting {
+    call: Call,
+    answer: Sender<SnipAnswer>,
+    /// The clipboard's number before.
+    before: i64,
+    /// Of Ctrl alone: the selection itself changes what is in front.
+    answerer: Answerer<()>,
 }
 
 thread_local! {
@@ -254,6 +330,7 @@ struct Worker {
     /// The window in front when the selection was read.
     selected_in: Option<isize>,
     late: Option<Late<isize>>,
+    snip: Option<Selecting>,
 }
 
 impl Worker {
@@ -261,6 +338,10 @@ impl Worker {
         loop {
             let event = self.events.try_recv();
             self.take_back_a_late_copy();
+            self.look_for_the_snip();
+            if event.is_ok() {
+                self.end_the_snip();
+            }
             match event {
                 Ok(Event::Paste { text, call, answer }) => {
                     let _ = answer.send(self.paste(&text, &call, None)); // no one waits any more
@@ -274,13 +355,15 @@ impl Worker {
                 Ok(Event::Replace { text, call, answer }) => {
                     let _ = answer.send(self.replace(&text, &call)); // the same
                 }
+                Ok(Event::Snip { call, answer }) => self.snip(call, answer),
                 Ok(Event::Stop) | Err(TryRecvError::Disconnected) => {
                     guard(Guard::flush);
                     return;
                 }
                 Err(TryRecvError::Empty) => {
                     self.put_back_in_time();
-                    let look = self.late.as_ref().map(|_| Instant::now() + LOOK);
+                    let looks = self.late.is_some() || self.snip.is_some();
+                    let look = looks.then(|| Instant::now() + LOOK);
                     listen(self.due().into_iter().chain(look).min());
                 }
             }
@@ -323,6 +406,108 @@ impl Worker {
             });
             self.put_back_in_time();
         }
+    }
+
+    fn snip(&mut self, call: Call, answer: Sender<SnipAnswer>) {
+        self.late = None;
+        match self.borrow_and_select(&call) {
+            Ok((before, answerer)) => {
+                self.snip = Some(Selecting {
+                    call,
+                    answer,
+                    before,
+                    answerer,
+                });
+            }
+            Err(e) => self.answer_the_snip(&answer, Err(e)),
+        }
+    }
+
+    fn borrow_and_select(&mut self, call: &Call) -> Result<(i64, Answerer<()>), SnipError> {
+        let busy = |_| SnipError::Busy;
+        // What the person had before a paste goes back first: they may use it in these minutes.
+        if let Some(due) = self.due() {
+            let most = Duration::from_millis(AFTER_READ_MS);
+            rest(due.saturating_duration_since(Instant::now()).min(most));
+            guard(Guard::put_back).map_err(busy)?;
+        }
+        let mut tries = 0..PASTES;
+        let (holds, before) = loop {
+            tries.next().ok_or(SnipError::Busy)?;
+            guard(Guard::hold).map_err(busy)?;
+            let holds = (self.keys.copies)();
+            if let Some(before) = guard(|g| g.replaceable()) {
+                break (holds, before);
+            }
+        };
+        if call.is_wanted(SNIP_WAIT) {
+            (self.keys.select)()?;
+        }
+        Ok((before, Answerer::new((), holds)))
+    }
+
+    /// The picture, or a sign that it is not coming: a copy of the person's, or the end of the
+    /// time.
+    fn look_for_the_snip(&mut self) {
+        let Some(mut snip) = self.snip.take() else {
+            return;
+        };
+        // The number first: a copy made after it is another number.
+        let mut number = sequence();
+        snip.answerer.look((), (self.keys.copies)());
+        if number == snip.before {
+            self.snip = Some(snip);
+            if !self.snip_is_wanted() {
+                self.end_the_snip();
+            }
+            return;
+        }
+        // The program may still be writing it.
+        let mut copying = Copying::new(snip.before, Instant::now());
+        let taken = loop {
+            let copied = copying.look(number, Instant::now());
+            let over = copying.is_over(Instant::now());
+            if copied != Copied::NotYet {
+                // The person's own copy: left alone.
+                if !snip.answerer.answers() {
+                    break Ok(None);
+                }
+                match guard(|g| g.clipboard().picture(number)) {
+                    Ok((None, _)) => break Ok(None),
+                    Ok((taken, number)) => {
+                        guard(|g| g.claim(number));
+                        break Ok(taken);
+                    }
+                    // Whose it is cannot be known: it stays.
+                    Err(Trouble::Held) if over => break Err(SnipError::Busy),
+                    Err(_) if over => break Ok(None),
+                    Err(_) => {}
+                }
+            }
+            rest(LOOK);
+            number = sequence();
+            snip.answerer.look((), (self.keys.copies)());
+        };
+        self.answer_the_snip(&snip.answer, taken);
+    }
+
+    fn snip_is_wanted(&self) -> bool {
+        let snip = self.snip.as_ref();
+        snip.is_some_and(|snip| snip.call.is_wanted(SNIP_WAIT))
+    }
+
+    /// Something else comes first, or no one waits any more.
+    fn end_the_snip(&mut self) {
+        if let Some(snip) = self.snip.take() {
+            (self.keys.unselect)();
+            self.answer_the_snip(&snip.answer, Ok(None));
+        }
+    }
+
+    fn answer_the_snip(&self, answer: &Sender<SnipAnswer>, taken: SnipAnswer) {
+        guard(|g| g.release(Some(0), self.now()));
+        self.put_back_in_time();
+        let _ = answer.send(taken); // no one waits any more
     }
 
     fn selection(&mut self, call: &Call) -> Result<Option<String>, PasteError> {
@@ -785,6 +970,8 @@ struct Board {
     /// The clock of the guard starts here.
     began: Instant,
     marks: [u32; 3],
+    /// The format of whole PNG files.
+    png: u32,
     most_bytes: usize,
     promised: Option<Vec<u8>>,
     /// The number of Tyts's latest change.
@@ -793,18 +980,13 @@ struct Board {
 
 impl Board {
     fn new(window: HWND) -> windows::core::Result<Board> {
-        let mut marks = [0; 3];
-        for (mark, name) in marks.iter_mut().zip(MARKS) {
-            // SAFETY: a constant string.
-            *mark = unsafe { RegisterClipboardFormatW(name) };
-            if *mark == 0 {
-                return Err(windows::core::Error::from_thread());
-            }
-        }
+        let [a, b, c] = MARKS.map(format_named);
+        let marks = [a?, b?, c?];
         Ok(Board {
             window,
             began: Instant::now(),
             marks,
+            png: format_named(w!("PNG"))?,
             most_bytes: MOST_BYTES,
             promised: None,
             wrote: None,
@@ -828,22 +1010,27 @@ impl Board {
         Ok((self.text_in_open(), self.sequence()))
     }
 
+    /// The same for a picture.
+    fn picture(&self, of: i64) -> Result<(Option<Taken>, i64), Trouble> {
+        let _open = Open::new(self.window).ok_or(Trouble::Held)?;
+        if self.sequence() != of {
+            return Err(Trouble::Changed);
+        }
+        let png = data_in_open(self.png, self.most_bytes);
+        let taken = match png.filter(|png| size_of_png(png).is_some()) {
+            Some(png) => Some(Taken::Png(png)),
+            // Windows makes it of any other picture.
+            None => data_in_open(DIB, self.most_bytes)
+                .and_then(|dib| bmp_of(&dib))
+                .map(Taken::Bmp),
+        };
+        Ok((taken, self.sequence()))
+    }
+
     fn text_in_open(&self) -> Option<String> {
-        // SAFETY: the clipboard is open, and stays so while the memory is read.
-        let Ok(memory) = (unsafe { GetClipboardData(TEXT) }) else {
-            return None;
-        };
-        let memory = HGLOBAL(memory.0);
-        // SAFETY: the clipboard's memory, of this size, locked while it is copied.
-        let units = unsafe {
-            let at = GlobalLock(memory).cast::<u16>();
-            if at.is_null() {
-                return None;
-            }
-            let units = std::slice::from_raw_parts(at, GlobalSize(memory) / 2).to_vec();
-            let _ = GlobalUnlock(memory); // says "not locked any more" as an error
-            units
-        };
+        let data = data_in_open(TEXT, usize::MAX)?;
+        let units = data.as_chunks().0.iter();
+        let units: Vec<_> = units.map(|&two| u16::from_le_bytes(two)).collect();
         let len = units.iter().position(|&unit| unit == 0);
         let text = String::from_utf16_lossy(&units[..len.unwrap_or(units.len())]);
         Some(text).filter(|text| !text.is_empty())
@@ -905,6 +1092,35 @@ fn promise_text() -> bool {
     }
 }
 
+fn format_named(name: PCWSTR) -> windows::core::Result<u32> {
+    // SAFETY: a constant string.
+    match unsafe { RegisterClipboardFormatW(name) } {
+        0 => Err(windows::core::Error::from_thread()),
+        format => Ok(format),
+    }
+}
+
+/// What the open clipboard has in a format of plain memory. None when there is nothing, or more
+/// than `most`.
+fn data_in_open(format: u32, most: usize) -> Option<Vec<u8>> {
+    // SAFETY: the clipboard is open, and stays so while the memory is read: it is the clipboard's,
+    // of this size, and locked while it is copied.
+    unsafe {
+        let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
+        let size = GlobalSize(memory);
+        if size == 0 || size > most {
+            return None;
+        }
+        let at = GlobalLock(memory).cast::<u8>();
+        if at.is_null() {
+            return None;
+        }
+        let data = std::slice::from_raw_parts(at, size).to_vec();
+        let _ = GlobalUnlock(memory); // says "not locked any more" as an error
+        Some(data)
+    }
+}
+
 /// On the open clipboard; 0 gives the first one.
 fn format_after(last: u32) -> Result<Option<u32>, Trouble> {
     // SAFETY: only asks the system. The error of an earlier call must not pass for this one's.
@@ -937,25 +1153,10 @@ impl Clipboard for Board {
         while let Some(format) = format_after(last)? {
             last = format;
             there = true;
-            if !is_memory(format) {
-                continue;
-            }
-            // SAFETY: the clipboard is open, and stays so while the memory is read.
-            let Ok(memory) = (unsafe { GetClipboardData(format) }) else {
-                continue;
-            };
-            let memory = HGLOBAL(memory.0);
-            // SAFETY: the clipboard's memory, of this size, locked while it is copied.
-            unsafe {
-                let size = GlobalSize(memory);
-                if size == 0 || size > self.most_bytes {
-                    continue;
-                }
-                let at = GlobalLock(memory).cast::<u8>();
-                if !at.is_null() {
-                    kept.push((format, std::slice::from_raw_parts(at, size).to_vec()));
-                    let _ = GlobalUnlock(memory); // says "not locked any more" as an error
-                }
+            if is_memory(format)
+                && let Some(data) = data_in_open(format, self.most_bytes)
+            {
+                kept.push((format, data));
             }
         }
         can_go_back(there, any_data(kept.iter().map(|k| k.0), &self.extras()))?;
@@ -1030,12 +1231,14 @@ mod tests {
 
     use windows::Win32::Graphics::Gdi::CreateBitmap;
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_HDROP};
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_HDROP};
     use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SendMessageW, SetWindowTextW};
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    use crate::snip::tests::two_pixels;
 
     use super::super::testing::{Front, pump, real_windows};
     use super::*;
@@ -1261,6 +1464,8 @@ mod tests {
             press: Box::new(press),
             front: Box::new(front),
             copies: Box::new(|| false),
+            select: Box::new(|| Ok(())),
+            unselect: Box::new(|| {}),
         })
         .unwrap()
     }
@@ -1375,6 +1580,8 @@ mod tests {
                 if elsewhere { -1 } else { front() }
             }),
             copies: Box::new(move || holds.holds.load(Relaxed)),
+            select: Box::new(|| Ok(())),
+            unselect: Box::new(|| {}),
         })
         .unwrap()
     }
@@ -1578,6 +1785,8 @@ mod tests {
                 press: Box::new(|_| Ok(())),
                 front: Box::new(front),
                 copies: Box::new(|| false),
+                select: Box::new(|| Ok(())),
+                unselect: Box::new(|| {}),
             })
             .unwrap()
         };
@@ -1646,7 +1855,7 @@ mod tests {
             Some(())
         });
         let dib = |formats: Formats| {
-            let found = formats.into_iter().find(|(f, _)| *f == u32::from(CF_DIB.0));
+            let found = formats.into_iter().find(|(f, _)| *f == DIB);
             found.expect("no CF_DIB").1
         };
         let before = dib(person.has());
@@ -1891,5 +2100,193 @@ mod tests {
         assert_eq!((told.x, told.y), (place.left, place.top));
         assert_eq!((told.width, told.height), (200, 200));
         assert_eq!(front_window(), None);
+    }
+
+    /// Windows' selection, and the person.
+    #[derive(Default)]
+    struct Screen {
+        selects: AtomicBool,
+        /// How many times it was shown.
+        shown: AtomicU32,
+        does: Does,
+    }
+
+    impl Screen {
+        fn waits_for_the_selection(&self, number: u32) {
+            let by = Instant::now() + Duration::from_secs(20);
+            while self.shown.load(Relaxed) < number {
+                assert!(Instant::now() < by, "the selection was not shown");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// The selection is only told of, and the keys are real, but none goes to it. The person acts
+    /// by the looks at Ctrl, the first of which is before the selection.
+    fn with_a_screen() -> (Arc<Screen>, Arc<Pasting>) {
+        let screen = Arc::new(Screen::default());
+        let [shown, closed, seen, held] = [(); 4].map(|()| screen.clone());
+        let pasting = Pasting::with(move || Keys {
+            let_go: Box::new(let_go),
+            press: Box::new(move |shortcut| {
+                assert!(!seen.selects.load(Relaxed), "the selection takes the keys");
+                press(shortcut)
+            }),
+            front: Box::new(front),
+            copies: Box::new(move || {
+                let holds = held.does.holds.load(Relaxed);
+                held.does.look();
+                holds
+            }),
+            select: Box::new(move || {
+                shown.selects.store(true, Relaxed);
+                shown.shown.fetch_add(1, Relaxed);
+                Ok(())
+            }),
+            unselect: Box::new(move || closed.selects.store(false, Relaxed)),
+        });
+        (screen, Arc::new(pasting.unwrap()))
+    }
+
+    /// None: cancelled.
+    fn picture(snip: Result<Snip, SnipError>) -> Option<Vec<u8>> {
+        match snip.unwrap() {
+            Snip::Picture(png) => Some(png),
+            Snip::Cancelled => None,
+        }
+    }
+
+    #[test]
+    fn a_piece_of_the_screen_is_taken_and_the_clipboard_goes_back() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        let png = Taken::Bmp(bmp_of(&two_pixels()).unwrap()).into_png();
+        let (png, format) = (png.unwrap(), person.board.png);
+        for (format, data) in [(format, png.clone()), (DIB, two_pixels())] {
+            screen.does.after(3, move |_| put_elsewhere(format, data));
+            let taken = person.lives_while(|| picture(pasting.snip())).unwrap();
+            assert_eq!(size_of_png(&taken), Some((2, 1)));
+            assert!(format == DIB || taken.starts_with(&png));
+            person.gets_back(&before);
+        }
+    }
+
+    /// The last one is a picture they copy with Ctrl+C.
+    #[test]
+    fn a_copy_of_the_persons_ends_the_selection_and_stays() {
+        let mut person = Person::in_a_field();
+        let (screen, pasting) = with_a_screen();
+        screen.does.after(1, |_| copy_elsewhere("theirs"));
+        assert!(person.lives_while(|| picture(pasting.snip())).is_none());
+        settle();
+        assert_eq!(text_of(&person.has()).as_deref(), Some("theirs"));
+
+        let does = &screen.does;
+        does.after(2, |does| does.holds.store(true, Relaxed));
+        does.after(4, |does| does.holds.store(false, Relaxed));
+        does.after(5, |_| put_elsewhere(DIB, two_pixels()));
+        assert!(person.lives_while(|| picture(pasting.snip())).is_none());
+        settle();
+        assert!(person.has().contains(&(DIB, two_pixels())));
+    }
+
+    #[test]
+    fn a_text_dictated_during_a_selection_ends_it_and_lands() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        let selecting = pasting.clone();
+        let snip = thread::spawn(move || picture(selecting.snip()).is_none());
+        screen.waits_for_the_selection(1);
+        assert_eq!(person.pastes(&pasting), Ok(Landed::Read));
+        assert!(snip.join().unwrap());
+        person.gets_back(&before);
+        assert_eq!(person.field(), "проба");
+    }
+
+    #[test]
+    fn a_new_selection_comes_in_place_of_the_old_one() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        let selecting = pasting.clone();
+        let first = thread::spawn(move || picture(selecting.snip()).is_none());
+        screen.waits_for_the_selection(1);
+        thread::spawn(move || {
+            screen.waits_for_the_selection(2);
+            put_elsewhere(DIB, two_pixels());
+        });
+        assert!(person.lives_while(|| picture(pasting.snip())).is_some());
+        assert!(first.join().unwrap());
+        person.gets_back(&before);
+    }
+
+    /// The one who selects holds the `Pasting`: it is dropped after that.
+    #[test]
+    fn quitting_ends_a_selection() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        let selecting = pasting.clone();
+        let snip = thread::spawn(move || picture(selecting.snip()).is_none());
+        screen.waits_for_the_selection(1);
+        let began = Instant::now();
+        pasting.cancel_snip();
+        assert!(snip.join().unwrap());
+        drop(pasting);
+        assert!(began.elapsed() < LAST_WAIT);
+        assert!(!screen.selects.load(Relaxed));
+        assert_eq!(person.has(), before);
+    }
+
+    #[test]
+    fn a_selection_no_one_ends_is_closed_in_time() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        let (answer, answered) = channel();
+        let mut call = Call::now();
+        call.at -= SNIP_WAIT - Duration::from_millis(400);
+        let snip = Event::Snip { call, answer };
+        pasting.tell_of_snip.send(snip).unwrap();
+        wake(pasting.window).unwrap();
+        screen.waits_for_the_selection(1);
+        let told = answered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(told, Ok(None)));
+        assert!(!screen.selects.load(Relaxed));
+        assert_eq!(person.has(), before);
+    }
+
+    #[test]
+    fn a_selection_that_is_not_shown_is_an_error() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let pasting = Pasting::with(|| Keys {
+            let_go: Box::new(let_go),
+            press: Box::new(press),
+            front: Box::new(front),
+            copies: Box::new(|| false),
+            select: Box::new(|| Err(SnipError::System(2))),
+            unselect: Box::new(|| {}),
+        });
+        let told = pasting.unwrap().snip().err();
+        assert_eq!(told, Some(SnipError::System(2)));
+        assert_eq!(person.has(), before);
+    }
+
+    #[test]
+    fn what_a_paste_borrowed_goes_back_before_the_selection() {
+        let mut person = Person::in_a_field();
+        let before = person.has();
+        let (screen, pasting) = with_a_screen();
+        assert_eq!(person.pastes(&pasting), Ok(Landed::Read));
+        let selecting = pasting.clone();
+        let snip = thread::spawn(move || picture(selecting.snip()).is_none());
+        screen.waits_for_the_selection(1);
+        assert_eq!(person.has_back(), before);
+        assert_eq!(person.field(), "проба");
+        pasting.cancel_snip();
+        assert!(snip.join().unwrap());
     }
 }
