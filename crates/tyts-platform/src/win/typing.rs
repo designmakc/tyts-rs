@@ -5,42 +5,59 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_CAPITAL,
 };
+use windows::core::HRESULT;
 
-use super::hook::{EMPTY_KEY, input, send};
-use crate::{Stroke, TypeError, marks};
+use super::hook::{EMPTY_KEY, input, sent};
+use crate::typing::stopped;
+use crate::{NotPressed, Stroke, TypeError, marks};
 
-pub fn press(keys: &[Stroke]) -> Result<(), TypeError> {
-    if send(&inputs(keys)) {
-        return Ok(());
-    }
-    let error = windows::core::Error::from_thread().code();
-    Err(if error == E_ACCESSDENIED {
-        TypeError::NotAllowed
-    } else {
-        TypeError::System(error.0)
-    })
+pub fn press(keys: &[Stroke]) -> Result<(), NotPressed> {
+    go(keys, sent, || windows::core::Error::from_thread().code())
 }
 
-fn inputs(keys: &[Stroke]) -> Vec<INPUT> {
-    let mut inputs = vec![];
-    for key in keys {
-        match key {
-            Stroke::Key(vk) => inputs.extend(tap(*vk, marks::TYPED)),
-            Stroke::Text(text) => {
-                // Outside the BMP a character goes as two units, each a key of its own.
-                for unit in text.encode_utf16() {
-                    let up = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-                    inputs.push(input(0, unit, KEYEVENTF_UNICODE, marks::TYPED));
-                    inputs.push(input(0, unit, up, marks::TYPED));
-                }
-            }
-            Stroke::Again { vk, down } => inputs.push(half(*vk, *down, marks::AGAIN)),
-            Stroke::CapsLock => inputs.extend(tap(VK_CAPITAL.0, marks::TYPED)),
-        }
-    }
+/// `send` tells how many went, and `code` why no more did.
+fn go(
+    keys: &[Stroke],
+    mut send: impl FnMut(&[INPUT]) -> usize,
+    code: impl FnOnce() -> HRESULT,
+) -> Result<(), NotPressed> {
+    let of_each: Vec<Vec<INPUT>> = keys.iter().map(inputs_of).collect();
+    let mut inputs = of_each.concat();
     // A key let go types nothing, and leaves alone an accent or a character still being composed.
     inputs.push(input(EMPTY_KEY, 0, KEYEVENTF_KEYUP, marks::END));
-    inputs
+    let gone = send(&inputs);
+    if gone >= inputs.len() {
+        return Ok(());
+    }
+    let code = code(); // before anything else is asked of Windows
+    let events: Vec<usize> = of_each.iter().map(Vec::len).collect();
+    let (sent, is_down) = stopped(&events, gone);
+    if is_down {
+        send(&inputs[gone..=gone]); // when this does not go either, no more can be done
+    }
+    let why = if code == E_ACCESSDENIED {
+        TypeError::NotAllowed
+    } else {
+        TypeError::System(code.0)
+    };
+    Err(NotPressed { why, sent })
+}
+
+/// But for `Again`, each key is followed by its own way up.
+fn inputs_of(key: &Stroke) -> Vec<INPUT> {
+    match key {
+        Stroke::Key(vk) => tap(*vk, marks::TYPED).into(),
+        // Outside the BMP a character goes as two units, each a key of its own.
+        Stroke::Text(text) => text
+            .encode_utf16()
+            .flat_map(|unit| {
+                let up = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                [KEYEVENTF_UNICODE, up].map(|flags| input(0, unit, flags, marks::TYPED))
+            })
+            .collect(),
+        Stroke::Again { vk, down } => vec![half(*vk, *down, marks::AGAIN)],
+        Stroke::CapsLock => tap(VK_CAPITAL.0, marks::TYPED).into(),
+    }
 }
 
 pub fn tap(vk: u16, mark: u32) -> [INPUT; 2] {
@@ -88,15 +105,60 @@ mod tests {
     const UP: KEYBD_EVENT_FLAGS = KEYEVENTF_KEYUP;
     const DOWN: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
 
-    fn sent(keys: &[Stroke]) -> Vec<(u16, u16, KEYBD_EVENT_FLAGS, u32)> {
-        let read = |i: &INPUT| {
-            // SAFETY: made as keys by `input`.
-            let key = unsafe { i.Anonymous.ki };
-            (key.wVk.0, key.wScan, key.dwFlags, key.dwExtraInfo as u32)
+    type Key = (u16, u16, KEYBD_EVENT_FLAGS, u32);
+
+    fn read(i: &INPUT) -> Key {
+        // SAFETY: made as keys by `input`.
+        let key = unsafe { i.Anonymous.ki };
+        (key.wVk.0, key.wScan, key.dwFlags, key.dwExtraInfo as u32)
+    }
+
+    /// Pressed on a Windows that takes only `takes` of the first events: all it was sent, call by
+    /// call, and the answer.
+    fn stops(keys: &[Stroke], takes: usize) -> (Vec<Vec<Key>>, Result<(), NotPressed>) {
+        let mut calls: Vec<Vec<Key>> = vec![];
+        let send = |inputs: &[INPUT]| {
+            calls.push(inputs.iter().map(read).collect());
+            inputs.len().min(takes)
         };
-        let mut sent: Vec<_> = inputs(keys).iter().map(read).collect();
+        let done = go(keys, send, || HRESULT(5));
+        (calls, done)
+    }
+
+    fn sent(keys: &[Stroke]) -> Vec<Key> {
+        let (mut calls, done) = stops(keys, usize::MAX);
+        assert_eq!((calls.len(), done), (1, Ok(())));
+        let mut sent = calls.remove(0);
         assert_eq!(sent.pop(), Some((EMPTY_KEY, 0, UP, marks::END)));
         sent
+    }
+
+    #[test]
+    fn what_windows_did_not_take_is_told_and_no_key_of_ours_stays_down() {
+        let again = |vk, down| Stroke::Again { vk, down };
+        let keys = [
+            again(0xa2, true),
+            again(0x43, true),
+            again(0x43, false),
+            again(0xa2, false),
+            Stroke::Key(VK_BACK.0),
+            Stroke::Text("ab".into()),
+        ];
+        let not = |sent| {
+            let why = TypeError::System(5);
+            Err(NotPressed { why, sent })
+        };
+        // Ctrl is down and its other half is in the rest: that is for the caller.
+        for (takes, went) in [(0, 0), (1, 1), (2, 2), (6, 5), (8, 6), (10, 6)] {
+            let (calls, done) = stops(&keys, takes);
+            assert_eq!((calls.len(), done), (1, not(went)), "{takes} went");
+        }
+        for (takes, went) in [(5, 5), (7, 6), (9, 6)] {
+            let (calls, done) = stops(&keys, takes);
+            assert_eq!(done, not(went), "{takes} went");
+            assert_eq!(calls[1], [calls[0][takes]]);
+            assert!(calls[1][0].2.contains(UP));
+        }
     }
 
     #[test]

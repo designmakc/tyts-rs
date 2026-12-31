@@ -395,8 +395,13 @@ pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: u32) -> INPUT {
 
 /// Whether Windows took them all.
 pub fn send(inputs: &[INPUT]) -> bool {
+    sent(inputs) == inputs.len()
+}
+
+/// How many of the first ones Windows took.
+pub fn sent(inputs: &[INPUT]) -> usize {
     // SAFETY: a slice of INPUTs with the size of one.
-    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
 }
 
 /// An event may come out of turn, this much older than the last one at most.

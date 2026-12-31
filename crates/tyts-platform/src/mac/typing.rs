@@ -10,7 +10,7 @@ use objc2_core_graphics::{
 use super::access::access;
 use super::hook::MODIFIERS;
 use super::keycodes::mac_of;
-use crate::{Access, Permission, Stroke, TypeError, marks};
+use crate::{Access, NotPressed, Permission, Stroke, TypeError, marks};
 
 /// No key has this code. Not 127: the system keeps that one, and no hook hears it. A key let go
 /// types nothing, whatever it is, and leaves alone an accent or a character still being composed.
@@ -20,17 +20,33 @@ const NO_KEY: u16 = 52;
 const OF_THE_KEY: CGEventFlags =
     CGEventFlags(CGEventFlags::MaskNumericPad.0 | CGEventFlags::MaskSecondaryFn.0);
 
-pub fn press(keys: &[Stroke]) -> Result<(), TypeError> {
+pub fn press(keys: &[Stroke]) -> Result<(), NotPressed> {
     if access(Permission::Accessibility) != Access::Allowed {
-        return Err(TypeError::NotAllowed);
+        let why = TypeError::NotAllowed;
+        return Err(NotPressed { why, sent: 0 });
     }
     let held = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
     // All is ready before the first goes: a word erased is typed again.
+    let post = |event: &CGEvent| CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    go(steps(keys, held), keys.len(), post, turn_caps_lock)
+}
+
+/// `count`: of the strokes. The system does not say that it took an event.
+fn go(
+    steps: Option<Vec<Step>>,
+    count: usize,
+    mut post: impl FnMut(&CGEvent),
+    mut turn: impl FnMut() -> Result<(), i32>,
+) -> Result<(), NotPressed> {
+    let failed = |code, sent| {
+        let why = TypeError::System(code);
+        NotPressed { why, sent }
+    };
     let mut done = Ok(());
-    for step in steps(keys, held).ok_or(TypeError::System(0))? {
+    for step in steps.ok_or(failed(0, 0))? {
         match step {
-            Step::Event(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
-            Step::CapsLock => done = turn_caps_lock().map_err(TypeError::System),
+            Step::Event(event) => post(&event),
+            Step::CapsLock => done = done.and(turn().map_err(|code| failed(code, count))),
         }
     }
     done
@@ -315,6 +331,25 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["п", "п", "😀", "😀"]);
+    }
+
+    #[test]
+    fn a_caps_lock_that_does_not_turn_stops_nothing_and_is_told() {
+        let keys = [Stroke::CapsLock, Stroke::Key(0x08), Stroke::CapsLock];
+        let mut turns = vec![Ok(()), Err(7)];
+        let mut posted = 0;
+        let steps = steps(&keys, CGEventFlags(0));
+        let done = go(steps, 3, |_| posted += 1, || turns.pop().unwrap());
+        let why = TypeError::System(7);
+        assert_eq!(done, Err(NotPressed { why, sent: 3 }));
+        assert_eq!(posted, 3); // the key and the end
+    }
+
+    #[test]
+    fn with_an_event_the_system_does_not_make_nothing_goes() {
+        let done = go(None, 3, |_| panic!("posted"), || panic!("turned"));
+        let why = TypeError::System(0);
+        assert_eq!(done, Err(NotPressed { why, sent: 0 }));
     }
 
     #[test]

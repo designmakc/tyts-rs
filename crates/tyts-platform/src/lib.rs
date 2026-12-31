@@ -44,7 +44,7 @@ pub use play::Player;
 pub use screens::{Screen, float_over, screens};
 pub use snip::{Snip, SnipError};
 pub use space::free_space;
-pub use typing::{Stroke, TypeError, press};
+pub use typing::{NotPressed, Stroke, TypeError, press};
 pub use tyts_core::{Input, Verdict};
 
 /// Every key and click of the person, heard before the program in front gets it.
