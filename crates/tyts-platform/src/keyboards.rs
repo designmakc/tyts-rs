@@ -83,7 +83,10 @@ pub(crate) struct Latest<T> {
     setting: Mutex<()>,
 }
 
-impl<T: Clone> Latest<T> {
+/// The hook's thread reads: it must not go round for ever, whatever happens.
+const TRIES: usize = 100;
+
+impl<T: Clone + Default> Latest<T> {
     pub fn new(value: T) -> Latest<T> {
         Latest {
             places: [RwLock::new(value.clone()), RwLock::new(value)],
@@ -92,16 +95,24 @@ impl<T: Clone> Latest<T> {
         }
     }
 
+    /// The default, which stands for not known, when even many tries give nothing.
     pub fn get(&self) -> T {
-        loop {
-            // Taken only if two values were set since the look at `now`: then the other is the
-            // latest.
-            match self.places[self.now.load(Ordering::Acquire)].try_read() {
-                Ok(value) => return value.clone(),
-                Err(TryLockError::Poisoned(value)) => return value.into_inner().clone(),
-                Err(TryLockError::WouldBlock) => {}
-            }
-        }
+        // No value only if two were set since the look at `now`: then the other place has the
+        // latest. So the second try is already rare.
+        (0..TRIES)
+            .find_map(|_| self.get_at(self.now.load(Ordering::Acquire)))
+            .unwrap_or_default()
+    }
+
+    fn get_at(&self, place: usize) -> Option<T> {
+        let value = match self.places[place].try_read() {
+            Ok(value) => value,
+            Err(TryLockError::Poisoned(value)) => value.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        // Looked at while no one can write there: else it may be one that is not told of yet, and
+        // the next look would give the one before it.
+        (self.now.load(Ordering::Acquire) == place).then(|| value.clone())
     }
 
     /// As `set`, for the hook's thread: it does not wait, and the value is not kept while another
@@ -203,6 +214,22 @@ mod tests {
         assert_eq!(offered(&latest, latest.places[1].read().unwrap()), Some(1));
         let latest = Latest::new(1);
         assert_eq!(offered(&latest, ()), Some(2));
+    }
+
+    #[test]
+    fn a_value_not_told_of_yet_is_not_read() {
+        let latest = Latest::new(1);
+        latest.set(2); // to the place 1, after someone has looked where the latest was: at 0
+        *latest.places[0].write().unwrap() = 3; // and the one who sets is stopped here
+        assert_eq!(latest.get_at(0), None);
+        assert_eq!(latest.get(), 2);
+    }
+
+    #[test]
+    fn reading_ends_even_if_the_place_is_never_free() {
+        let latest = Latest::new(1);
+        let _held = latest.places[0].write().unwrap();
+        assert_eq!(latest.get(), 0);
     }
 
     #[test]

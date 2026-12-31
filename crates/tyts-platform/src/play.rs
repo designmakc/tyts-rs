@@ -475,19 +475,22 @@ mod tests {
 
     #[test]
     fn a_device_of_any_rate_plays_to_the_end_however_little_is_read_at_once() {
-        // Those of the devices there are, and two that take much more at once than is read ahead.
+        // Those of the devices there are, and two that take much more at once than is read ahead:
+        // these get more than all that their stock holds.
         let rates = [
             8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400,
             192_000, 47_995, 47_999,
         ];
         for rate in rates {
+            let count = if rate % 1000 > 990 { 40_000 } else { 12_000 };
             for most in [1, 1500, PORTION] {
                 let fake = open();
-                let player = fake.play(1, rate, by(most, vec![0.5; 12_000])).unwrap();
+                let player = fake.play(1, rate, by(most, vec![0.5; count])).unwrap();
                 let portion = rate / 100;
                 let heard = fake.hears(0, portion, |_| !player.is_finished());
                 let loud = heard.iter().filter(|x| **x > 0.4).count();
-                let whole = 12_000 * rate / RATE;
+                assert!(player.stock.state().room < count || count == 12_000);
+                let whole = count * rate / RATE;
                 let off = loud.abs_diff(whole);
                 assert!(off <= portion, "{rate} Hz by {most}: {loud}, not {whole}");
             }
