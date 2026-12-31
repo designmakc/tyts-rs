@@ -9,6 +9,7 @@ use tyts_core::Lang;
 use tyts_speech::{RATE, Speech, SpeechError, Word};
 
 use crate::echo::mute_echo;
+use crate::store::is_time;
 use crate::{Calls, Draft, Kind, Said, State, Track, TrackReader, meeting, solo};
 
 /// How much of a track is in memory at once, and how much is done again after a stop.
@@ -257,7 +258,7 @@ fn believed(draft: Option<Draft>, lengths: [usize; 2]) -> (Draft, [usize; 2]) {
         let place = Duration::try_from_secs_f64(draft.done[side]).ok();
         let place = place.map(samples).filter(|place| *place <= lengths[side]);
         let possible =
-            |w: &Said| 0.0 <= w.start && w.start <= w.end && w.start <= end && w.end.is_finite();
+            |w: &Said| 0.0 <= w.start && w.start <= w.end && w.start <= end && is_time(w.end);
         match place {
             Some(place) if draft.words[side].iter().all(possible) => done[side] = place,
             _ => draft.words[side].clear(),
@@ -698,6 +699,17 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_too_large_to_read_starts_over() {
+        let (good, made) = (long(), long());
+        good.go(|_| true).unwrap();
+        let file = made.calls.folder(&made.id).unwrap().join("draft.json");
+        let large = fs::File::create(file).unwrap();
+        large.set_len(crate::store::LARGEST + 1).unwrap();
+        assert_eq!(made.go(|_| true), DONE);
+        assert!(made.lines() == good.lines());
+    }
+
+    #[test]
     fn a_draft_that_cannot_be_true_is_not_believed() {
         for done in [-1.0, 1e300, 401.0] {
             let made = call(Kind::Call, Some(sound(5, &[(1, 1, 3)])), None);
@@ -766,6 +778,7 @@ mod tests {
             (nan, 1.0),
             (0.5, nan),
             (0.5, endless),
+            (0.5, 1e300),
             (-0.1, 1.0),
             (1.0, 0.5),
             (6.0, 7.0),

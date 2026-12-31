@@ -12,7 +12,7 @@
 //! Only these files are ever changed or deleted, and never through a link in the place of a folder.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tyts_core::{Earlier, LoadProblem, load_fields, read_fields, write_whole};
+use tyts_speech::RATE;
 
 use crate::recorder::TO_GO_ON;
 use crate::track::{is_plain, shrunk};
@@ -43,6 +44,11 @@ const AROUND: (usize, usize) = (4, 7);
 /// Windows whatever looks for viruses may keep a file to itself for a moment. A new recording begins only after it.
 const PATIENCE: Duration = Duration::from_secs(1);
 const TRY: Duration = Duration::from_millis(50);
+/// The most a `call.json` takes: it holds a title and a few names.
+const CALL_LARGEST: u64 = 1 << 20;
+/// The most the text, the words so far and the notes take, each: two people who both speak for 8 hours without a stop
+/// are 20 MB of words.
+pub(crate) const LARGEST: u64 = 64 << 20;
 
 /// A side of the call: I am on the microphone, the others come out of the computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +204,8 @@ impl Calls {
     pub fn change(&self, id: &str, how: impl FnOnce(&mut Call)) -> io::Result<Call> {
         let _changing = self.lock();
         let folder = self.folder(id)?;
+        // One that is too large is no damaged one: it stays where it is.
+        read(&folder.join(CALL), CALL_LARGEST)?;
         let (fields, problem) = load_fields(&folder.join(CALL), Earlier::Kept);
         if let Some(LoadProblem::Unreadable(e)) = problem {
             return Err(e);
@@ -244,12 +252,21 @@ impl Calls {
 
     /// Who said what; nothing when it is not transcribed yet.
     pub fn lines(&self, id: &str) -> io::Result<Vec<Line>> {
-        let bytes = read(&self.folder(id)?.join(TEXT))?;
+        let Some(bytes) = read(&self.folder(id)?.join(TEXT), LARGEST)? else {
+            return Ok(Vec::new());
+        };
         // What serde says may quote the text.
-        let broken = |_| io::ErrorKind::InvalidData.into();
-        bytes.map_or(Ok(Vec::new()), |b| {
-            serde_json::from_slice(&b).map_err(broken)
-        })
+        let broken = |_| io::Error::from(io::ErrorKind::InvalidData);
+        let mut lines: Vec<Line> = serde_json::from_slice(&bytes).map_err(broken)?;
+        for line in &mut lines {
+            if !is_time(line.start) {
+                line.start = 0.0;
+            }
+            if !is_time(line.end) || line.end < line.start {
+                line.end = line.start;
+            }
+        }
+        Ok(lines)
     }
 
     pub fn save_lines(&self, id: &str, lines: &[Line]) -> io::Result<()> {
@@ -257,7 +274,7 @@ impl Calls {
     }
 
     pub fn notes(&self, id: &str) -> io::Result<String> {
-        let bytes = read(&self.folder(id)?.join(NOTES))?.unwrap_or_default();
+        let bytes = read(&self.folder(id)?.join(NOTES), LARGEST)?.unwrap_or_default();
         String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
@@ -265,9 +282,13 @@ impl Calls {
         self.put(id, NOTES, notes.as_bytes())
     }
 
-    /// The words so far; None when transcribing is to start over, also when the file is damaged.
+    /// The words so far; None when transcribing is to start over, also when the file is damaged
+    /// or too large.
     pub fn draft(&self, id: &str) -> io::Result<Option<Draft>> {
-        let bytes = read(&self.folder(id)?.join(DRAFT))?;
+        let bytes = match read(&self.folder(id)?.join(DRAFT), LARGEST) {
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => None,
+            bytes => bytes?,
+        };
         Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()))
     }
 
@@ -364,7 +385,9 @@ impl Calls {
         let until = Instant::now() + patience;
         // One that cannot be read is `Failed` in the list, though it may have been recorded.
         for id in self.numbers() {
-            let _ = patiently(until, || fs::read(self.folder.join(&id).join(CALL)));
+            let _ = patiently(until, || {
+                read(&self.folder.join(&id).join(CALL), CALL_LARGEST)
+            });
         }
         let mut waiting = Vec::new();
         for call in self.list() {
@@ -412,6 +435,7 @@ impl Calls {
     }
 
     fn put(&self, id: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+        fits(bytes, LARGEST)?;
         // Not while the call is being deleted: its folder would come back.
         let _changing = self.lock();
         write_whole(&self.folder(id)?.join(name), bytes)
@@ -435,7 +459,7 @@ impl Calls {
     /// None for a folder without a file of a call in it.
     fn look(&self, id: &str) -> Option<Call> {
         let folder = self.folder.join(id);
-        match read_fields(&folder.join(CALL)) {
+        match fields_of(&folder) {
             Some(fields) => Some(call_of(id, &fields)),
             None if own_files(&folder).is_ok_and(|files| files.is_empty()) => None,
             None => Some(call_of(id, &Map::new())),
@@ -444,7 +468,7 @@ impl Calls {
 
     fn not_newer(&self, id: &str) -> io::Result<PathBuf> {
         let folder = self.folder(id)?;
-        if read_fields(&folder.join(CALL)).is_some_and(|fields| is_newer(&fields)) {
+        if fields_of(&folder).is_some_and(|fields| is_newer(&fields)) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(folder)
@@ -464,8 +488,11 @@ fn patiently<T>(until: Instant, mut work: impl FnMut() -> io::Result<T>) -> io::
 /// Whether the file may well be good and only cannot be had now. Windows has several errors for it, and not all of them
 /// have a name here: so by what it is not.
 fn is_taken(e: &io::Error) -> bool {
-    use io::ErrorKind::{InvalidData, InvalidInput, NotADirectory, NotFound, Unsupported};
+    use io::ErrorKind::{
+        FileTooLarge, InvalidData, InvalidInput, NotADirectory, NotFound, Unsupported,
+    };
     let lasting = [
+        FileTooLarge,
         InvalidData,
         InvalidInput,
         NotADirectory,
@@ -545,7 +572,9 @@ fn call_of(id: &str, fields: &Map<String, Value>) -> Call {
         title: take(fields, "title").unwrap_or_default(),
         app: take(fields, "app").unwrap_or_default(),
         created: take(fields, "created").unwrap_or_else(|| began(id)),
-        seconds: take(fields, "seconds").unwrap_or_default(),
+        seconds: take(fields, "seconds")
+            .filter(|s| is_time(*s))
+            .unwrap_or_default(),
         state: take(fields, "state")
             .filter(|_| !is_newer(fields))
             .unwrap_or(State::Failed),
@@ -568,20 +597,50 @@ fn write_call(folder: &Path, call: &Call, mut fields: Map<String, Value>) -> io:
     if let Value::Object(own) = serde_json::to_value(call)? {
         fields.extend(own);
     }
-    write_whole(&folder.join(CALL), &json(&fields)?)
+    let bytes = json(&fields)?;
+    fits(&bytes, CALL_LARGEST)?;
+    write_whole(&folder.join(CALL), &bytes)
+}
+
+/// Whether so many seconds may be of a call: no track holds more.
+pub(crate) fn is_time(seconds: f64) -> bool {
+    (0.0..=f64::from(u32::MAX) / f64::from(RATE)).contains(&seconds)
+}
+
+/// What would not be read again is not written.
+fn fits(bytes: &[u8], largest: u64) -> io::Result<()> {
+    if bytes.len() as u64 > largest {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(())
+}
+
+/// What the call is; None also when that cannot be read.
+fn fields_of(folder: &Path) -> Option<Map<String, Value>> {
+    let file = folder.join(CALL);
+    read(&file, CALL_LARGEST).ok()??;
+    read_fields(&file)
 }
 
 fn json(value: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
 }
 
-/// None when there is no such file.
-fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(file) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+/// None when there is no such file. One with more than `largest` is an error, and so is what is no file at all: a
+/// pipe or a device may give no end.
+fn read(file: &Path, largest: u64) -> io::Result<Option<Vec<u8>>> {
+    match fs::metadata(file) {
+        Ok(there) if !there.is_file() => return Err(io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
+    let mut bytes = Vec::new();
+    // It may have grown since.
+    let file = fs::File::open(file)?;
+    file.take(largest + 1).read_to_end(&mut bytes)?;
+    fits(&bytes, largest)?;
+    Ok(Some(bytes))
 }
 
 /// The words of a text as they are looked for.
@@ -972,6 +1031,126 @@ mod tests {
                 && call.state == State::Done
         );
         assert!(call.names == [None, None]);
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_is_none() {
+        let (_dir, calls) = library();
+        let id = calls.create(Kind::Call, "a", None).unwrap().id;
+        for (seconds, read) in [
+            ("-1", 0.0),
+            ("-1e300", 0.0),
+            ("1e300", 0.0),
+            ("268436", 0.0),
+            ("0", 0.0),
+            ("133200.5", 133_200.5),
+        ] {
+            let json = format!(r#"{{"title":"T","seconds":{seconds},"state":"done"}}"#);
+            put(&calls, &id, &json);
+            let call = calls.list().remove(0);
+            assert_eq!(call.seconds, read, "{seconds}");
+            assert!(call.title == "T" && call.state == State::Done, "{seconds}");
+        }
+        for (start, end, read) in [
+            ("-2", "3", (0.0, 3.0)),
+            ("1e300", "3", (0.0, 3.0)),
+            ("2", "1e300", (2.0, 2.0)),
+            ("2", "-1", (2.0, 2.0)),
+            ("2", "1", (2.0, 2.0)),
+            ("2", "3.5", (2.0, 3.5)),
+        ] {
+            let json =
+                format!(r#"[{{"who":"computer","start":{start},"end":{end},"text":"words"}}]"#);
+            fs::write(calls.folder(&id).unwrap().join(TEXT), json).unwrap();
+            let line = calls.lines(&id).unwrap().remove(0);
+            assert_eq!((line.start, line.end), read, "{start} {end}");
+            assert!(line.text == "words");
+        }
+    }
+
+    #[test]
+    fn a_file_too_large_is_an_error_and_stays_and_the_other_calls_do_not_mind() {
+        let (dir, calls) = library();
+        let (id, other) = (killed(&calls), killed(&calls));
+        let folder = calls.folder(&id).unwrap();
+        let too_large = Some(io::ErrorKind::FileTooLarge);
+        for name in [TEXT, NOTES, DRAFT] {
+            let file = fs::File::create(folder.join(name)).unwrap();
+            file.set_len(LARGEST + 1).unwrap();
+        }
+        assert_eq!(calls.lines(&id).err().map(|e| e.kind()), too_large);
+        assert_eq!(calls.notes(&id).err().map(|e| e.kind()), too_large);
+        // Nothing of the person's: it only starts over.
+        assert!(calls.draft(&id).unwrap().is_none());
+        assert_eq!(calls.find("t").len(), 2);
+        for name in [TEXT, NOTES, DRAFT] {
+            let length = fs::metadata(folder.join(name)).unwrap().len();
+            assert_eq!(length, LARGEST + 1, "{name}");
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+        // A good one, but for its size.
+        let mut json = fs::read(folder.join(CALL)).unwrap();
+        json.resize(CALL_LARGEST as usize + 1, b' ');
+        fs::write(folder.join(CALL), &json).unwrap();
+        let before = held(&folder);
+        let change = calls.change(&id, |call| call.title = "other".into());
+        assert_eq!(change.err().map(|e| e.kind()), too_large);
+        let at = Instant::now();
+        assert_eq!(calls.recover_in(Duration::from_secs(60)), [other.as_str()]);
+        assert!(at.elapsed() < Duration::from_secs(60), "it was waited for");
+        let there = calls.list().into_iter().find(|call| call.id == id).unwrap();
+        assert!(there.state == State::Failed);
+        assert_eq!(calls.list().len(), 2);
+        assert!(held(&folder) == before);
+        // The person may still delete it.
+        calls.remove(&id).unwrap();
+        assert!(!dir.path().join("calls").join(&id).exists());
+    }
+
+    #[test]
+    fn a_file_as_large_as_may_be_is_read_and_nothing_larger_is_written() {
+        let (_dir, calls) = library();
+        let id = calls.create(Kind::Call, "t", None).unwrap().id;
+        let file = calls.folder(&id).unwrap().join(CALL);
+        let mut json = fs::read(&file).unwrap();
+        json.resize(CALL_LARGEST as usize, b' ');
+        fs::write(&file, &json).unwrap();
+        assert!(calls.list().remove(0).title == "t");
+        let too_large = Some(io::ErrorKind::FileTooLarge);
+        let long = "a".repeat(CALL_LARGEST as usize);
+        let change = calls.change(&id, |call| call.title = long);
+        assert_eq!(change.err().map(|e| e.kind()), too_large);
+        assert!(calls.list().remove(0).title == "t");
+
+        calls.save_notes(&id, "before").unwrap();
+        let mut notes = "a".repeat(LARGEST as usize);
+        calls.save_notes(&id, &notes).unwrap();
+        assert_eq!(calls.notes(&id).unwrap().len(), notes.len());
+        notes.push('a');
+        let save = calls.save_notes(&id, &notes);
+        assert_eq!(save.err().map(|e| e.kind()), too_large);
+        assert_eq!(calls.notes(&id).unwrap().len() as u64, LARGEST);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_file_is_not_read() {
+        let (_dir, calls) = library();
+        let id = calls.create(Kind::Call, "t", None).unwrap().id;
+        let folder = calls.folder(&id).unwrap();
+        for name in [TEXT, NOTES, DRAFT] {
+            std::os::unix::fs::symlink("/dev/null", folder.join(name)).unwrap();
+        }
+        let no_file = Some(io::ErrorKind::InvalidInput);
+        assert_eq!(calls.lines(&id).err().map(|e| e.kind()), no_file);
+        assert_eq!(calls.notes(&id).err().map(|e| e.kind()), no_file);
+        assert_eq!(calls.draft(&id).err().map(|e| e.kind()), no_file);
+        fs::remove_file(folder.join(CALL)).unwrap();
+        std::os::unix::fs::symlink("/dev/null", folder.join(CALL)).unwrap();
+        let change = calls.change(&id, |_| {});
+        assert_eq!(change.err().map(|e| e.kind()), no_file);
+        assert!(calls.list().remove(0).state == State::Failed);
+        assert!(!folder.join("call.json.broken").exists());
     }
 
     #[test]

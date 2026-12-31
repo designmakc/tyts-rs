@@ -52,6 +52,8 @@ struct Bench {
     free: Arc<AtomicU64>,
     late: Sender<()>,
     zero: Instant,
+    /// The sides that open at once.
+    well: Vec<Track>,
 }
 
 fn bench(opens: [Opens; 2]) -> Bench {
@@ -111,7 +113,13 @@ fn bench_of(kind: Kind, opens: [Opens; 2], free: u64, spoil: impl FnOnce(&TempDi
             let _ = sender.send((number, what));
         },
     );
+    let sides = match kind {
+        Kind::Note => &SIDES[..1],
+        _ => &SIDES,
+    };
+    let well = |track: &Track| matches!(opens[*track as usize], Opens::Well);
     Bench {
+        well: sides.iter().copied().filter(well).collect(),
         _dir: dir,
         calls,
         zero: recorder.zero,
@@ -131,11 +139,17 @@ impl Bench {
         what
     }
 
+    /// It begins with the first side that is open: here all are that open at once.
     fn began(&self) -> String {
-        match self.next() {
+        let id = match self.next() {
             Recorded::Began { id } => id,
             other => panic!("{other:?}"),
+        };
+        for track in &self.well {
+            let file = self.calls.track(&id, *track).unwrap();
+            wait_until("it is recorded", || file.exists());
         }
+        id
     }
 
     fn ended(&self) -> Ended {
@@ -154,6 +168,20 @@ impl Bench {
             samples: vec![loud; ms * 16],
         };
         line.expect("not open").send((sound, None)).unwrap();
+    }
+
+    /// The thread takes the sound and waits: what is said and ordered now, it finds together. Until this is dropped
+    /// or sent into.
+    fn hold(&self) -> Sender<()> {
+        let ((come, came), (let_go, go)) = (channel(), channel());
+        let line = self.lines.lock().unwrap()[0].clone().unwrap();
+        let nothing = Sound::Heard {
+            at: self.zero,
+            samples: vec![],
+        };
+        line.send((nothing, Some(Held(come, go)))).unwrap();
+        came.recv_timeout(SOON).unwrap();
+        let_go
     }
 
     fn order(&self, order: Order) {
@@ -325,11 +353,14 @@ fn nothing_said_after_the_stop_is_recorded() {
     let b = bench(BOTH);
     let id = b.began();
     // It comes before the thread hears of the stop, but was said after it.
+    let held = b.hold();
     for track in SIDES {
         b.say(track, 1000, 100, 0.5);
         b.say(track, 1100, 100, 0.7);
     }
-    assert_eq!(b.stop(1100), saved(&id, Why::Asked));
+    b.order(Order::Stop(b.at(1100)));
+    drop(held);
+    assert_eq!(b.ended(), saved(&id, Why::Asked));
     for track in SIDES {
         let heard = b.heard(&id, track);
         assert_eq!(loud(&heard, 0.5).1, heard.len().min(110));
@@ -341,11 +372,13 @@ fn nothing_said_after_the_stop_is_recorded() {
 fn nothing_said_in_a_pause_is_recorded_whenever_it_comes() {
     let b = bench(BOTH);
     let id = b.began();
+    let held = b.hold();
     for track in SIDES {
         b.say(track, 1000, 100, 0.5);
         b.say(track, 1100, 100, 0.7);
     }
     b.order(Order::Pause(b.at(1100)));
+    drop(held);
     b.settle();
     // All of these at once, and a portion that spans the pause, its start and its end.
     b.order(Order::Resume(b.at(2000)));
