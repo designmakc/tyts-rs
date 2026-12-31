@@ -1,7 +1,7 @@
 //! The sound of a call: the microphone, or all that the computer plays, as long as it is wanted.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Data, DeviceId, ErrorKind, FromSample, InputCallbackInfo, SampleFormat};
 
-use crate::microphone::trouble;
+use crate::keep::{Device, End, Fails, Kept, PACE, Pace, keep};
 use crate::rate::{RATE, To16k};
 use crate::{Access, MicError, Permission, access, sys};
 
@@ -35,7 +35,7 @@ pub enum Sound {
 /// When the system's default device changes, it goes on with the new one.
 pub struct Listener {
     closed: Arc<AtomicBool>,
-    tell: Sender<Event>,
+    _device: Kept,
 }
 
 impl Listener {
@@ -47,11 +47,6 @@ impl Listener {
     /// allowed the computer's sound to be recorded: it asks the first time. While nothing is
     /// played, both systems may give nothing at all.
     pub fn start(source: Source, to: SyncSender<Sound>) -> Result<Listener, MicError> {
-        const PACE: Pace = Pace {
-            look: Duration::from_secs(1),
-            patience: Duration::from_secs(5),
-            again: Duration::from_millis(100),
-        };
         let host = cpal::default_host;
         match source {
             Source::Microphone => {
@@ -91,7 +86,6 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.tell.send(Event::Close); // it has ended already
     }
 }
 
@@ -134,35 +128,6 @@ fn hearing(
     Ok(stream)
 }
 
-struct Pace {
-    /// How often the default device is looked at.
-    look: Duration,
-    /// How long a device may take to open, all tries together.
-    patience: Duration,
-    /// The pause between the tries.
-    again: Duration,
-}
-
-struct Device<O, D> {
-    /// Gives what keeps the device open.
-    open: O,
-    /// Which device is the system's default one now. It may hang, as the opening may.
-    default: D,
-    /// It gives sound all the time, so when it does not, it hangs.
-    never_quiet: bool,
-}
-
-/// The numbers are of the openings.
-enum Event {
-    /// With the default device just before it.
-    Opened(u32, Option<DeviceId>),
-    Failed(u32, ErrorKind),
-    /// The default device, asked while that opening was the last.
-    Default(u32, Option<DeviceId>),
-    /// The listener is dropped.
-    Close,
-}
-
 fn listen<S, O, D>(
     device: Device<O, D>,
     pace: Pace,
@@ -173,213 +138,23 @@ where
     O: Fn(&Ears) -> Result<S, ErrorKind> + Send + Sync + 'static,
     D: Fn() -> Option<DeviceId> + Send + Sync + 'static,
 {
-    let (tell, events) = channel();
-    let device = Arc::new(device);
-    let (ask, asked) = channel();
-    let (asks, answer) = (Arc::clone(&device), tell.clone());
-    // It has nothing of the sound: when the system hangs, only this thread stays with it.
-    thread::Builder::new()
-        .name("tyts-default".into())
-        .spawn(move || {
-            for number in asked {
-                let _ = answer.send(Event::Default(number, (asks.default)())); // no one listens
-            }
-        })
-        .map_err(|_| trouble(ErrorKind::ResourceExhausted))?;
     let closed = Arc::new(AtomicBool::new(false));
-    let mut keeper = Keeper {
-        device,
-        ask,
-        asked: None,
-        pace,
+    let wanted = Wanted {
         to,
         closed: Arc::clone(&closed),
-        tell: tell.clone(),
-        events,
-        number: 0,
     };
-    let listener = Listener { closed, tell };
-    let (started, starts) = channel();
-    thread::Builder::new()
-        .name("tyts-listen".into())
-        .spawn(move || match keeper.opened(true) {
-            Ok(open) => {
-                let _ = started.send(Ok(())); // then its listener is dropped, and `Close` came
-                keeper.keep(open);
-            }
-            Err(why) => {
-                let _ = started.send(Err(why));
-            }
-        })
-        .map_err(|_| trouble(ErrorKind::ResourceExhausted))?;
-    let late = || Err(Some(too_late()));
-    match starts.recv().unwrap_or_else(|_| late()) {
-        Ok(()) => Ok(listener),
-        Err(why) => Err(why.unwrap_or_else(too_late)),
-    }
+    let device = keep::<Ears, S, O, D>(device, pace, wanted)?;
+    Ok(Listener {
+        closed,
+        _device: device,
+    })
 }
 
-fn too_late() -> MicError {
-    MicError::System("The device did not open in time.".into())
-}
-
-/// Keeps a device open for the listener, on a thread of its own.
-struct Keeper<O, D> {
-    device: Arc<Device<O, D>>,
-    /// Asks for the default device.
-    ask: Sender<u32>,
-    /// Since when there is no answer. Nothing more is asked until it comes.
-    asked: Option<Instant>,
-    pace: Pace,
+/// Who listens.
+struct Wanted {
     to: SyncSender<Sound>,
+    /// The listener is dropped.
     closed: Arc<AtomicBool>,
-    tell: Sender<Event>,
-    events: Receiver<Event>,
-    number: u32,
-}
-
-/// A device that is open. Dropped, it is no longer listened to, and closed when it will.
-struct Open {
-    ears: Ears,
-    /// Gone, it tells the device's thread to close the device.
-    _wanted: Sender<()>,
-    /// The default device when it was opened.
-    id: Option<DeviceId>,
-    since: Instant,
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        self.ears.close();
-    }
-}
-
-impl<S, O, D> Keeper<O, D>
-where
-    S: 'static,
-    O: Fn(&Ears) -> Result<S, ErrorKind> + Send + Sync + 'static,
-    D: Fn() -> Option<DeviceId> + Send + Sync + 'static,
-{
-    /// Opens the default device, in as many tries as there is time for. At the start only a
-    /// device that changed meanwhile is tried again. The error is `None` when it was dropped.
-    fn opened(&mut self, at_start: bool) -> Result<Open, Option<MicError>> {
-        let by = Instant::now() + self.pace.patience;
-        loop {
-            let mut open = self.begin().map_err(|kind| Some(trouble(kind)))?;
-            let kind = loop {
-                let left = by.saturating_duration_since(Instant::now());
-                match self.events.recv_timeout(left) {
-                    Ok(Event::Opened(number, id)) if number == self.number => {
-                        open.id = id;
-                        return Ok(open);
-                    }
-                    Ok(Event::Failed(number, kind)) if number == self.number => break kind,
-                    Ok(Event::Default(..)) => self.asked = None, // of a device that is closed
-                    Ok(Event::Close) => return Err(None),
-                    Ok(_) => {} // of a device that is closed
-                    Err(_) => return Err(Some(too_late())),
-                }
-            };
-            drop(open);
-            let changed = kind == ErrorKind::StreamInvalidated;
-            if (at_start && !changed) || Instant::now() + self.pace.again >= by {
-                return Err(Some(trouble(kind)));
-            }
-            thread::sleep(self.pace.again);
-        }
-    }
-
-    /// Has the device opened on a thread of its own, where it is also closed: the system may hang
-    /// at both.
-    fn begin(&mut self) -> Result<Open, ErrorKind> {
-        self.number += 1;
-        let (wanted, wants) = channel::<()>();
-        let ears = Ears {
-            line: Arc::new(Mutex::new(Line {
-                pipe: None,
-                to: Some(self.to.clone()),
-            })),
-            closed: Arc::clone(&self.closed),
-            tell: self.tell.clone(),
-            number: self.number,
-        };
-        let (device, line) = (Arc::clone(&self.device), ears.clone());
-        thread::Builder::new()
-            .name("tyts-sound".into())
-            .spawn(move || {
-                // Asked before: a change meanwhile is seen at the next look.
-                let id = (device.default)();
-                if line.line().to.is_none() {
-                    return; // given up meanwhile
-                }
-                match (device.open)(&line) {
-                    Ok(_stream) => {
-                        let _ = line.tell.send(Event::Opened(line.number, id)); // no one waits
-                        let _ = wants.recv(); // until it is not wanted
-                    }
-                    Err(kind) => line.fail(kind),
-                }
-            })
-            .map_err(|_| ErrorKind::ResourceExhausted)?;
-        Ok(Open {
-            ears,
-            _wanted: wanted,
-            id: None, // it comes with `Opened`
-            since: Instant::now(),
-        })
-    }
-
-    fn keep(&mut self, mut open: Open) {
-        loop {
-            let works = match self.events.recv_timeout(self.pace.look) {
-                Ok(Event::Close) => return,
-                Ok(Event::Failed(number, _)) => number != self.number,
-                Ok(Event::Opened(..)) => true,
-                Ok(Event::Default(number, id)) => {
-                    self.asked = None;
-                    number != self.number || id == open.id
-                }
-                Err(_) => {
-                    let now = Instant::now();
-                    let last = open.ears.idle(now).unwrap_or(open.since);
-                    let long = |since| now.saturating_duration_since(since) >= self.pace.patience;
-                    // The system hangs, and would at an opening too. But sound that still comes
-                    // is not to be cut off.
-                    match self.asked {
-                        Some(since) if long(since) && long(last) => {
-                            drop(open);
-                            return self.lost();
-                        }
-                        Some(_) => true,
-                        None => {
-                            if self.ask.send(self.number).is_ok() {
-                                self.asked = Some(now);
-                            }
-                            !(self.device.never_quiet && long(last))
-                        }
-                    }
-                }
-            };
-            if works {
-                continue;
-            }
-            drop(open);
-            open = match self.opened(false) {
-                Ok(open) => open,
-                Err(None) => return,
-                Err(Some(_)) => return self.lost(),
-            };
-        }
-    }
-
-    /// This is told however long the channel is full.
-    fn lost(&self) {
-        while !self.closed.load(Ordering::SeqCst)
-            && matches!(self.to.try_send(Sound::Lost), Err(TrySendError::Full(_)))
-        {
-            thread::sleep(self.pace.again);
-        }
-    }
 }
 
 /// What the device speaks into.
@@ -388,8 +163,7 @@ struct Ears {
     line: Arc<Mutex<Line>>,
     /// The listener is dropped.
     closed: Arc<AtomicBool>,
-    tell: Sender<Event>,
-    number: u32,
+    fails: Fails,
 }
 
 /// Empty once another device is listened to, or none: a device that hangs must not keep the
@@ -428,13 +202,26 @@ impl Ears {
     }
 
     fn fail(&self, kind: ErrorKind) {
-        // A hitch, a wish for a faster thread and a new route: the sound goes on.
-        if !matches!(
-            kind,
-            ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
-        ) {
-            let _ = self.tell.send(Event::Failed(self.number, kind)); // no one listens any more
+        self.fails.fail(kind);
+    }
+}
+
+impl End for Ears {
+    type Shared = Wanted;
+
+    fn new(shared: &Wanted, fails: Fails) -> Ears {
+        Ears {
+            line: Arc::new(Mutex::new(Line {
+                pipe: None,
+                to: Some(shared.to.clone()),
+            })),
+            closed: Arc::clone(&shared.closed),
+            fails,
         }
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.line().to.is_some()
     }
 
     /// When the device last spoke.
@@ -450,6 +237,15 @@ impl Ears {
             && !self.closed.load(Ordering::SeqCst)
         {
             pipe.end();
+        }
+    }
+
+    /// This is told however long the channel is full.
+    fn lost(shared: &Wanted, pace: &Pace) {
+        while !shared.closed.load(Ordering::SeqCst)
+            && matches!(shared.to.try_send(Sound::Lost), Err(TrySendError::Full(_)))
+        {
+            thread::sleep(pace.again);
         }
     }
 }
@@ -636,7 +432,7 @@ mod tests {
     use std::f32::consts::TAU;
     use std::sync::Condvar;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 
     use super::*;
 
