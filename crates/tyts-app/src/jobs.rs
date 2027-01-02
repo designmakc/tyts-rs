@@ -243,6 +243,7 @@ impl App {
     }
 
     pub fn quit_no_more(&mut self) {
+        self.general.updates.stay();
         self.jobs.quits = Quits::No;
         self.jobs.agreed = None;
         self.update();
@@ -467,6 +468,52 @@ mod tests {
     use crate::{CallWish, GeneralView, GeneralWish, LayoutWish, TranslateWish, callpanel, worker};
 
     const WAIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn switching_off_checks_survives_a_restart_and_manual_checks_do_not_overlap() {
+        let mut tyts = Tyts::new();
+        tyts.app
+            .general_asked(GeneralWish::AutoUpdates, String::new());
+        let settings = Settings::load(&tyts.dir.path().join("settings.json")).0;
+        assert!(!settings.auto_updates);
+        tyts.app.check_updates(true);
+        assert!(tyts.jobs.borrow().is_empty());
+        for _ in 0..2 {
+            tyts.app
+                .general_asked(GeneralWish::CheckUpdates, String::new());
+        }
+        assert_eq!(tyts.jobs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_update_must_not_interrupt_a_phrase_or_unsaved_settings() {
+        let mut tyts = Tyts::new();
+        tyts.settle();
+        assert!(tyts.app.can_restart());
+        tyts.app.state.save_failed = true;
+        assert!(!tyts.app.can_restart());
+        crate::updates::tests::ready(&mut tyts.app.general.updates);
+        tyts.app.install_update();
+        assert_eq!(tyts.app.jobs.quits, Quits::No);
+        tyts.app.state.save_failed = false;
+        tyts.app.state.dictation.pressed(1);
+        assert!(!tyts.app.can_restart());
+        tyts.app.install_update();
+        assert_eq!(tyts.app.jobs.quits, Quits::No);
+        assert!(tyts.app.pending_update().is_none());
+    }
+
+    #[test]
+    fn only_an_agreed_restart_hands_the_package_to_the_installer() {
+        let mut tyts = Tyts::new();
+        tyts.settle();
+        crate::updates::tests::ready(&mut tyts.app.general.updates);
+        tyts.app.install_update();
+        tyts.settle();
+        assert_eq!(tyts.app.jobs.quits, Quits::Now);
+        assert!(tyts.app.pending_update().is_some());
+        assert!(tyts.app.pending_update().is_none());
+    }
 
     /// A whole Tyts but for the hook, the tray and the microphone; the test does its jobs.
     struct Tyts {

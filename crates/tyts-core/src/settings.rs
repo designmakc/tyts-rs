@@ -40,6 +40,8 @@ pub struct Settings {
     /// The codes of every language the person uses, their own included.
     pub languages: Vec<String>,
     pub theme: Theme,
+    /// Check GitHub for a stable release. Installation always needs a separate yes.
+    pub auto_updates: bool,
     /// The key that opens the window, as `Hotkey::parse` reads it; empty for none.
     pub window_key: String,
     /// The key that pauses Tyts and resumes it; empty for none.
@@ -109,6 +111,7 @@ impl Default for Settings {
             native: "uk".into(),
             languages: ["en", "ru", "uk"].map(String::from).into(),
             theme: Theme::System,
+            auto_updates: true,
             window_key: String::new(),
             pause_key: String::new(),
             dictate_key: String::new(),
@@ -179,6 +182,7 @@ impl Settings {
                 .filter(|l| !l.is_empty())
                 .unwrap_or(usual.languages),
             theme: take(&mut fields, "theme").unwrap_or(usual.theme),
+            auto_updates: take(&mut fields, "autoUpdates").unwrap_or(usual.auto_updates),
             window_key: key(take(&mut fields, "windowKey")),
             pause_key: key(take(&mut fields, "pauseKey")),
             dictate_key: key(take(&mut fields, "dictateKey")),
@@ -320,6 +324,15 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn automatic_updates_can_be_switched_off_and_old_settings_still_check() {
+        assert!(loaded("{}").auto_updates);
+        assert!(loaded(r#"{"autoUpdates":"no"}"#).auto_updates);
+        let settings = loaded(r#"{"autoUpdates":false}"#);
+        assert!(!settings.auto_updates);
+        assert_eq!(loaded(&serde_json::to_string(&settings).unwrap()), settings);
     }
 
     #[test]

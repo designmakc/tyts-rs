@@ -147,6 +147,10 @@ pub struct Translating {
 }
 
 impl Translating {
+    pub fn busy_for_update(&self) -> bool {
+        self.job.is_some() || !self.queue.is_empty()
+    }
+
     /// `guess`: the language of a text and the one to translate it into, as the card's.
     pub fn new(card: Card, guess: impl Fn(&str) -> (String, String) + 'static) -> Translating {
         Translating {
