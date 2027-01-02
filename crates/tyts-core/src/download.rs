@@ -23,6 +23,25 @@ pub struct Pinned {
     pub sha256: String,
 }
 
+impl Pinned {
+    /// Check again when a package may have waited on disk before a restart.
+    pub fn matches(&self, file: &mut File) -> io::Result<bool> {
+        if file.metadata()?.len() != self.size {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let mut bytes = vec![0; 64 * 1024];
+        let mut reader = file.take(self.size.saturating_add(1));
+        loop {
+            let n = reader.read(&mut bytes)?;
+            if n == 0 {
+                return Ok(reader.limit() == 1 && hex(&hash.finalize()) == self.sha256);
+            }
+            hash.update(&bytes[..n]);
+        }
+    }
+}
+
 /// Why a file did not come. Never holds its address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadError {
@@ -80,25 +99,35 @@ fn fetch_within(
     stall: Duration,
     progress: impl FnMut(u64) -> bool,
 ) -> Result<(), DownloadError> {
+    let answer = agent(&file.url, stall)
+        .get(&file.url)
+        .call()
+        .map_err(request_error)?;
+    put_whole(file, answer.into_body().into_reader(), target, progress)
+}
+
+pub(crate) fn request_error(e: ureq::Error) -> DownloadError {
+    match e {
+        ureq::Error::StatusCode(status) => DownloadError::Refused(status),
+        _ => DownloadError::Offline,
+    }
+}
+
+pub(crate) fn agent(url: &str, stall: Duration) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
         .build();
-    let agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .tls_config(tls)
         // A redirect does not lead from https to http.
-        .https_only(file.url.starts_with("https://"))
+        .https_only(url.starts_with("https://"))
         .timeout_resolve(Some(stall))
         .timeout_connect(Some(stall))
         .timeout_per_read(Some(stall))
         .timeout_per_write(Some(stall))
         .build()
-        .new_agent();
-    let answer = agent.get(&file.url).call().map_err(|e| match e {
-        ureq::Error::StatusCode(status) => DownloadError::Refused(status),
-        _ => DownloadError::Offline,
-    })?;
-    put_whole(file, answer.into_body().into_reader(), target, progress)
+        .new_agent()
 }
 
 /// Through `<target>.part`, which takes the place of `target` once its size and hash are right.
@@ -259,6 +288,21 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"ready");
         assert_eq!(first, second);
         first
+    }
+
+    #[test]
+    fn a_download_kept_for_later_is_checked_again_before_use() {
+        let (_dir, target) = place();
+        let expected = pinned(String::new());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, body()).unwrap();
+        assert!(expected.matches(&mut File::open(&target).unwrap()).unwrap());
+        let mut changed = body();
+        changed[0] ^= 1;
+        fs::write(&target, changed).unwrap();
+        assert!(!expected.matches(&mut File::open(&target).unwrap()).unwrap());
+        fs::write(&target, []).unwrap();
+        assert!(!expected.matches(&mut File::open(&target).unwrap()).unwrap());
     }
 
     #[test]

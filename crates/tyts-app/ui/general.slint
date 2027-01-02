@@ -6,6 +6,7 @@ import {
 
 export enum GeneralWish {
     at-login,
+    auto-updates, check-updates, install-update, later,
     save-backup, open-backup, ask-reset,
     // The answers to the question asked.
     agree, cancel,
@@ -42,6 +43,11 @@ export global GeneralView {
     // Tyts has a folder of its own.
     in property <bool> has-folder;
     in property <string> version;
+    in property <bool> auto-updates;
+    in property <bool> updating;
+    in property <string> update-status;
+    in property <bool> update-error;
+    in property <string> update-action;
     // What the person writes for the report.
     in-out property <string> message;
     callback asked(GeneralWish, string);
@@ -172,6 +178,42 @@ export component GeneralPage inherits VerticalLayout {
                 toggled => { GeneralView.ask(GeneralWish.at-login); }
             }
         }
+        Row {
+            text: T.t("update.auto", T.lang);
+            about: T.t("update.about", T.lang);
+            Switch {
+                label: T.t("update.auto", T.lang);
+                about: T.t("update.about", T.lang);
+                on: GeneralView.auto-updates;
+                waits: GeneralView.waits;
+                toggled => { GeneralView.ask(GeneralWish.auto-updates); }
+            }
+        }
+        Row {
+            text: GeneralView.version;
+            about: GeneralView.update-error ? "" : GeneralView.update-status;
+            note: GeneralView.update-error ? GeneralView.update-status : "";
+            if GeneralView.update-action == "": Button {
+                text: T.t("update.check", T.lang);
+                waits: GeneralView.updating || GeneralView.waits;
+                clicked => { GeneralView.ask(GeneralWish.check-updates); }
+            }
+        }
+    }
+    if GeneralView.update-action != "": HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        init => { Reveal.show(self.absolute-position.y, self.height); }
+        Button {
+            text: GeneralView.update-action;
+            primary: true;
+            waits: GeneralView.waits;
+            clicked => { GeneralView.ask(GeneralWish.install-update); }
+        }
+        Button {
+            text: T.t("update.later", T.lang);
+            clicked => { GeneralView.ask(GeneralWish.later); }
+        }
     }
 
     Part {
@@ -289,7 +331,6 @@ export component GeneralPage inherits VerticalLayout {
     }
 
     Part {
-        Quiet { text: GeneralView.version; }
         Quiet { text: T.t("about.local", T.lang); }
     }
 }

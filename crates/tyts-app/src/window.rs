@@ -1426,6 +1426,18 @@ mod tests {
         d.press(Key::Return);
         assert_eq!(d.asked(), [Asked::Native("ru")]);
 
+        d.press(Key::Tab);
+        d.press(Key::Space);
+        assert_eq!(
+            d.asked(),
+            [Asked::General(GeneralWish::AutoUpdates, String::new())]
+        );
+        d.press(Key::Tab);
+        d.press(Key::Return);
+        assert_eq!(
+            d.asked(),
+            [Asked::General(GeneralWish::CheckUpdates, String::new())]
+        );
         // The rest of the page has five more: see general.rs.
         for _ in 0..5 + 6 {
             d.press(Key::Tab);

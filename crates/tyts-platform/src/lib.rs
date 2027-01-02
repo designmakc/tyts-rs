@@ -31,6 +31,7 @@ mod sys;
 #[path = "win/mod.rs"]
 mod sys;
 mod typing;
+mod update;
 
 pub use about::{AboutSystem, about_system};
 pub use awake::Awake;
@@ -50,6 +51,7 @@ pub use snip::{Snip, SnipError};
 pub use space::free_space;
 pub use typing::{NotPressed, Stroke, TypeError, press};
 pub use tyts_core::{Input, Verdict};
+pub use update::{install_update, installed, update_file};
 
 /// Every key and click of the person, heard before the program in front gets it.
 ///

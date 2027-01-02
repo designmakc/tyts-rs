@@ -21,6 +21,7 @@ mod single;
 mod state;
 mod translate;
 mod tray;
+mod updates;
 mod window;
 mod worker;
 
@@ -222,12 +223,15 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     })?;
     let ran = slint::run_event_loop_until_quit();
     // The hook is taken off before the process ends.
-    drop(APP.take());
+    let update = APP.take().and_then(|mut app| app.pending_update());
     if let Err(e) = &ran {
         tyts_core::log!("the windows ended: {e}");
     }
     flush_log();
     ran?;
+    if let Some((package, lang)) = update {
+        updates::apply(package, lang);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -355,6 +359,7 @@ impl App {
         self.layouts.look(&mut self.state);
         self.keys.check();
         self.begin_calls();
+        self.schedule_updates();
         self.update();
         if self.opens_window(started_at_login(), self.tray.is_some()) {
             self.open_window();

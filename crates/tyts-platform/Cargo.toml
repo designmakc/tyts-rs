@@ -29,6 +29,7 @@ objc2-vision = { version = "0.3.2", default-features = false, features = ["std",
 
 # For the example with a window of its own, and for the pictures drawn in tests.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = "3"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSSecureTextField", "NSStringDrawing", "NSText", "NSTextField", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSRange"] }
 

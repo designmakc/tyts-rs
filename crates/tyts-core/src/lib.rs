@@ -14,6 +14,7 @@ mod recent;
 mod report;
 mod settings;
 mod translationlog;
+mod update;
 mod worddiff;
 mod words;
 
@@ -34,6 +35,7 @@ pub use phrases::phrase;
 pub use report::{Facts, Names, Report, make_report, report_name};
 pub use settings::{CallAuto, Settings, Theme, add_kept, keep_earlier};
 pub use translationlog::{Translated, TranslationLog};
+pub use update::{Update, check_update};
 pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};

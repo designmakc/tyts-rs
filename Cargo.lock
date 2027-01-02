@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "asr-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "hound",
@@ -5770,7 +5770,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "tyts-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "interprocess",
  "jiff",
@@ -5795,7 +5795,7 @@ dependencies = [
 
 [[package]]
 name = "tyts-calls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff",
  "rubato",
@@ -5811,7 +5811,7 @@ dependencies = [
 
 [[package]]
 name = "tyts-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff",
  "regex",
@@ -5825,7 +5825,7 @@ dependencies = [
 
 [[package]]
 name = "tyts-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5836,7 +5836,7 @@ dependencies = [
 
 [[package]]
 name = "tyts-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "cpal",
@@ -5853,13 +5853,14 @@ dependencies = [
  "objc2-vision",
  "raw-window-handle",
  "rubato",
+ "tempfile",
  "tyts-core",
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "tyts-speech"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tinyasr",
  "tyts-core",
@@ -5867,7 +5868,7 @@ dependencies = [
 
 [[package]]
 name = "tyts-translate"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "icu_locale_core",
  "icu_segmenter",

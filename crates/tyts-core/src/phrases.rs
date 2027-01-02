@@ -1135,6 +1135,91 @@ phrases! {
         ru: "Правки не удалось сохранить, поэтому файл не создан."
     }
 
+    "update.auto" {
+        en: "Check for updates automatically",
+        uk: "Перевіряти оновлення автоматично",
+        ru: "Проверять обновления автоматически"
+    }
+    "update.about" {
+        en: "Once a day on GitHub. You choose when to download.",
+        uk: "Раз на добу на GitHub. Ви вирішуєте, коли завантажити.",
+        ru: "Раз в сутки на GitHub. Вы выбираете, когда скачать."
+    }
+    "update.check" {
+        en: "Check now",
+        uk: "Перевірити",
+        ru: "Проверить"
+    }
+    "update.checking" {
+        en: "Checking GitHub…",
+        uk: "Перевіряю на GitHub…",
+        ru: "Проверяю на GitHub…"
+    }
+    "update.current" {
+        en: "No new stable release.",
+        uk: "Нової стабільної версії немає.",
+        ru: "Новой стабильной версии нет."
+    }
+    "update.available" {
+        en: "Version {version} is available ({size} MB).",
+        uk: "Доступна версія {version} ({size} МБ).",
+        ru: "Доступна версия {version} ({size} МБ)."
+    }
+    "update.install" {
+        en: "Download and restart",
+        uk: "Завантажити й перезапустити",
+        ru: "Скачать и перезапустить"
+    }
+    "update.mac" {
+        en: "Download and quit to update",
+        uk: "Завантажити й вийти для оновлення",
+        ru: "Скачать и выйти для обновления"
+    }
+    "update.later" {
+        en: "Later",
+        uk: "Пізніше",
+        ru: "Позже"
+    }
+    "update.progress" {
+        en: "Downloading… {percent}%",
+        uk: "Завантажую… {percent}%",
+        ru: "Загружаю… {percent}%"
+    }
+    "update.busy" {
+        en: "Update downloaded. Finish recording and save your work before restarting.",
+        uk: "Оновлення завантажено. Завершіть запис і збережіть роботу перед перезапуском.",
+        ru: "Обновление загружено. Завершите запись и сохраните работу перед перезапуском."
+    }
+    "update.restart" {
+        en: "Apply update",
+        uk: "Встановити оновлення",
+        ru: "Установить обновление"
+    }
+    "update.offline" {
+        en: "Could not reach GitHub. Try again later.",
+        uk: "Не вдалося з’єднатися з GitHub. Спробуйте пізніше.",
+        ru: "Не удалось связаться с GitHub. Попробуйте позже."
+    }
+    "update.invalid" {
+        en: "No verified package for this system.",
+        uk: "Немає перевіреного пакета для цієї системи.",
+        ru: "Нет проверенного пакета для этой системы."
+    }
+    "update.failed" {
+        en: "Could not install the update. Try again later.",
+        uk: "Не вдалося встановити оновлення. Спробуйте пізніше.",
+        ru: "Не удалось установить обновление. Попробуйте позже."
+    }
+    "update.disk" {
+        en: "Could not save the update. Check free disk space.",
+        uk: "Не вдалося зберегти оновлення. Перевірте вільне місце на диску.",
+        ru: "Не удалось сохранить обновление. Проверьте свободное место на диске."
+    }
+    "update.source" {
+        en: "Use the installed app to update.",
+        uk: "Для оновлення запустіть встановлену програму.",
+        ru: "Для обновления запустите установленное приложение."
+    }
     "about.version" { en: "Version {version}", uk: "Версія {version}", ru: "Версия {version}" }
     "about.local" {
         en: "Everything works on this computer: no cloud and no account.",

@@ -49,6 +49,7 @@ pub struct General {
     /// What the person wrote for the report, while the window is closed. Only here.
     message: SharedString,
     pub login: Login,
+    pub updates: crate::updates::Updates,
 }
 
 enum Question {
@@ -132,6 +133,10 @@ enum Pick {
 }
 
 impl General {
+    pub fn busy_for_update(&self) -> bool {
+        self.busy || self.question.is_some()
+    }
+
     pub fn new(dir: Option<PathBuf>) -> General {
         General {
             dir,
@@ -366,6 +371,13 @@ impl App {
     pub fn general_asked(&mut self, wish: GeneralWish, message: String) {
         match wish {
             GeneralWish::AtLogin => self.general.login.press(),
+            GeneralWish::AutoUpdates => self.when_free(|app| {
+                app.state.change(|s| s.auto_updates = !s.auto_updates);
+                app.show();
+            }),
+            GeneralWish::CheckUpdates => self.check_updates(false),
+            GeneralWish::InstallUpdate => self.install_update(),
+            GeneralWish::Later => self.general.updates.dismiss(),
             GeneralWish::SaveBackup => self.pick(Pick::SaveBackup, message),
             GeneralWish::OpenBackup => self.pick(Pick::OpenBackup, message),
             GeneralWish::SaveReport => self.pick(Pick::SaveReport, message),
@@ -588,6 +600,8 @@ pub fn show(ui: &AppWindow, view: &View) {
     });
     page.set_has_folder(general.dir.is_some());
     page.set_version(fill(&say("about.version", lang), VERSION).into());
+    page.set_auto_updates(view.state.settings.auto_updates);
+    general.updates.show(&page, lang);
     let (asks, holds) = match &general.question {
         None => (GeneralAsks::Nothing, String::new()),
         Some(Question::Reset) => (GeneralAsks::Reset, String::new()),
@@ -1203,7 +1217,15 @@ pub mod tests {
         let mut tyts = Tyts::full();
         let height = 1700;
         let desk = Desk::new(&tyts, 860, height);
-        let usual = [SaveBackup, OpenBackup, AskReset, SaveReport, ShowFolder];
+        let usual = [
+            AutoUpdates,
+            CheckUpdates,
+            SaveBackup,
+            OpenBackup,
+            AskReset,
+            SaveReport,
+            ShowFolder,
+        ];
         assert_eq!(desk.by_mouse(height), usual);
         assert_eq!(desk.by_keyboard(), usual);
 
@@ -1211,10 +1233,36 @@ pub mod tests {
         tyts.general.report = Some(ReportTold::Saved("a.zip".into()));
         desk.show(&tyts);
         let asked = [
-            SaveBackup, OpenBackup, AskReset, Agree, Cancel, SaveReport, ShowReport, ShowFolder,
+            AutoUpdates,
+            CheckUpdates,
+            SaveBackup,
+            OpenBackup,
+            AskReset,
+            Agree,
+            Cancel,
+            SaveReport,
+            ShowReport,
+            ShowFolder,
         ];
         assert_eq!(desk.by_mouse(height), asked);
         assert_eq!(desk.by_keyboard(), asked);
+    }
+
+    #[test]
+    fn an_update_names_the_version_and_size_and_can_be_postponed() {
+        let mut tyts = Tyts::full();
+        crate::updates::tests::offer(&mut tyts.general.updates);
+        let desk = Desk::new(&tyts, 860, 1700);
+        for lang in Lang::ALL {
+            tyts.state.settings.ui_language = lang;
+            desk.show(&tyts);
+            let status = desk.page().get_update_status();
+            assert!(status.contains("1.2.3") && status.contains("51"));
+            for wish in [GeneralWish::InstallUpdate, GeneralWish::Later] {
+                assert!(desk.by_keyboard().contains(&wish));
+                assert!(desk.by_mouse(1700).contains(&wish));
+            }
+        }
     }
 
     #[test]
@@ -1305,7 +1353,7 @@ pub mod tests {
     fn the_keyboard_stays_on_the_button_that_waits() {
         let mut tyts = Tyts::full();
         let desk = Desk::new(&tyts, 860, 1700);
-        for _ in 0..10 {
+        for _ in 0..12 {
             desk.press(Key::Tab);
         }
         desk.press(Key::Return);
@@ -1398,8 +1446,8 @@ pub mod tests {
     fn what_is_written_outlives_the_window_and_goes_with_the_wish() {
         let mut tyts = Tyts::full();
         let desk = Desk::new(&tyts, 860, 1700);
-        // To the field: after the pages, the languages, the theme, the person's language and three buttons.
-        for _ in 0..13 {
+        // After the pages, language and theme controls, updates and three file buttons.
+        for _ in 0..15 {
             desk.press(Key::Tab);
         }
         desk.press("a");

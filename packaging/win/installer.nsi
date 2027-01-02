@@ -6,6 +6,7 @@ RequestExecutionLevel user
 ManifestDPIAware true
 
 !include LogicLib.nsh
+!include FileFunc.nsh
 !include MUI2.nsh
 !include WinVer.nsh
 !include x64.nsh
@@ -18,6 +19,9 @@ ManifestDPIAware true
 ; What the person switched off in the Task Manager.
 !define AT_LOGIN_OFF "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tyts.rs"
+
+Var Updating
+Var NewProgram
 
 Name "${NAME}"
 OutFile "${OUTPUT}"
@@ -99,6 +103,7 @@ LangString Unread ${LANG_RUSSIAN} "Windows не даёт прочитать эт
 
 ; Windows lets nobody write to a program that runs. A silent run cannot ask, and stops.
 !macro WAIT_UNTIL_CLOSED
+  StrCpy $2 150
   ${Do}
     ${IfNot} ${FileExists} "$INSTDIR\tyts.exe"
       ${ExitDo}
@@ -109,6 +114,13 @@ LangString Unread ${LANG_RUSSIAN} "Windows не даёт прочитать эт
       FileClose $0
       ${ExitDo}
     ${EndIf}
+    ; Only a confirmed update waits for the last moments of the old process.
+    ${If} $Updating == 1
+    ${AndIf} $2 > 0
+      IntOp $2 $2 - 1
+      Sleep 100
+      ${Continue}
+    ${EndIf}
     ${If} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(Running)" /SD IDCANCEL IDCANCEL`
       SetErrorLevel 2
       Abort
@@ -118,6 +130,15 @@ LangString Unread ${LANG_RUSSIAN} "Windows не даёт прочитать эт
 
 Function .onInit
   StrCpy $INSTDIR "${FOLDER}"
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    ${IfNot} ${Errors}
+      StrCpy $Updating 1
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
     MessageBox MB_OK|MB_ICONSTOP "$(TooOld)" /SD IDOK
@@ -137,7 +158,10 @@ Section
   !insertmacro REFUSE_LINK "$INSTDIR\translate"
   !insertmacro WAIT_UNTIL_CLOSED
   SetOutPath "$INSTDIR"
-  File "/oname=tyts.exe" "${PROGRAM}"
+  ; Keep the old executable intact until the new files are on disk. Same volume for MoveFileEx.
+  GetTempFileName $NewProgram "$INSTDIR"
+  IfErrors failed
+  File "/oname=$NewProgram" "${PROGRAM}"
   File "tyts.ico"
   File "..\..\LICENSE"
   File "..\..\NOTICE"
@@ -164,6 +188,12 @@ Section
   ; The shortcut starts Tyts in this folder.
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors failed
+  System::Call 'kernel32::MoveFileExW(w "$NewProgram", w "$INSTDIR\tyts.exe", i 9) i .r0'
+  ${If} $0 == 0
+    Goto failed
+  ${EndIf}
+  StrCpy $NewProgram ""
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\tyts.exe" "" "$INSTDIR\tyts.ico"
 
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "${NAME}"
@@ -176,7 +206,24 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   SectionGetSize 0 $0
   WriteRegDWORD HKCU "${UNINSTALL}" "EstimatedSize" $0
+  ${If} $Updating == 1
+    Exec '"$INSTDIR\tyts.exe"'
+  ${EndIf}
+  Goto done
+failed:
+  SetErrorLevel 2
+  Abort
+done:
 SectionEnd
+
+Function .onInstFailed
+  ${If} $NewProgram != ""
+    Delete "$NewProgram"
+    ${If} $Updating == 1
+      Exec '"$INSTDIR\tyts.exe"'
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   !insertmacro IF_OWN "$INSTDIR"
