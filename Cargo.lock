@@ -5853,6 +5853,7 @@ dependencies = [
  "objc2-vision",
  "raw-window-handle",
  "rubato",
+ "tempfile",
  "tyts-core",
  "windows 0.101.0",
 ]
