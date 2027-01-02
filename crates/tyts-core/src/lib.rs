@@ -1,16 +1,40 @@
 //! What every part of Tyts shares, with no operating system in it.
 
+mod backup;
+mod corrections;
+mod download;
+mod files;
 mod hotkey;
+mod log;
 mod matcher;
 mod paths;
+mod phraselog;
 pub mod phrases;
+mod recent;
+mod report;
 mod settings;
+mod translationlog;
+mod worddiff;
+mod words;
 
+pub use backup::{
+    Backup, BackupError, BackupHolds, BackupParts, Restored, backup_name, make_backup, read_backup,
+};
+pub use corrections::{Correction, Found, add_correction, apply_corrections, find_correction};
+pub use download::{DownloadError, Pinned, fetch};
+pub use files::{Earlier, LoadProblem, load_fields, read_fields, write_picked, write_whole};
 pub use hotkey::{Hotkey, Mod, Recorder, Side};
+#[doc(hidden)]
+pub use log::write_log;
+pub use log::{flush_log, start_log};
 pub use matcher::{Binding, Edge, Input, Matcher, Verdict};
-pub use paths::data_dir;
+pub use paths::{calls_dir, data_dir, models_dir, translator_cache_dir};
+pub use phraselog::{Phrase, PhraseLog};
 pub use phrases::phrase;
-pub use settings::{LoadProblem, Settings, Theme};
+pub use report::{Facts, Names, Report, make_report, report_name};
+pub use settings::{CallAuto, Settings, Theme, add_kept, keep_earlier};
+pub use translationlog::{Translated, TranslationLog};
+pub use words::{WordEntry, add_word, hints, spell, word_entries};
 
 use serde::{Deserialize, Serialize};
 

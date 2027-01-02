@@ -168,3 +168,76 @@ fn a_hook_turned_off_for_a_late_answer_comes_back() {
             .expect("deaf after Restarted"),
     ) {}
 }
+
+/// F19 sent by Tyts and by a program, and by the keyboard, all on one clock.
+#[test]
+#[ignore = "needs the Accessibility permission"]
+fn keys_that_were_sent_are_told_apart() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (heard, hears) = channel();
+    let _hook = Hook::start(move |e| {
+        let _ = heard.send(e);
+        Verdict::Pass
+    })
+    .unwrap();
+    let send = |mark: i64| {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let event = CGEvent::new_keyboard_event(Some(&source), F19.0, false).unwrap();
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, mark);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    };
+    press(F19.0);
+    // Typed, pasted, pressed again, another program's, the end of typing.
+    for mark in [0x2b7a, 0x2b7c, 0x2b7b, 0, 0x2b7d] {
+        send(mark);
+    }
+    let f19 = |e: &HookEvent| match *e {
+        HookEvent::Input {
+            input: Input::Key { vk, down },
+            at_ms,
+        } if vk == F19.1 => Some((if down { "down" } else { "up" }, at_ms)),
+        HookEvent::Replayed {
+            input: Input::Key { vk, .. },
+            at_ms,
+        } if vk == F19.1 => Some(("again", at_ms)),
+        HookEvent::Foreign { vk, at_ms, .. } if vk == F19.1 => Some(("foreign", at_ms)),
+        HookEvent::Typed { at_ms } => Some(("typed", at_ms)),
+        _ => None,
+    };
+    let mut told = vec![];
+    while told.last().is_none_or(|t: &(&str, u64)| t.0 != "typed") {
+        let event = hears
+            .recv_timeout(Duration::from_secs(2))
+            .expect("not told");
+        told.extend(f19(&event));
+    }
+    let what: Vec<_> = told.iter().map(|t| t.0).collect();
+    assert_eq!(what, ["down", "up", "again", "foreign", "typed"]);
+    let times: Vec<_> = told.iter().map(|t| t.1).collect();
+    assert!(times[4] - times[0] < 500, "{times:?}");
+}
+
+#[test]
+#[ignore = "needs the Accessibility permission"]
+fn a_waker_calls_the_handler_of_a_real_hook() {
+    let _alone = ALONE.lock();
+    let (told, tells) = channel();
+    let hook = Hook::start(move |event| {
+        if matches!(event, HookEvent::Woken { .. }) {
+            let _ = told.send(());
+        }
+        Verdict::Pass
+    })
+    .unwrap();
+    let waker = hook.waker();
+    for _ in 0..3 {
+        waker.wake();
+        tells
+            .recv_timeout(Duration::from_secs(2))
+            .expect("not woken");
+    }
+    let since = Instant::now();
+    drop(hook);
+    assert!(since.elapsed() < Duration::from_secs(1));
+    waker.wake();
+}

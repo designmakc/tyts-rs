@@ -8,15 +8,19 @@ mod run;
 mod score;
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use report::{Run, Sample};
 
 const USAGE: &str = "\
-asr-bench run --name <name> [--beam 4] [--known-language] [--words <file>]
+asr-bench run --name <name> [--words <file>] [--known-language [--beam 4]]
 asr-bench report [--texts] <name>...
 asr-bench record <phrases.tsv>";
+
+/// tinyasr takes any number and sets aside memory for it: a huge one is a panic.
+const BEAMS: RangeInclusive<usize> = 1..=64;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,33 +75,44 @@ fn check_name(name: &str) -> Result<&str, String> {
 }
 
 fn run(args: &[&str]) -> Result<(), String> {
-    let mut options = run::Options {
-        name: "",
-        beam: 4,
-        known_language: false,
-        words: None,
-    };
-    let mut args = args.iter();
-    while let Some(&arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} needs a value\n{USAGE}"));
-        match arg {
-            "--name" => options.name = value()?,
-            "--beam" => {
-                options.beam = value()?
-                    .parse()
-                    .ok()
-                    .filter(|b| *b > 0)
-                    .ok_or("--beam needs a number from 1")?;
-            }
-            "--known-language" => options.known_language = true,
-            "--words" => options.words = Some(Path::new(value()?)),
-            _ => return Err(format!("{arg}: unknown\n{USAGE}")),
-        }
-    }
-    check_name(options.name)?;
+    let options = options(args)?;
     let samples = root().join("samples");
     let set = the_set(&samples)?;
     run::run(&set, &samples, &root().join("models"), &options)
+}
+
+fn options<'a>(args: &[&'a str]) -> Result<run::Options<'a>, String> {
+    let (mut name, mut words, mut beam, mut known_language) = ("", None, None, false);
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value\n{USAGE}"));
+        match arg {
+            "--name" => name = value()?,
+            "--beam" => {
+                let number = value()?.parse().ok().filter(|b| BEAMS.contains(b));
+                beam = Some(number.ok_or_else(|| {
+                    format!(
+                        "--beam needs a number from {} to {}",
+                        BEAMS.start(),
+                        BEAMS.end()
+                    )
+                })?);
+            }
+            "--known-language" => known_language = true,
+            "--words" => words = Some(Path::new(value()?)),
+            _ => return Err(format!("{arg}: unknown\n{USAGE}")),
+        }
+    }
+    if beam.is_some() && !known_language {
+        return Err(format!(
+            "--beam goes only with --known-language: otherwise the program's own beam is used\n{USAGE}"
+        ));
+    }
+    Ok(run::Options {
+        name: check_name(name)?,
+        words,
+        known_language: known_language.then(|| beam.unwrap_or(4)),
+    })
 }
 
 fn report(args: &[&str]) -> Result<(), String> {
@@ -129,4 +144,37 @@ fn report(args: &[&str]) -> Result<(), String> {
         .collect::<Result<Vec<_>, String>>()?;
     print!("{}", report::report(&set, &runs, texts)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_beam_is_chosen_only_with_a_known_language() {
+        let beam = |args: &[&str]| options(args).map(|o| o.known_language);
+        assert_eq!(beam(&["--name", "a"]), Ok(None));
+        assert_eq!(beam(&["--name", "a", "--known-language"]), Ok(Some(4)));
+        assert_eq!(
+            beam(&["--beam", "1", "--name", "a", "--known-language"]),
+            Ok(Some(1))
+        );
+        let error = beam(&["--name", "a", "--beam", "4"]).unwrap_err();
+        assert!(error.contains("--known-language"), "{error}");
+        assert!(beam(&["--name", "a", "--known-language", "--beam", "0"]).is_err());
+        assert!(beam(&["--known-language"]).is_err());
+    }
+
+    #[test]
+    fn a_beam_is_from_1_to_64() {
+        let beam = |number: &str| {
+            options(&["--name", "a", "--known-language", "--beam", number])
+                .map(|o| o.known_language)
+        };
+        assert_eq!(beam("64"), Ok(Some(64)));
+        for bad in ["0", "65", &usize::MAX.to_string(), "-1", "four"] {
+            let error = beam(bad).unwrap_err();
+            assert!(error.contains("from 1 to 64"), "{bad}: {error}");
+        }
+    }
 }

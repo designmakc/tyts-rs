@@ -1,0 +1,1094 @@
+// The page of the calls: the list of them, one of them, or how they are recorded. Hours of talk are in the lists here,
+// so they stand beside the scrolling of the other pages: a list makes only the lines that are seen.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import { KeyLine, KeyRow } from "keys.slint";
+import {
+    Button, Card, FocusRing, LinkButton, ListTitle, PageTitle, Quiet, Reveal, Row, Segments, Select, Switch, TextField, TooLate
+} from "widgets.slint";
+
+export enum CallsWish {
+    arrived, left, search, open, back, settings,
+    write-title, write-name, write-notes,
+    fix, write-line, save-line, stop-fix,
+    play, play-line, seek,
+    copy, export,
+    show-folder, again, delete-sound, delete,
+    // The answers to the question asked.
+    agree, cancel,
+    auto, program,
+    // The person's own files.
+    pick-files, drop-file,
+    record-note, finish-note, drop-note,
+    // The answers to whether the note is to go.
+    agree-to-drop, keep-note,
+}
+
+export enum CallsPlace { list, call, settings }
+
+export enum CallsAsks { nothing, again, delete-sound, delete }
+
+export struct CallRow {
+    id: string,
+    title: string,
+    about: string,
+    // What is done with it. Empty: all is done.
+    status: string,
+    wrong: bool,
+    // The words looked for, with those around them.
+    found: string,
+}
+
+// A file of the person's that is not in the list yet.
+export struct FileRow {
+    number: int,
+    name: string,
+    status: string,
+    wrong: bool,
+}
+
+export struct CallLine {
+    who: string,
+    mine: bool,
+    when: string,
+    text: string,
+    draft: string,
+    fixing: bool,
+    // The person has just asked to correct it.
+    begun: bool,
+}
+
+export struct CallProgram {
+    name: string,
+    on: bool,
+}
+
+export global CallsView {
+    in property <CallsPlace> place;
+    in-out property <string> words;
+    // The list has been read.
+    in property <bool> listed;
+    in property <[CallRow]> rows;
+
+    in property <[FileRow]> files;
+    // A call or a note is being recorded.
+    in property <bool> recorded;
+    // It is a note.
+    in property <bool> note;
+    // Or what is being done.
+    in property <string> note-time;
+    in property <bool> note-live;
+    in property <bool> note-paused;
+    in property <bool> note-ends;
+    // From 0 to 1.
+    in property <float> note-level;
+    in property <bool> asks-to-drop;
+
+    // The call that is open. The fields take their texts when they appear, and what is written goes by `ask`.
+    in property <bool> opened;
+    // Why it is not.
+    in property <string> not-opened;
+    in property <string> title;
+    in property <string> about;
+    // It has two sides.
+    in property <bool> sided;
+    in property <string> my-name;
+    in property <string> their-name;
+    in property <string> notes;
+    in property <string> status;
+    in property <bool> status-wrong;
+    in property <[CallLine]> lines;
+    in property <bool> editable;
+    // Nothing of the call is written any more: it is being deleted.
+    in property <bool> closed;
+    // Why something written is not on the disk.
+    in property <string> not-saved;
+
+    // Why nothing plays. Empty: it does.
+    in property <string> silent;
+    in property <bool> playing;
+    // In seconds.
+    in property <float> at;
+    in property <float> length;
+    in property <string> at-text;
+    in property <string> length-text;
+    // The line that is heard.
+    in property <int> now-line: -1;
+
+    in property <string> told;
+    in property <bool> told-wrong;
+    in property <CallsAsks> asks;
+    in property <[string]> menu;
+    in property <[CallsWish]> menu-wishes;
+
+    in property <int> auto;
+    in property <[CallProgram]> programs;
+    in property <string> browser-note;
+    // The number of the action whose key starts a call. -1: there is none.
+    in property <int> key-number: -1;
+    in property <KeyLine> key;
+
+    callback asked(CallsWish, int, string);
+    public function ask(wish: CallsWish) { self.asked(wish, 0, ""); }
+}
+
+// Along a list: how much of it is seen, and which part. It can be drawn along.
+component ScrollBar inherits Rectangle {
+    in property <length> seen;
+    in property <length> all;
+    in-out property <length> content-y;
+    property <length> thumb: max(28px, root.height * (root.seen / max(root.all, 1px)));
+    property <length> room: root.height - root.thumb;
+    property <length> hidden: max(root.all - root.seen, 1px);
+    width: 12px;
+    visible: root.all > root.seen + 1px;
+    Rectangle {
+        x: 4px;
+        y: clamp(root.room * (-root.content-y / root.hidden), 0px, root.room);
+        width: 4px;
+        height: root.thumb;
+        border-radius: 2px;
+        background: touch.has-hover || touch.pressed ? Theme.muted : Theme.border;
+    }
+    touch := TouchArea {
+        property <length> began;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { self.began = root.content-y; }
+        }
+        moved => {
+            root.content-y = clamp(self.began - (self.mouse-y - self.pressed-y) * (root.hidden / max(root.room, 1px)), -root.hidden, 0px);
+        }
+    }
+}
+
+// The keyboard's way through a list: one stop of Tab for all of it.
+component ListKeys inherits FocusScope {
+    in property <int> count;
+    in property <int> page: 8;
+    in-out property <int> marked;
+    // The marked line is to be seen.
+    callback show();
+    callback chosen();
+    callback corrected();
+    width: 0px;
+    height: 0px;
+    enabled: root.count > 0;
+    focus-on-click: false;
+    function go(line: int) {
+        root.marked = clamp(line, 0, root.count - 1);
+        root.show();
+    }
+    focus-changed-event => {
+        if (self.has-focus) { root.go(root.marked); }
+    }
+    key-pressed(e) => {
+        if (e.text == Key.UpArrow) { root.go(root.marked - 1); return accept; }
+        if (e.text == Key.DownArrow) { root.go(root.marked + 1); return accept; }
+        if (e.text == Key.PageUp) { root.go(root.marked - root.page); return accept; }
+        if (e.text == Key.PageDown) { root.go(root.marked + root.page); return accept; }
+        if (e.text == Key.Home) { root.go(0); return accept; }
+        if (e.text == Key.End) { root.go(root.count - 1); return accept; }
+        if (e.text == Key.F2) { root.corrected(); return accept; }
+        if (!e.repeat && (e.text == Key.Return || e.text == Key.Space)) { root.chosen(); return accept; }
+        reject
+    }
+}
+
+// Under the keyboard, inside the line: the list cuts what is outside of it.
+component Marked inherits Rectangle {
+    in property <bool> on;
+    border-radius: Theme.r-sm;
+    border-width: root.on ? 2px : 0px;
+    border-color: Theme.focus;
+}
+
+component Wrong inherits Text {
+    color: Theme.red;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+// In the middle of an empty page.
+component Nothing inherits VerticalLayout {
+    in property <string> text;
+    in property <string> note;
+    in property <bool> wrong;
+    vertical-stretch: 1;
+    alignment: center;
+    spacing: 6px;
+    Text {
+        text: root.text;
+        color: root.wrong ? Theme.red : Theme.strong;
+        font-size: Theme.lead;
+        font-weight: 600;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.note != "": Quiet {
+        text: root.note;
+        horizontal-alignment: center;
+    }
+}
+
+component BackLink inherits LinkButton {
+    property <string> arrow: "‹ ";
+    text: root.arrow + T.t("calls.back", T.lang);
+    label: T.t("calls.back", T.lang);
+    height: Theme.control;
+    clicked => { CallsView.ask(CallsWish.back); }
+}
+
+// The voice note that is being recorded.
+component NoteCard inherits Card {
+    accessible-role: groupbox;
+    accessible-label: T.t("note.panel", T.lang) + ", " + CallsView.note-time;
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: CallsView.note-live ? Theme.recording : Theme.muted;
+                }
+            }
+            Text {
+                min-width: 40px;
+                text: CallsView.note-time;
+                color: Theme.strong;
+                font-family: Theme.mono;
+                font-size: Theme.body;
+                vertical-alignment: center;
+            }
+            if CallsView.note-paused: Text {
+                horizontal-stretch: 1;
+                text: T.t("call.paused", T.lang);
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            if !CallsView.note-paused: VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Rectangle {
+                    height: 4px;
+                    min-width: 16px;
+                    border-radius: 2px;
+                    background: Theme.border;
+                    accessible-role: progress-indicator;
+                    accessible-label: T.t("note.level", T.lang);
+                    accessible-value: round(CallsView.note-level * 100);
+                    accessible-value-maximum: 100;
+                    Rectangle {
+                        x: 0px;
+                        width: parent.width * CallsView.note-level;
+                        border-radius: 2px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+            Button {
+                text: T.t("common.cancel", T.lang);
+                waits: CallsView.note-ends;
+                clicked => { CallsView.ask(CallsWish.drop-note); }
+            }
+            Button {
+                text: T.t("note.finish", T.lang);
+                primary: true;
+                waits: CallsView.note-ends;
+                clicked => { CallsView.ask(CallsWish.finish-note); }
+            }
+        }
+        if CallsView.asks-to-drop && !CallsView.note-ends: Text {
+            text: T.t("note.dropAsk", T.lang);
+            color: Theme.strong;
+            font-size: Theme.body;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+        if CallsView.asks-to-drop && !CallsView.note-ends: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: T.t("calls.delete", T.lang);
+                clicked => { CallsView.ask(CallsWish.agree-to-drop); }
+            }
+            Button {
+                text: T.t("call.stillGoOn", T.lang);
+                clicked => { CallsView.ask(CallsWish.keep-note); }
+            }
+        }
+    }
+}
+
+component FileLine inherits Rectangle {
+    in property <FileRow> file;
+    out property <bool> marked: button.marked;
+    accessible-role: groupbox;
+    accessible-label: root.file.name + ", " + root.file.status;
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        padding-top: 6px;
+        padding-bottom: root.file.wrong ? 10px : 6px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                text: root.file.name;
+                color: Theme.strong;
+                font-size: Theme.body;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.file.wrong ? "" : root.file.status;
+                color: Theme.text;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            button := LinkButton {
+                text: root.file.wrong ? T.t("common.close", T.lang) : T.t("common.cancel", T.lang);
+                label: self.text + ": " + root.file.name;
+                clicked => { CallsView.asked(CallsWish.drop-file, root.file.number, ""); }
+            }
+        }
+        if root.file.wrong: Wrong { text: root.file.status; }
+    }
+}
+
+// Many files take no more than this from the list.
+component FilesCard inherits Card {
+    Rectangle {
+        // Beside a note, in the lowest window, the list is still to be seen.
+        height: min(CallsView.note ? 96px : 170px, lines.preferred-height);
+        flick := Flickable {
+            x: 0px;
+            width: parent.width - 14px;
+            content-width: self.width;
+            content-height: lines.preferred-height;
+            lines := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: flick.width;
+                alignment: start;
+                for file in CallsView.files: FileLine {
+                    file: file;
+                    changed marked => {
+                        if (self.marked) {
+                            // All of it is to be seen, or its beginning.
+                            flick.content-y = min(-(self.y + self.height - flick.height), flick.content-y);
+                            flick.content-y = min(0px, max(-self.y, flick.content-y));
+                        }
+                    }
+                }
+            }
+        }
+        ScrollBar {
+            x: parent.width - self.width;
+            height: parent.height;
+            seen: flick.height;
+            all: flick.content-height;
+            content-y <=> flick.content-y;
+        }
+    }
+}
+
+component CallsList inherits VerticalLayout {
+    spacing: 14px;
+    HorizontalLayout {
+        spacing: 12px;
+        PageTitle {
+            text: T.t("nav.calls", T.lang);
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Button {
+            text: T.t("calls.settings", T.lang);
+            clicked => { CallsView.ask(CallsWish.settings); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Button {
+            text: T.t("files.pick", T.lang);
+            clicked => { CallsView.ask(CallsWish.pick-files); }
+        }
+        Button {
+            text: T.t("note.record", T.lang);
+            waits: CallsView.recorded;
+            clicked => { CallsView.ask(CallsWish.record-note); }
+        }
+    }
+    if CallsView.note: NoteCard { }
+    if CallsView.files.length > 0: FilesCard { }
+    search := TextField {
+        label: T.t("calls.search", T.lang);
+        placeholder: T.t("calls.search", T.lang);
+        text <=> CallsView.words;
+        written => { CallsView.asked(CallsWish.search, 0, self.text); }
+        cancelled => {
+            self.text = "";
+            CallsView.asked(CallsWish.search, 0, "");
+        }
+    }
+    if search.too-late: TooLate { }
+    // The place of what is not read yet: otherwise a notice above takes it.
+    if !CallsView.listed: Rectangle { vertical-stretch: 1; }
+    if CallsView.listed && CallsView.rows.length == 0: Nothing {
+        text: CallsView.words == "" ? T.t("calls.empty", T.lang) : T.t("calls.nothing", T.lang);
+        note: CallsView.words == "" ? T.t("calls.emptyNote", T.lang) : "";
+    }
+    if CallsView.rows.length > 0: Rectangle {
+        vertical-stretch: 1;
+        function open(i: int) { CallsView.asked(CallsWish.open, i, CallsView.rows[i].id); }
+        keys := ListKeys {
+            count: CallsView.rows.length;
+            show => { list.ensure-row-visible(self.marked, ScrollBehavior.instant); }
+            chosen => { open(self.marked); }
+        }
+        list := ListView {
+            width: parent.width - 14px;
+            x: 0px;
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: T.t("nav.calls", T.lang);
+            for row[i] in CallsView.rows: Rectangle {
+                accessible-role: list-item;
+                accessible-label: row.title + ", " + row.about + (row.status == "" ? "" : ", " + row.status);
+                accessible-item-index: i;
+                accessible-item-count: CallsView.rows.length;
+                accessible-item-selected: keys.has-focus && keys.marked == i;
+                accessible-action-default => { open(i); }
+                Rectangle {
+                    y: 0px;
+                    height: parent.height - 1px;
+                    border-radius: Theme.r-sm;
+                    background: touch.has-hover ? Theme.hover : transparent;
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border-soft;
+                }
+                VerticalLayout {
+                    padding: 11px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            min-width: 0px;
+                            text: row.title;
+                            color: Theme.strong;
+                            font-size: Theme.body;
+                            font-weight: 500;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: row.status;
+                            color: row.wrong ? Theme.red : Theme.text;
+                            font-size: Theme.small;
+                            horizontal-stretch: 0;
+                        }
+                    }
+                    Text {
+                        text: row.about;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                    if row.found != "": Text {
+                        text: row.found;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                }
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { open(i); }
+                }
+                Marked { on: keys.has-focus && keys.marked == i; }
+            }
+        }
+        ScrollBar {
+            x: parent.width - self.width;
+            height: parent.height;
+            seen: list.visible-height;
+            all: list.content-height;
+            content-y <=> list.content-y;
+        }
+    }
+}
+
+component Question inherits Card {
+    in property <string> ask;
+    in property <string> yes;
+    accessible-role: groupbox;
+    accessible-label: root.ask;
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        spacing: 10px;
+        Text {
+            text: root.ask;
+            color: Theme.strong;
+            font-size: Theme.body;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: root.yes;
+                clicked => { CallsView.ask(CallsWish.agree); }
+            }
+            Button {
+                text: T.t("calls.keep", T.lang);
+                clicked => { CallsView.ask(CallsWish.cancel); }
+            }
+        }
+    }
+}
+
+component PlayButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: T.t("calls.play", T.lang);
+    accessible-action-default => { CallsView.ask(CallsWish.play); }
+    width: Theme.control;
+    height: Theme.control;
+    border-radius: Theme.control / 2;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: touch.has-hover ? Theme.raised : Theme.surface;
+    Path {
+        x: (parent.width - self.width) / 2 + (CallsView.playing ? 0px : 1px);
+        width: 12px;
+        height: 12px;
+        fill: Theme.strong;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: CallsView.playing ? "M 2 1 L 5 1 L 5 11 L 2 11 Z M 7 1 L 10 1 L 10 11 L 7 11 Z" : "M 2 1 L 11 6 L 2 11 Z";
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { CallsView.ask(CallsWish.play); }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (!e.repeat && (e.text == Key.Return || e.text == Key.Space)) {
+                CallsView.ask(CallsWish.play);
+                return accept;
+            }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; radius: Theme.control / 2; }
+}
+
+// Where in the sound it is. A press or the arrows choose another place.
+component PlayPlace inherits Rectangle {
+    property <float> share: CallsView.length > 0 ? clamp(CallsView.at / CallsView.length, 0, 1) : 0;
+    property <float> shown: touch.pressed ? clamp(touch.mouse-x / touch.width, 0, 1) : root.share;
+    function go(at: float) {
+        CallsView.asked(CallsWish.seek, round(clamp(at, 0, CallsView.length) * 1000), "");
+    }
+    accessible-role: slider;
+    accessible-label: T.t("calls.place", T.lang);
+    accessible-value: CallsView.at-text;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: CallsView.length;
+    accessible-action-increment => { root.go(CallsView.at + 5); }
+    accessible-action-decrement => { root.go(CallsView.at - 5); }
+    height: 20px;
+    horizontal-stretch: 1;
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.border;
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.shown;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+    Rectangle {
+        x: (parent.width - self.width) * root.shown;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.accent;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        // Also when it was drawn past the ends.
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.go(CallsView.length * clamp(self.mouse-x / self.width, 0, 1));
+            }
+        }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { root.go(CallsView.at - 5); return accept; }
+            if (e.text == Key.RightArrow) { root.go(CallsView.at + 5); return accept; }
+            if (e.text == Key.Home) { root.go(0); return accept; }
+            reject
+        }
+    }
+    FocusRing { on: focus.has-focus; }
+}
+
+component TalkLine inherits Rectangle {
+    in property <CallLine> line;
+    in property <int> number;
+    // It is the one heard.
+    in property <bool> now;
+    in property <bool> marked;
+    in property <bool> can-play;
+    // The keyboard is wanted back in the list.
+    callback left();
+    accessible-role: list-item;
+    accessible-label: root.line.when + " " + root.line.who + ": " + root.line.text;
+    accessible-item-index: root.number;
+    accessible-item-count: CallsView.lines.length;
+    accessible-item-selected: root.now;
+    accessible-action-default => { root.play(); }
+    function play() {
+        if (root.can-play) { CallsView.asked(CallsWish.play-line, root.number, ""); }
+    }
+    function fix() { CallsView.asked(CallsWish.fix, root.number, ""); }
+
+    border-radius: Theme.r-sm;
+    background: root.now ? Theme.selected : touch.has-hover && root.can-play ? Theme.hover : transparent;
+    touch := TouchArea {
+        enabled: !root.line.fixing;
+        mouse-cursor: root.can-play ? pointer : default;
+        clicked => { root.play(); }
+    }
+    VerticalLayout {
+        padding: 6px;
+        padding-left: 12px;
+        padding-right: 8px;
+        padding-bottom: 9px;
+        spacing: 1px;
+        HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            Text {
+                text: root.line.when;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            Text {
+                min-width: 0px;
+                text: root.line.who;
+                color: root.line.mine ? Theme.accent-text : Theme.strong;
+                font-size: Theme.small;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if CallsView.editable && !root.line.fixing: Rectangle {
+                accessible-role: button;
+                accessible-label: T.t("dictate.fix", T.lang) + ": " + root.line.when;
+                accessible-action-default => { root.fix(); }
+                horizontal-stretch: 0;
+                border-radius: Theme.r-sm;
+                background: on-fix.has-hover ? Theme.hover : transparent;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: T.t("dictate.fix", T.lang);
+                        color: touch.has-hover || on-fix.has-hover || root.marked ? Theme.accent-text : transparent;
+                        font-size: Theme.small;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+                on-fix := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.fix(); }
+                }
+            }
+        }
+        if !root.line.fixing: Text {
+            text: root.line.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        if root.line.fixing: VerticalLayout {
+            padding-right: 4px;
+            spacing: 8px;
+            field := TextField {
+                tall: true;
+                label: T.t("dictate.fix", T.lang) + ": " + root.line.when;
+                init => {
+                    self.text = root.line.draft;
+                    if (root.line.begun) { self.take-focus-at-end(); }
+                }
+                written => { CallsView.asked(CallsWish.write-line, root.number, self.text); }
+                accepted => {
+                    root.left();
+                    CallsView.asked(CallsWish.save-line, root.number, self.text);
+                }
+                cancelled => {
+                    root.left();
+                    CallsView.asked(CallsWish.stop-fix, root.number, "");
+                }
+            }
+            if field.too-late: TooLate { }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: T.t("dictate.fixSave", T.lang);
+                    clicked => {
+                        root.left();
+                        CallsView.asked(CallsWish.save-line, root.number, field.text);
+                    }
+                }
+                Button {
+                    text: T.t("common.cancel", T.lang);
+                    clicked => {
+                        root.left();
+                        CallsView.asked(CallsWish.stop-fix, root.number, "");
+                    }
+                }
+            }
+        }
+    }
+    Marked { on: root.marked; }
+}
+
+component Talk inherits Rectangle {
+    vertical-stretch: 1;
+    property <bool> can-play: CallsView.silent == "";
+    keys := ListKeys {
+        count: CallsView.lines.length;
+        show => { list.ensure-row-visible(self.marked, ScrollBehavior.instant); }
+        chosen => { if (root.can-play) { CallsView.asked(CallsWish.play-line, self.marked, ""); } }
+        corrected => { CallsView.asked(CallsWish.fix, self.marked, ""); }
+    }
+    list := ListView {
+        x: 0px;
+        width: parent.width - 14px;
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: T.t("calls.tabText", T.lang);
+        for line[i] in CallsView.lines: TalkLine {
+            line: line;
+            number: i;
+            now: i == CallsView.now-line;
+            marked: keys.has-focus && keys.marked == i;
+            can-play: root.can-play;
+            left => {
+                keys.marked = i;
+                keys.focus();
+            }
+        }
+    }
+    ScrollBar {
+        x: parent.width - self.width;
+        height: parent.height;
+        seen: list.visible-height;
+        all: list.content-height;
+        content-y <=> list.content-y;
+    }
+}
+
+component OneCall inherits VerticalLayout {
+    property <bool> on-notes;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 6px;
+        BackLink { }
+        Rectangle { horizontal-stretch: 1; }
+        if CallsView.opened: Button {
+            text: T.t("common.copy", T.lang);
+            clicked => { CallsView.ask(CallsWish.copy); }
+        }
+        if CallsView.opened: Select {
+            width: 112px;
+            list-width: 200px;
+            label: T.t("calls.export", T.lang);
+            placeholder: T.t("calls.export", T.lang);
+            // In the order of FORMATS.
+            choices: [
+                T.t("calls.formatTxt", T.lang),
+                T.t("calls.formatMd", T.lang),
+                T.t("calls.formatDocx", T.lang),
+                T.t("calls.formatSrt", T.lang),
+                T.t("calls.formatVtt", T.lang),
+                T.t("calls.formatJson", T.lang),
+            ];
+            current: -1;
+            chosen(i) => { CallsView.asked(CallsWish.export, i, ""); }
+        }
+        if CallsView.opened: Select {
+            width: 80px;
+            list-width: 200px;
+            label: T.t("calls.more", T.lang);
+            placeholder: T.t("calls.more", T.lang);
+            choices: CallsView.menu;
+            current: -1;
+            chosen(i) => { CallsView.ask(CallsView.menu-wishes[i]); }
+        }
+    }
+    if !CallsView.opened && CallsView.not-opened == "": Rectangle { vertical-stretch: 1; }
+    if CallsView.not-opened != "": Nothing {
+        text: CallsView.not-opened;
+        wrong: true;
+    }
+    if CallsView.opened: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 10px;
+        title := TextField {
+            label: T.t("calls.titlePlaceholder", T.lang);
+            placeholder: T.t("calls.titlePlaceholder", T.lang);
+            closed: CallsView.closed;
+            init => { self.text = CallsView.title; }
+            changed closed => { self.text = CallsView.title; }
+            written => { CallsView.asked(CallsWish.write-title, 0, self.text); }
+        }
+        if CallsView.sided: HorizontalLayout {
+            spacing: 8px;
+            TextField {
+                horizontal-stretch: 1;
+                preferred-width: 100px;
+                label: T.t("calls.name", T.lang) + ": " + T.t("calls.me", T.lang);
+                placeholder: T.t("calls.me", T.lang);
+                closed: CallsView.closed;
+                init => { self.text = CallsView.my-name; }
+                changed closed => { self.text = CallsView.my-name; }
+                written => { CallsView.asked(CallsWish.write-name, 0, self.text); }
+            }
+            TextField {
+                horizontal-stretch: 1;
+                preferred-width: 100px;
+                label: T.t("calls.name", T.lang) + ": " + T.t("calls.others", T.lang);
+                placeholder: T.t("calls.others", T.lang);
+                closed: CallsView.closed;
+                init => { self.text = CallsView.their-name; }
+                changed closed => { self.text = CallsView.their-name; }
+                written => { CallsView.asked(CallsWish.write-name, 1, self.text); }
+            }
+        }
+        if title.too-late: TooLate { }
+        if CallsView.not-saved != "": Wrong { text: CallsView.not-saved; }
+        if CallsView.asks == CallsAsks.again: Question {
+            ask: T.t("calls.againAsk", T.lang);
+            yes: T.t("calls.again", T.lang);
+        }
+        if CallsView.asks == CallsAsks.delete-sound: Question {
+            ask: T.t("calls.deleteSoundAsk", T.lang);
+            yes: T.t("calls.deleteSound", T.lang);
+        }
+        if CallsView.asks == CallsAsks.delete: Question {
+            ask: T.t("calls.deleteAsk", T.lang);
+            yes: T.t("calls.delete", T.lang);
+        }
+        if CallsView.told != "": Text {
+            text: CallsView.told;
+            color: CallsView.told-wrong ? Theme.red : Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Segments {
+                label: T.t("nav.calls", T.lang);
+                choices: [T.t("calls.tabText", T.lang), T.t("calls.tabNotes", T.lang)];
+                current: root.on-notes ? 1 : 0;
+                chosen(i) => { root.on-notes = i == 1; }
+            }
+            Text {
+                min-width: 0px;
+                text: CallsView.about;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        if !root.on-notes && CallsView.silent == "": HorizontalLayout {
+            spacing: 12px;
+            PlayButton { }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                PlayPlace { }
+            }
+            Text {
+                text: CallsView.at-text + " / " + CallsView.length-text;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+        if !root.on-notes && CallsView.silent != "": Quiet { text: CallsView.silent; }
+        if !root.on-notes && CallsView.lines.length > 0 && CallsView.status != "": Text {
+            text: CallsView.status;
+            color: CallsView.status-wrong ? Theme.red : Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+        if !root.on-notes && CallsView.lines.length > 0: Talk { }
+        if !root.on-notes && CallsView.lines.length == 0: Nothing {
+            text: CallsView.status;
+            wrong: CallsView.status-wrong;
+        }
+        if root.on-notes: notes := Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, field.height);
+            field := TextField {
+                y: 0px;
+                width: notes.width;
+                least: notes.height;
+                tall: true;
+                enter-breaks: true;
+                label: T.t("calls.tabNotes", T.lang);
+                placeholder: T.t("calls.notesPlaceholder", T.lang);
+                closed: CallsView.closed;
+                init => { self.text = CallsView.notes; }
+                changed closed => { self.text = CallsView.notes; }
+                written => { CallsView.asked(CallsWish.write-notes, 0, self.text); }
+                cursor-at(y) => {
+                    if (y + notes.content-y < 9px) {
+                        notes.content-y = min(0px, 9px - y);
+                    } else if (y + 28px + notes.content-y > notes.height) {
+                        notes.content-y = notes.height - 28px - y;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component CallsSettings inherits VerticalLayout {
+    in property <bool> can-record;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+    spacing: 10px;
+    HorizontalLayout {
+        alignment: start;
+        BackLink { }
+    }
+    scroll := Flickable {
+        vertical-stretch: 1;
+        content-width: self.width;
+        content-height: max(self.height, body.preferred-height);
+        property <int> reveal: Reveal.turn;
+        changed reveal => {
+            if (Reveal.y < self.absolute-position.y + 6px) {
+                self.content-y = min(0px, self.content-y + self.absolute-position.y + 6px - Reveal.y);
+            } else if (Reveal.y + Reveal.height > self.absolute-position.y + self.height - 6px) {
+                self.content-y -= Reveal.y + Reveal.height - self.absolute-position.y - self.height + 6px;
+            }
+        }
+        body := VerticalLayout {
+            x: 0px;
+            width: scroll.width;
+            alignment: start;
+            spacing: 14px;
+            padding: 4px;
+            padding-bottom: 20px;
+            PageTitle { text: T.t("calls.settings", T.lang); }
+            if CallsView.key-number >= 0: Card {
+                KeyRow {
+                    first: true;
+                    text: T.t("call.record", T.lang);
+                    about: T.t("call.keyNote", T.lang);
+                    line: CallsView.key;
+                    can-record: root.can-record;
+                    record => { root.record(CallsView.key-number); }
+                    cancel => { root.cancel(); }
+                    clear => { root.clear(CallsView.key-number); }
+                }
+            }
+            if CallsView.key-number >= 0 && root.hint != "": Quiet { text: root.hint; }
+            ListTitle { text: T.t("call.auto", T.lang); }
+            HorizontalLayout {
+                alignment: start;
+                Segments {
+                    label: T.t("call.auto", T.lang);
+                    // In the order of AUTO.
+                    choices: [T.t("call.autoOff", T.lang), T.t("call.autoAsk", T.lang), T.t("call.autoRecord", T.lang)];
+                    current: CallsView.auto;
+                    chosen(i) => { CallsView.asked(CallsWish.auto, i, ""); }
+                }
+            }
+            Quiet { text: T.t("call.autoNote", T.lang); }
+            if CallsView.browser-note != "": Quiet { text: CallsView.browser-note; }
+            if CallsView.auto != 0: ListTitle { text: T.t("call.programs", T.lang); }
+            if CallsView.auto != 0: Card {
+                for program[i] in CallsView.programs: Row {
+                    first: i == 0;
+                    min-height: 46px;
+                    text: program.name;
+                    Switch {
+                        label: program.name;
+                        on: program.on;
+                        toggled => { CallsView.asked(CallsWish.program, i, ""); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CallsPage inherits Rectangle {
+    in property <bool> can-record;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+    background: Theme.bg;
+    init => { CallsView.ask(CallsWish.arrived); }
+    VerticalLayout {
+        padding: 28px;
+        padding-top: 22px;
+        padding-bottom: 14px;
+        spacing: 14px;
+        @children
+        if CallsView.place == CallsPlace.list: CallsList { vertical-stretch: 1; }
+        if CallsView.place == CallsPlace.call: OneCall { vertical-stretch: 1; }
+        if CallsView.place == CallsPlace.settings: CallsSettings {
+            vertical-stretch: 1;
+            can-record: root.can-record;
+            hint: root.hint;
+            record(i) => { root.record(i); }
+            cancel => { root.cancel(); }
+            clear(i) => { root.clear(i); }
+        }
+    }
+}

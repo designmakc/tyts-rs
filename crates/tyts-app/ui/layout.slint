@@ -1,0 +1,338 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import {
+    Button, Card, Row, Notice, PageTitle, Quiet, Switch, Select, LinkButton, ListTitle, Chip, TextField, TooLate
+} from "widgets.slint";
+import { KeyRow, KeyLine } from "keys.slint";
+
+// A layout of the system, with the key of its own.
+export struct LayoutLine {
+    id: string,
+    name: string,
+    // The number of its key, for `record` and `clear`.
+    number: int,
+    key: KeyLine,
+}
+
+export struct LearnedLine {
+    word: string,
+    text: string,
+}
+
+export enum LayoutWish {
+    // On or off.
+    auto-fix, two-caps, caps-lock, keep-caps, on-pause, full-screen, learn,
+    // Of the order, with a layout's id.
+    earlier, later, leave-out, add,
+    // With a program.
+    leave-program, take-program,
+    // With a word.
+    keep, unkeep, forget-fix, forget-word,
+    forget-all,
+}
+
+export global LayoutView {
+    in property <bool> auto-fix;
+    in property <bool> two-caps;
+    in property <bool> caps-lock;
+    in property <bool> keep-caps;
+    in property <bool> on-pause;
+    in property <bool> full-screen;
+    in property <bool> learn;
+    in property <string> auto-fix-note;
+    in property <KeyLine> switch-key;
+    in property <KeyLine> fix-key;
+    in property <[LayoutLine]> all;
+    // Those the keys go through, and the rest.
+    in property <[LayoutLine]> order;
+    in property <[LayoutLine]> others;
+    in property <[string]> other-names;
+    in property <bool> own-order;
+    in property <[string]> left-out;
+    in property <[string]> programs;
+    in property <[string]> kept;
+    in property <bool> kept-there;
+    in-out property <string> word;
+    in property <[LearnedLine]> fixed;
+    in property <[LearnedLine]> words;
+    in property <string> words-note;
+    // Something the person should know.
+    in property <[string]> notices;
+    callback asked(LayoutWish, string);
+}
+
+// The keys of the layouts, on this page and among all.
+export component LayoutKeys inherits VerticalLayout {
+    // With what the first two do: that speaks of the list on the page of the layouts.
+    in property <bool> explained;
+    in property <bool> can-record;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+    KeyRow {
+        text: T.t("layout.switchKey", T.lang);
+        about: root.explained ? T.t("layout.switchKeyNote", T.lang) : "";
+        line: LayoutView.switch-key;
+        can-record: root.can-record;
+        record => { root.record(4); }
+        cancel => { root.cancel(); }
+        clear => { root.clear(4); }
+    }
+    KeyRow {
+        text: T.t("layout.fixKey", T.lang);
+        about: root.explained ? T.t("layout.fixKeyNote", T.lang) : "";
+        line: LayoutView.fix-key;
+        can-record: root.can-record;
+        record => { root.record(5); }
+        cancel => { root.cancel(); }
+        clear => { root.clear(5); }
+    }
+    for line in LayoutView.all: KeyRow {
+        text: line.name;
+        about: T.t("layout.ownKeyNote", T.lang);
+        line: line.key;
+        can-record: root.can-record;
+        record => { root.record(line.number); }
+        cancel => { root.cancel(); }
+        clear => { root.clear(line.number); }
+    }
+}
+
+component Rule inherits Row {
+    in property <bool> on;
+    in property <LayoutWish> wish;
+    Switch {
+        label: root.text;
+        on: root.on;
+        toggled => { LayoutView.asked(root.wish, ""); }
+    }
+}
+
+component Part inherits VerticalLayout {
+    padding-top: 8px;
+    spacing: 10px;
+}
+
+export component LayoutPage inherits VerticalLayout {
+    // It would switch and fix too.
+    in property <bool> old-tyts;
+    in property <bool> can-record;
+    in property <string> hint;
+    callback record(int);
+    callback cancel();
+    callback clear(int);
+
+    alignment: start;
+    spacing: 16px;
+    if root.old-tyts: Notice { text: T.t("keys.oldTyts", T.lang); }
+    for notice in LayoutView.notices: Notice { text: notice; }
+    PageTitle { text: T.t("nav.layout", T.lang); }
+    Card {
+        Rule {
+            first: true;
+            text: T.t("layout.autoFix", T.lang);
+            about: LayoutView.auto-fix-note;
+            on: LayoutView.auto-fix;
+            wish: LayoutWish.auto-fix;
+        }
+        LayoutKeys {
+            explained: true;
+            can-record: root.can-record;
+            record(i) => { root.record(i); }
+            cancel => { root.cancel(); }
+            clear(i) => { root.clear(i); }
+        }
+    }
+    if root.hint != "": Quiet { text: root.hint; }
+    Quiet { text: T.t("layout.shortWords", T.lang); }
+    Quiet { text: T.t("layout.privacy", T.lang); }
+
+    if LayoutView.all.length > 1: Part {
+        ListTitle { text: T.t("layout.order", T.lang); }
+        Quiet { text: T.t("layout.orderNote", T.lang); }
+        Card {
+            for line[i] in LayoutView.order: Row {
+                first: i == 0;
+                text: line.name;
+                if i > 0: LinkButton {
+                    text: T.t("layout.earlier", T.lang);
+                    label: self.text + ": " + line.name;
+                    clicked => { LayoutView.asked(LayoutWish.earlier, line.id); }
+                }
+                if i < LayoutView.order.length - 1: LinkButton {
+                    text: T.t("layout.later", T.lang);
+                    label: self.text + ": " + line.name;
+                    clicked => { LayoutView.asked(LayoutWish.later, line.id); }
+                }
+                LinkButton {
+                    text: T.t("layout.leaveOut", T.lang);
+                    label: self.text + ": " + line.name;
+                    clicked => { LayoutView.asked(LayoutWish.leave-out, line.id); }
+                }
+            }
+        }
+        if LayoutView.others.length > 0: HorizontalLayout {
+            alignment: start;
+            Select {
+                label: T.t("layout.add", T.lang);
+                placeholder: self.label;
+                choices: LayoutView.other-names;
+                current: -1;
+                chosen(i) => { LayoutView.asked(LayoutWish.add, LayoutView.others[i].id); }
+            }
+        }
+        Quiet {
+            text: LayoutView.own-order ? T.t("layout.orderOwn", T.lang) : T.t("layout.orderLanguages", T.lang);
+        }
+    }
+
+    Part {
+        ListTitle { text: T.t("layout.capitals", T.lang); }
+        Card {
+            Rule {
+                first: true;
+                text: T.t("layout.twoCaps", T.lang);
+                about: T.t("layout.twoCapsNote", T.lang);
+                on: LayoutView.two-caps;
+                wish: LayoutWish.two-caps;
+            }
+            Rule {
+                text: T.t("layout.capsLock", T.lang);
+                about: T.t("layout.capsLockNote", T.lang);
+                on: LayoutView.caps-lock;
+                wish: LayoutWish.caps-lock;
+            }
+            Rule {
+                text: T.t("layout.keepCaps", T.lang);
+                about: T.t("layout.keepCapsNote", T.lang);
+                on: LayoutView.keep-caps;
+                wish: LayoutWish.keep-caps;
+            }
+        }
+        Card {
+            Rule {
+                first: true;
+                text: T.t("layout.onPause", T.lang);
+                about: T.t("layout.onPauseNote", T.lang);
+                on: LayoutView.on-pause;
+                wish: LayoutWish.on-pause;
+            }
+            Rule {
+                text: T.t("layout.fullScreen", T.lang);
+                about: T.t("layout.fullScreenNote", T.lang);
+                on: LayoutView.full-screen;
+                wish: LayoutWish.full-screen;
+            }
+        }
+    }
+
+    Part {
+        ListTitle { text: T.t("layout.programs", T.lang); count: LayoutView.left-out.length; }
+        Quiet { text: T.t("layout.programsNote", T.lang); }
+        if LayoutView.left-out.length == 0: Quiet { text: T.t("layout.programsEmpty", T.lang); }
+        if LayoutView.left-out.length > 0: FlexboxLayout {
+            spacing: 6px;
+            for program in LayoutView.left-out: Chip {
+                text: program;
+                remove: T.t("layout.remove", T.lang) + ": " + program;
+                removed => { LayoutView.asked(LayoutWish.take-program, program); }
+            }
+        }
+        if LayoutView.programs.length > 0: Card {
+            Row {
+                first: true;
+                text: T.t("layout.addProgram", T.lang);
+                about: T.t("layout.addProgramNote", T.lang);
+                Select {
+                    label: T.t("layout.pickProgram", T.lang);
+                    placeholder: self.label;
+                    choices: LayoutView.programs;
+                    current: -1;
+                    chosen(i) => { LayoutView.asked(LayoutWish.leave-program, LayoutView.programs[i]); }
+                }
+            }
+        }
+    }
+
+    Part {
+        ListTitle { text: T.t("layout.kept", T.lang); count: LayoutView.kept.length; }
+        HorizontalLayout {
+            spacing: 8px;
+            field := TextField {
+                horizontal-stretch: 1;
+                min-width: 160px;
+                label: T.t("layout.kept", T.lang);
+                placeholder: T.t("layout.keptPlaceholder", T.lang);
+                text <=> LayoutView.word;
+                accepted => { LayoutView.asked(LayoutWish.keep, LayoutView.word); }
+                cancelled => { LayoutView.word = ""; }
+            }
+            Button {
+                text: T.t("vocab.add", T.lang);
+                clicked => { LayoutView.asked(LayoutWish.keep, LayoutView.word); }
+            }
+        }
+        if field.too-late: TooLate { }
+        if LayoutView.kept-there: Text {
+            text: T.t("layout.keptThere", T.lang);
+            color: Theme.red;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+        if LayoutView.kept.length == 0: Quiet { text: T.t("layout.keptEmpty", T.lang); }
+        if LayoutView.kept.length > 0: Quiet { text: T.t("layout.keptNote", T.lang); }
+        if LayoutView.kept.length > 0: FlexboxLayout {
+            spacing: 6px;
+            for word in LayoutView.kept: Chip {
+                text: word;
+                remove: T.t("layout.remove", T.lang) + ": " + word;
+                removed => { LayoutView.asked(LayoutWish.unkeep, word); }
+            }
+        }
+    }
+
+    Part {
+        Card {
+            Rule {
+                first: true;
+                text: T.t("layout.learn", T.lang);
+                about: T.t("layout.learnNote", T.lang);
+                on: LayoutView.learn;
+                wish: LayoutWish.learn;
+            }
+        }
+        ListTitle { text: T.t("layout.fixedAlways", T.lang); count: LayoutView.fixed.length; }
+        if LayoutView.fixed.length == 0: Quiet { text: T.t("layout.fixedAlwaysEmpty", T.lang); }
+        if LayoutView.fixed.length > 0: FlexboxLayout {
+            spacing: 6px;
+            for line in LayoutView.fixed: Chip {
+                text: line.text;
+                remove: T.t("layout.forget", T.lang) + ": " + line.word;
+                removed => { LayoutView.asked(LayoutWish.forget-fix, line.word); }
+            }
+        }
+        ListTitle { text: T.t("layout.myWords", T.lang); count: LayoutView.words.length; }
+        if LayoutView.words.length == 0: Quiet { text: T.t("layout.myWordsEmpty", T.lang); }
+        if LayoutView.words.length > 0: Quiet { text: LayoutView.words-note; }
+        if LayoutView.words.length > 0: FlexboxLayout {
+            spacing: 6px;
+            for line in LayoutView.words: Chip {
+                text: line.text;
+                remove: T.t("layout.forget", T.lang) + ": " + line.word;
+                removed => { LayoutView.asked(LayoutWish.forget-word, line.word); }
+            }
+        }
+        Card {
+            Row {
+                first: true;
+                text: T.t("layout.forgetAll", T.lang);
+                about: T.t("layout.forgetAllNote", T.lang);
+                Button {
+                    text: T.t("layout.forget", T.lang);
+                    label: T.t("layout.forgetAll", T.lang);
+                    clicked => { LayoutView.asked(LayoutWish.forget-all, ""); }
+                }
+            }
+        }
+    }
+}

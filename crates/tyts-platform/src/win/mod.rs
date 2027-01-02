@@ -1,5 +1,36 @@
+mod about;
 mod access;
+mod awake;
+mod field;
+mod front;
 mod hook;
+mod keyboards;
+mod login;
+mod micusers;
+mod ocr;
+mod paste;
+mod quit;
+mod screens;
+mod snip;
+mod space;
+mod tap;
+#[cfg(test)]
+mod testing;
+mod typing;
 
-pub use access::{access, open_access_settings};
-pub use hook::{Running, start};
+pub use about::{account, computer_names, system_name};
+pub use access::{access, ask_for_microphone, open_access_settings};
+pub use awake::Awake;
+pub use field::{field_kind, selected_text};
+pub use front::{InFront, pointer};
+pub use hook::{Running, Waker, start};
+pub use keyboards::{Desktop, keyboards};
+pub use login::Login;
+pub use micusers::microphone_users;
+pub use ocr::{read_picture_if_asked, recognize_while};
+pub use paste::{Pasting, front_window};
+pub use quit::on_quit;
+pub use screens::{float_over, screens};
+pub use space::free_space;
+pub use tap::computer;
+pub use typing::press;

@@ -1,6 +1,119 @@
 import { Theme, ThemeChoice } from "theme.slint";
 import { T } from "phrases.slint";
-import { Card, Row, Segments, Select, PageTitle } from "widgets.slint";
+import {
+    Button, Card, LinkButton, ListTitle, Quiet, Reveal, Row, Segments, Select, Switch, PageTitle, TextField, TooLate
+} from "widgets.slint";
+
+export enum GeneralWish {
+    at-login,
+    save-backup, open-backup, ask-reset,
+    // The answers to the question asked.
+    agree, cancel,
+    save-report, show-report, show-folder,
+}
+
+export enum GeneralAsks { nothing, restore, reset }
+
+// The work with the disk that goes on.
+export enum GeneralGoing { nothing, backup, restore, reset, report }
+
+export global GeneralView {
+    in property <GeneralAsks> asks;
+    in property <GeneralGoing> going;
+    // No button here begins anything: something goes on, or the system's window is open.
+    in property <bool> waits;
+    // Tyts opens at login.
+    in property <bool> at-login;
+    // The system has said whether it does.
+    in property <bool> login-known;
+    // Not to be pressed now.
+    in property <bool> login-waits;
+    in property <string> login-about;
+    in property <string> login-wrong;
+    // What the backup holds.
+    in property <string> holds;
+    // What came of each: what went well, and what is wrong.
+    in property <string> backup-done;
+    in property <string> backup-wrong;
+    in property <string> reset-done;
+    in property <string> reset-wrong;
+    in property <string> report-done;
+    in property <string> report-wrong;
+    // Tyts has a folder of its own.
+    in property <bool> has-folder;
+    in property <string> version;
+    // What the person writes for the report.
+    in-out property <string> message;
+    callback asked(GeneralWish, string);
+    public function ask(wish: GeneralWish) { self.asked(wish, self.message); }
+}
+
+component Part inherits VerticalLayout {
+    padding-top: 8px;
+    spacing: 10px;
+}
+
+// Over the field, and over the list.
+component Caption inherits Text {
+    color: Theme.strong;
+    font-size: Theme.body;
+    font-weight: 500;
+    wrap: word-wrap;
+}
+
+// What came of it. The page scrolls to show it.
+component Outcome inherits Text {
+    in property <bool> wrong;
+    color: root.wrong ? Theme.red : Theme.text;
+    font-size: Theme.small;
+    wrap: word-wrap;
+    accessible-role: text;
+    accessible-label: root.text;
+    init => { Reveal.show(self.absolute-position.y, self.height); }
+}
+
+// Before something is replaced.
+component Question inherits Card {
+    in property <string> ask;
+    in property <string> more;
+    in property <string> note;
+    in property <string> yes;
+    accessible-role: groupbox;
+    accessible-label: root.ask;
+    init => { Reveal.show(self.absolute-position.y, self.height); }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        Text {
+            text: root.ask;
+            color: Theme.strong;
+            font-size: Theme.body;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        if root.more != "": Text {
+            text: root.more;
+            color: Theme.text;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+        Quiet { text: root.note; }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: root.yes;
+                waits: GeneralView.waits;
+                clicked => { GeneralView.ask(GeneralWish.agree); }
+            }
+            Button {
+                text: T.t("common.cancel", T.lang);
+                clicked => { GeneralView.ask(GeneralWish.cancel); }
+            }
+        }
+    }
+}
 
 export component GeneralPage inherits VerticalLayout {
     in property <[string]> native-names;
@@ -46,5 +159,137 @@ export component GeneralPage inherits VerticalLayout {
                 chosen(i) => { root.native-chosen(i); }
             }
         }
+        Row {
+            text: T.t("settings.atLogin", T.lang);
+            about: GeneralView.login-about;
+            note: GeneralView.login-wrong;
+            Switch {
+                label: T.t("settings.atLogin", T.lang);
+                about: GeneralView.login-about;
+                on: GeneralView.at-login;
+                enabled: GeneralView.login-known;
+                waits: GeneralView.login-waits;
+                toggled => { GeneralView.ask(GeneralWish.at-login); }
+            }
+        }
+    }
+
+    Part {
+        ListTitle { text: T.t("backup.title", T.lang); }
+        Quiet { text: T.t("backup.note", T.lang); }
+        Quiet { text: T.t("backup.private", T.lang); }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: T.t("backup.save", T.lang);
+                waits: GeneralView.waits;
+                clicked => { GeneralView.ask(GeneralWish.save-backup); }
+            }
+            Button {
+                text: T.t("backup.open", T.lang);
+                waits: GeneralView.waits;
+                clicked => { GeneralView.ask(GeneralWish.open-backup); }
+            }
+        }
+        if GeneralView.going == GeneralGoing.backup: Outcome { text: T.t("call.saving", T.lang); }
+        if GeneralView.going == GeneralGoing.restore: Outcome { text: T.t("badge.opening", T.lang); }
+        if GeneralView.asks == GeneralAsks.restore: Question {
+            ask: T.t("backup.ask", T.lang);
+            more: GeneralView.holds;
+            note: T.t("backup.askNote", T.lang);
+            yes: T.t("backup.restore", T.lang);
+        }
+        if GeneralView.backup-done != "": Outcome { text: GeneralView.backup-done; }
+        if GeneralView.backup-wrong != "": Outcome { text: GeneralView.backup-wrong; wrong: true; }
+    }
+
+    Part {
+        ListTitle { text: T.t("reset.title", T.lang); }
+        Quiet { text: T.t("reset.note", T.lang); }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: T.t("reset.do", T.lang);
+                waits: GeneralView.waits;
+                label: T.t("reset.title", T.lang);
+                clicked => { GeneralView.ask(GeneralWish.ask-reset); }
+            }
+        }
+        if GeneralView.going == GeneralGoing.reset: Outcome { text: T.t("badge.opening", T.lang); }
+        if GeneralView.asks == GeneralAsks.reset: Question {
+            ask: T.t("reset.ask", T.lang);
+            note: T.t("reset.askNote", T.lang);
+            yes: T.t("reset.do", T.lang);
+        }
+        if GeneralView.reset-done != "": Outcome { text: GeneralView.reset-done; }
+        if GeneralView.reset-wrong != "": Outcome { text: GeneralView.reset-wrong; wrong: true; }
+    }
+
+    Part {
+        ListTitle { text: T.t("report.title", T.lang); }
+        Caption { text: T.t("report.what", T.lang); }
+        field := TextField {
+            tall: true;
+            enter-breaks: true;
+            label: T.t("report.what", T.lang);
+            placeholder: T.t("report.placeholder", T.lang);
+            text <=> GeneralView.message;
+        }
+        if field.too-late: TooLate { }
+        Quiet { text: T.t("report.anyLanguage", T.lang); }
+        Caption { text: T.t("report.holds", T.lang); }
+        Card {
+            Row {
+                first: true;
+                text: T.t("report.log", T.lang);
+                about: T.t("report.logNote", T.lang);
+            }
+            Row {
+                text: T.t("report.computer", T.lang);
+                about: T.t("report.computerNote", T.lang);
+            }
+            Row {
+                text: T.t("report.settings", T.lang);
+                about: T.t("report.settingsNote", T.lang);
+            }
+        }
+        Quiet { text: T.t("report.never", T.lang); }
+        Quiet { text: T.t("report.saveNote", T.lang); }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: T.t("report.save", T.lang);
+                waits: GeneralView.waits;
+                clicked => { GeneralView.ask(GeneralWish.save-report); }
+            }
+        }
+        if GeneralView.going == GeneralGoing.report: Outcome { text: T.t("call.saving", T.lang); }
+        if GeneralView.report-done != "": Outcome { text: GeneralView.report-done; }
+        if GeneralView.report-done != "": HorizontalLayout {
+            alignment: start;
+            LinkButton {
+                text: T.t("report.showInFolder", T.lang);
+                clicked => { GeneralView.ask(GeneralWish.show-report); }
+            }
+        }
+        if GeneralView.report-wrong != "": Outcome { text: GeneralView.report-wrong; wrong: true; }
+        if GeneralView.has-folder: Card {
+            Row {
+                first: true;
+                text: T.t("report.folder", T.lang);
+                about: T.t("report.folderNote", T.lang);
+                Button {
+                    text: T.t("tray.open", T.lang);
+                    label: self.text + ": " + T.t("report.folder", T.lang);
+                    clicked => { GeneralView.ask(GeneralWish.show-folder); }
+                }
+            }
+        }
+    }
+
+    Part {
+        Quiet { text: GeneralView.version; }
+        Quiet { text: T.t("about.local", T.lang); }
     }
 }

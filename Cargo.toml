@@ -30,6 +30,13 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# A backtrace still names lines. Full debug information made the shared build folder grow by gigabytes an hour.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Recognition without optimization is too slow to test with.
 [profile.dev.package.tinyasr]
 opt-level = 3

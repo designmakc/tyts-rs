@@ -30,6 +30,10 @@ pub fn access(p: Permission) -> Access {
     }
 }
 
+pub fn ask_for_microphone(answered: impl FnOnce(bool) + Send + 'static) {
+    answered(access(Permission::Microphone) == Access::Allowed);
+}
+
 /// A switch never touched, or an old Windows without it, denies nothing.
 fn denied(root: HKEY, key: PCWSTR) -> bool {
     let mut value = [0u16; 16];
@@ -76,6 +80,14 @@ mod tests {
         assert_ne!(access(Permission::Microphone), Access::NotAsked);
         assert_eq!(access(Permission::Accessibility), Access::Allowed);
         assert_eq!(access(Permission::ScreenRecording), Access::Allowed);
+    }
+
+    #[test]
+    fn asking_for_the_microphone_tells_what_the_switches_say() {
+        let (tell, told) = std::sync::mpsc::channel();
+        ask_for_microphone(move |yes| tell.send(yes).unwrap());
+        let allowed = access(Permission::Microphone) == Access::Allowed;
+        assert_eq!(told.try_recv(), Ok(allowed));
     }
 
     #[test]

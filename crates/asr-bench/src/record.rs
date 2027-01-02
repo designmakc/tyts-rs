@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -106,6 +106,20 @@ fn session(
     let _lock = lock(samples)?; // until the end
     let done = manifest::parse(&manifest_text(samples)?)
         .map_err(|e| format!("samples/manifest.tsv, {e}"))?;
+    for phrase in phrases {
+        // On most disks names that differ only in case are one file.
+        let taken = done.iter().find(|d| {
+            d.id != phrase.id
+                && (d.id.eq_ignore_ascii_case(&phrase.id)
+                    || d.file.eq_ignore_ascii_case(&phrase.file))
+        });
+        if let Some(d) = taken {
+            return Err(format!(
+                "Имя занято: в списке {} ({}), в samples/manifest.tsv {} ({}). Измените id в списке.",
+                phrase.id, phrase.file, d.id, d.file
+            ));
+        }
+    }
     let mut recorded = Vec::new();
     for phrase in phrases {
         let file = samples.join(&phrase.file);
@@ -248,17 +262,35 @@ const WAV: hound::WavSpec = hound::WavSpec {
 };
 
 /// The file first, then its line: Both appear whole or not at all,
-/// and the next start adds the line that is missing.
+/// and the next start adds the line that is missing. A file that is already there is never replaced.
 fn keep(phrase: &Recording, sound: &[f32], samples: &Path) -> Result<(), String> {
-    replace(&samples.join(&phrase.file), |part| {
-        let mut wav = hound::WavWriter::create(part, WAV).map_err(|e| e.to_string())?;
-        for x in sound {
-            let x = (x * 32768.0).clamp(-32768.0, 32767.0) as i16;
-            wav.write_sample(x).map_err(|e| e.to_string())?;
-        }
-        wav.finalize().map_err(|e| e.to_string())
+    let file = samples.join(&phrase.file);
+    let part = part_of(&file);
+    let failed = |e: io::Error| format!("{}: {e}", file.display());
+    // It may be a second name of a good recording: writing into it would spoil that one.
+    match fs::remove_file(&part) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    write_wav(&part, sound).map_err(|e| format!("{}: {e}", file.display()))?;
+    // Unlike a rename, a link does not replace.
+    fs::hard_link(&part, &file).map_err(|e| {
+        format!(
+            "{}: {e}. Готовый файл не заменяется, новая запись осталась в {}.",
+            file.display(),
+            part.display()
+        )
     })?;
+    fs::remove_file(&part).map_err(failed)?;
     add_line(phrase, samples)
+}
+
+fn write_wav(path: &Path, sound: &[f32]) -> Result<(), hound::Error> {
+    let mut wav = hound::WavWriter::create(path, WAV)?;
+    for x in sound {
+        wav.write_sample((x * 32768.0).clamp(-32768.0, 32767.0) as i16)?;
+    }
+    wav.finalize()
 }
 
 /// Adds the phrase to `manifest.tsv`, in place of its old line.
@@ -276,19 +308,18 @@ fn add_line(phrase: &Recording, samples: &Path) -> Result<(), String> {
         phrase.file,
         phrase.reference
     );
-    replace(&samples.join("manifest.tsv"), |part| {
-        fs::write(part, &lines).map_err(|e| e.to_string())
-    })
+    let path = samples.join("manifest.tsv");
+    let part = part_of(&path);
+    fs::write(&part, lines)
+        .and_then(|()| fs::rename(&part, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Writes a file next to `path` and puts it in its place.
-fn replace(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+/// Where a file is written before it is whole.
+fn part_of(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
-    let part = Path::new(&part);
-    write(part)
-        .and_then(|()| fs::rename(part, path).map_err(|e| e.to_string()))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    part.into()
 }
 
 /// Records with the system's microphone until Enter.
@@ -386,9 +417,6 @@ fn to_16k_mono(sound: &[f32], channels: usize, rate: u32) -> Result<Vec<f32>, St
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-
     use super::*;
     use crate::manifest::{self, Group};
 
@@ -634,6 +662,61 @@ mod tests {
             assert_eq!(fs::read(&file).unwrap(), bad);
         }
         assert_eq!(folder.ids(), ["a", "b", "c"]);
+    }
+
+    /// On most disks of a Mac and of Windows `A.wav` and `a.wav` are one file.
+    #[test]
+    fn names_that_differ_only_in_case_are_refused_before_recording() {
+        let error = phrases("a\tru\tru\tДа\nA\tru\tru\tНет\n").unwrap_err();
+        assert!(error.contains("line 2"), "{error}");
+
+        for line in ["A\tru\tru\tA.wav\tтайна\n", "other\tru\tru\tA.wav\tтайна\n"] {
+            let folder = Folder::new("case");
+            fs::write(folder.0.join("manifest.tsv"), line).unwrap();
+            let (done, captures, _) = play(&folder, "\n\nq\n");
+            let error = done.unwrap_err();
+            assert!(
+                error.contains("a.wav") && error.contains("A.wav"),
+                "{error}"
+            );
+            assert!(!error.contains("тайна"), "{error}");
+            assert_eq!(captures, 0);
+            assert_eq!(folder.manifest(), line);
+            assert_eq!(folder.files(), ["manifest.tsv"]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_appeared_meanwhile_is_not_replaced() {
+        let folder = Folder::new("appeared");
+        let file = folder.0.join("a.wav");
+        let error = session(
+            &phrases(LIST).unwrap(),
+            &folder.0,
+            &mut "\n\nq\n".as_bytes(),
+            &mut Vec::new(),
+            &mut |_, _| {
+                fs::write(&file, "good").unwrap();
+                Ok(tone(8_000, 16_000, 1))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("a.wav.part"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"good");
+        assert_eq!(folder.files(), ["a.wav", "a.wav.part"]);
+        check_whole(&folder.0.join("a.wav.part")).unwrap();
+    }
+
+    /// A stop between the two steps of `keep` leaves two names of one file.
+    #[test]
+    fn an_old_part_is_not_written_through() {
+        let folder = Folder::new("part");
+        let moved = folder.0.join("moved.wav");
+        fs::write(&moved, "good").unwrap();
+        fs::hard_link(&moved, folder.0.join("a.wav.part")).unwrap();
+        play(&folder, "\n\nq\n").0.unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"good");
+        assert_eq!(folder.files(), ["a.wav", "manifest.tsv", "moved.wav"]);
     }
 
     /// It may be a good one: nothing is advised to be done with it.

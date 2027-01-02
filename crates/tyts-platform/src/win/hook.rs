@@ -1,16 +1,19 @@
 //! Low-level keyboard and mouse hooks on a thread of their own.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tyts_core::Side;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -21,28 +24,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
     MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PostThreadMessageW, RegisterClassW, SetTimer,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_POPUP, WTS_SESSION_UNLOCK,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_POPUP, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::held::{Held, Key};
-use crate::{HookError, HookEvent, Input, Verdict};
+use crate::{HookError, HookEvent, Input, Pointer, Verdict, marks};
 
-/// The mark of the keys Tyts types itself. The hook skips every sent key, whoever sent it: this
-/// one tells old Tyts, which may run beside, that it is no key of the person's.
-const OWN: usize = 0x2a7a;
 /// A key a test sends in the person's place.
 #[cfg(test)]
-const TEST: usize = 0x7e57;
+const TEST: u32 = 0x7e57;
 /// Types nothing; AutoHotkey's choice too.
-const EMPTY_KEY: u16 = 0xe8;
+pub const EMPTY_KEY: u16 = 0xe8;
 /// Ctrl and Shift that nobody pressed: Windows makes up a left Ctrl for AltGr, and lets Shift go
 /// around a key of the number pad.
 const MADE_UP: [u32; 3] = [0x21d, 0x22a, 0x236];
 /// To this thread: the hooks may have been lost.
 const RESTART: u32 = WM_APP;
+/// To this thread: a `Waker` was called.
+const WAKE: u32 = WM_APP + 1;
 /// The timer that asks to be told of unlocking until Windows agrees.
 const ASK_AGAIN: usize = 1;
 const ASK_AGAIN_MS: u32 = 5000;
@@ -57,7 +59,62 @@ thread_local! {
 
 pub struct Running {
     thread_id: u32,
+    waker: Waker,
     thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Default)]
+pub struct Waker(Arc<Waking>);
+
+#[derive(Default)]
+struct Waking {
+    /// Called, and the handler not told yet.
+    called: AtomicBool,
+    /// While the thread lives: Windows gives its number to another one later.
+    thread: Mutex<Option<u32>>,
+    /// The same number, for that thread itself; 0 when it has ended.
+    own: AtomicU32,
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        // Called already: the thread is yet to take that back, and then sees what came before
+        // this call too.
+        if self.0.called.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Refused, to a full queue for one, it is no loss: `called` is looked at after every
+        // message.
+        let post = |thread| {
+            // SAFETY: passes numbers only.
+            let _ = unsafe { PostThreadMessageW(thread, WAKE, WPARAM(0), LPARAM(0)) };
+        };
+        // SAFETY: only asks the system.
+        let this = unsafe { GetCurrentThreadId() };
+        // The hook's own thread must wait for no one, and while it asks it has not ended.
+        if self.0.own.load(Ordering::Acquire) == this {
+            post(this);
+        } else if let Some(thread) = *self.0.lock() {
+            post(thread);
+        }
+    }
+}
+
+impl Waking {
+    /// The hook's thread waits for it only as it begins and ends.
+    fn lock(&self) -> MutexGuard<'_, Option<u32>> {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Running {
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for Running {
@@ -79,27 +136,35 @@ pub fn start(
     handler: impl FnMut(HookEvent) -> Verdict + Send + 'static,
 ) -> Result<Running, HookError> {
     let (ready, started) = sync_channel(1);
+    let waker = Waker::default();
+    let its = waker.clone();
     let thread = thread::Builder::new()
         .name("keys".into())
-        .spawn(move || run(Box::new(handler), &ready))
+        .spawn(move || run(Box::new(handler), &its.0, &ready))
         .map_err(|e| HookError::System(e.raw_os_error().unwrap_or(0)))?;
     // The thread is gone without a word only if it panicked.
     let thread_id = started.recv().unwrap_or(Err(HookError::System(0)))?;
     Ok(Running {
         thread_id,
+        waker,
         thread: Some(thread),
     })
 }
 
-fn run(handler: Handler, ready: &SyncSender<Result<u32, HookError>>) {
+fn run(handler: Handler, waking: &Waking, ready: &SyncSender<Result<u32, HookError>>) {
     KEYS.set(Some(Keys::new(handler)));
     let started = Window::new().and_then(|window| Ok((window, Hooks::set()?)));
     match started {
         Ok((_window, hooks)) => {
             // SAFETY: only asks the system. The window has given this thread its message queue.
-            if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
-                listen(hooks);
+            let this = unsafe { GetCurrentThreadId() };
+            waking.own.store(this, Ordering::Release);
+            *waking.lock() = Some(this);
+            if ready.send(Ok(this)).is_ok() {
+                listen(hooks, waking);
             }
+            waking.own.store(0, Ordering::Release);
+            *waking.lock() = None;
         }
         Err(e) => {
             let _ = ready.send(Err(HookError::System(e.code().0)));
@@ -109,21 +174,29 @@ fn run(handler: Handler, ready: &SyncSender<Result<u32, HookError>>) {
 }
 
 /// Runs until WM_QUIT. Windows calls the hooks while this thread waits for a message.
-fn listen(mut hooks: Hooks) {
+fn listen(mut hooks: Hooks, waking: &Waking) {
     let mut msg = MSG::default();
     // SAFETY: `msg` is ours and alive for the call.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.message != RESTART {
+        match msg.message {
+            // The new ones come first: if Windows refuses them, the old ones may still work. Both
+            // never hear one key, as nothing is heard until the next message is waited for.
+            RESTART => {
+                if let Ok(new) = Hooks::set() {
+                    hooks = new;
+                }
+                with_keys(|k| k.held.restarted());
+            }
+            WAKE => {}
             // SAFETY: a message just received.
-            unsafe { DispatchMessageW(&msg) };
-            continue;
+            _ => unsafe {
+                DispatchMessageW(&msg);
+            },
         }
-        // The new ones come first: if Windows refuses them, the old ones may still work. Both
-        // never hear one key, as nothing is heard until the next message is waited for.
-        if let Ok(new) = Hooks::set() {
-            hooks = new;
+        // Taken back before the handler is told: a call meanwhile tells it once more.
+        if waking.called.swap(false, Ordering::AcqRel) {
+            with_keys(Keys::woken);
         }
-        with_keys(|k| k.held.restarted());
     }
     drop(hooks);
 }
@@ -280,7 +353,7 @@ fn with_keys<R>(f: impl FnOnce(&mut Keys<Handler>) -> R) -> Option<R> {
 
 /// Whether a key is down, as of the last event: Windows notes this one only after the hook.
 /// https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc
-fn pressed(vk: u16) -> bool {
+pub fn pressed(vk: u16) -> bool {
     // SAFETY: only asks the system.
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
@@ -294,18 +367,18 @@ fn release_behind_an_empty_key(key: &KBDLLHOOKSTRUCT) -> [INPUT; 3] {
         KEYBD_EVENT_FLAGS(0)
     };
     [
-        input(EMPTY_KEY, 0, KEYBD_EVENT_FLAGS(0), OWN),
-        input(EMPTY_KEY, 0, KEYEVENTF_KEYUP, OWN),
+        input(EMPTY_KEY, 0, KEYBD_EVENT_FLAGS(0), marks::TYPED),
+        input(EMPTY_KEY, 0, KEYEVENTF_KEYUP, marks::TYPED),
         input(
             key.vkCode as u16,
             key.scanCode as u16,
             KEYEVENTF_KEYUP | extended,
-            OWN,
+            marks::TYPED,
         ),
     ]
 }
 
-fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
+pub fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -314,17 +387,25 @@ fn input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: mark,
+                dwExtraInfo: mark as usize,
             },
         },
     }
 }
 
 /// Whether Windows took them all.
-fn send(inputs: &[INPUT]) -> bool {
-    // SAFETY: a slice of INPUTs with the size of one.
-    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+pub fn send(inputs: &[INPUT]) -> bool {
+    sent(inputs) == inputs.len()
 }
+
+/// How many of the first ones Windows took.
+pub fn sent(inputs: &[INPUT]) -> usize {
+    // SAFETY: a slice of INPUTs with the size of one.
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
+}
+
+/// An event may come out of turn, this much older than the last one at most.
+const OUT_OF_TURN_MS: u32 = 60_000;
 
 /// Windows' own clock wraps around after 49 days; this one goes on.
 #[derive(Default)]
@@ -336,13 +417,20 @@ struct Clock {
 impl Clock {
     fn at(&mut self, time: u32) -> u64 {
         let passed = time.wrapping_sub(self.last.unwrap_or(time));
-        // More than half the circle: an event a little older than the last one.
-        if passed < u32::MAX / 2 {
+        // Almost the whole circle: an event a little older than the last one. Anything less is
+        // time without input, asleep for weeks for one.
+        if passed < u32::MAX - OUT_OF_TURN_MS {
             self.now += u64::from(passed);
             self.last = Some(time);
         }
         self.now
     }
+}
+
+/// Windows' clock. A program may put any time on what it sends: theirs is not looked at.
+fn now() -> u32 {
+    // SAFETY: takes nothing, gives a number.
+    unsafe { GetTickCount() }
 }
 
 /// Reads Windows' events for the handler.
@@ -366,18 +454,42 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
         info: &KBDLLHOOKSTRUCT,
         pressed: impl Fn(u16) -> bool,
     ) -> Verdict {
-        let sent = info.flags.contains(LLKHF_INJECTED);
-        if (sent && !by_a_test(info.dwExtraInfo)) || MADE_UP.contains(&info.scanCode) {
-            return Verdict::Pass;
-        }
         let Ok(vk) = u16::try_from(info.vkCode) else {
             return Verdict::Pass;
         };
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if info.flags.contains(LLKHF_INJECTED) && !by_a_test(info.dwExtraInfo) {
+            return self.sent(vk, down, info.dwExtraInfo);
+        }
+        if MADE_UP.contains(&info.scanCode) {
+            return Verdict::Pass;
+        }
         let at_ms = self.clock.at(info.time);
         let repeat = self.held.repeats(vk, at_ms) || pressed(vk);
         let is_down = |k: Key| k.still_kept(at_ms) || pressed(k.code);
         self.held.key(vk, vk, down, repeat, at_ms, is_down)
+    }
+
+    fn woken(&mut self) {
+        let at_ms = self.clock.at(now());
+        self.held.tell(HookEvent::Woken { at_ms });
+    }
+
+    /// A key some program sent.
+    fn sent(&mut self, vk: u16, down: bool, mark: usize) -> Verdict {
+        let at_ms = self.clock.at(now());
+        match u32::try_from(mark) {
+            Ok(marks::TYPED | marks::PASTE) => {}
+            Ok(marks::AGAIN) => return self.held.replayed(vk, down, at_ms),
+            Ok(marks::END) => {
+                self.held.tell(HookEvent::Typed { at_ms });
+                return Verdict::Take;
+            }
+            _ => {
+                self.held.tell(HookEvent::Foreign { vk, down, at_ms });
+            }
+        }
+        Verdict::Pass
     }
 
     fn mouse(
@@ -386,9 +498,37 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
         info: &MSLLHOOKSTRUCT,
         pressed: impl Fn(u16) -> bool,
     ) -> Verdict {
-        if info.flags & LLMHF_INJECTED != 0 && !by_a_test(info.dwExtraInfo) {
-            return Verdict::Pass;
+        let kind = match message {
+            WM_LBUTTONDOWN => Some(Pointer::LeftDown),
+            WM_LBUTTONUP => Some(Pointer::LeftUp),
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => Some(Pointer::Other),
+            WM_XBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => None,
+            // A mere move among them: nothing more is done for it.
+            _ => return Verdict::Pass,
+        };
+        let sent = info.flags & LLMHF_INJECTED != 0 && !by_a_test(info.dwExtraInfo);
+        let at_ms = self.clock.at(if sent { now() } else { info.time });
+        let verdict = if sent {
+            Verdict::Pass
+        } else {
+            self.by_the_person(message, info, at_ms, pressed)
+        };
+        if let Some(kind) = kind
+            && verdict != Verdict::Take
+        {
+            let POINT { x, y } = info.pt;
+            self.held.tell(HookEvent::Pointer { kind, x, y, at_ms });
         }
+        verdict
+    }
+
+    fn by_the_person(
+        &mut self,
+        message: u32,
+        info: &MSLLHOOKSTRUCT,
+        at_ms: u64,
+        pressed: impl Fn(u16) -> bool,
+    ) -> Verdict {
         let input = match message {
             WM_XBUTTONDOWN | WM_XBUTTONUP => Input::Mouse {
                 // The high word names the button.
@@ -402,10 +542,8 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 Input::OtherMouse
             }
-            // A mere move among them: nothing more is done for it.
             _ => return Verdict::Pass,
         };
-        let at_ms = self.clock.at(info.time);
         let is_down = |k: Key| k.still_kept(at_ms) || pressed(k.code);
         let verdict = self.held.mouse(input, at_ms, is_down);
         if input == Input::OtherMouse {
@@ -418,7 +556,7 @@ impl<F: FnMut(HookEvent) -> Verdict> Keys<F> {
 
 #[cfg(test)]
 fn by_a_test(mark: usize) -> bool {
-    mark == TEST
+    mark == TEST as usize
 }
 
 #[cfg(not(test))]
@@ -431,23 +569,15 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::mpsc::{Receiver, channel};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::System::Threading::AttachThreadInput;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-        SetFocus,
-    };
-    use windows::Win32::UI::Input::{
-        RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_DEVNOTIFY, RIDEV_REMOVE,
-        RegisterRawInputDevices,
+        INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        KBDLLHOOKSTRUCT_FLAGS, PM_REMOVE, PeekMessageW, PostMessageW, SetForegroundWindow,
-        WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYUP, WS_EX_TOPMOST, WS_VISIBLE,
+        FindWindowW, PostMessageW, WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYUP,
     };
+
+    use super::super::testing::{Front, pump, real_windows};
 
     const A: u32 = 0x41;
     const LCTRL: u32 = 0xa2;
@@ -461,10 +591,10 @@ mod tests {
         }
     }
 
-    fn sent(vk: u32, mark: usize) -> KBDLLHOOKSTRUCT {
+    fn sent(vk: u32, mark: u32) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {
             flags: LLKHF_INJECTED,
-            dwExtraInfo: mark,
+            dwExtraInfo: mark as usize,
             ..key(vk)
         }
     }
@@ -484,6 +614,24 @@ mod tests {
             answer
         };
         (Keys::new(handler), hears)
+    }
+
+    fn timeless(event: HookEvent) -> HookEvent {
+        let at_ms = 0;
+        match event {
+            HookEvent::Input { input, .. } => HookEvent::Input { input, at_ms },
+            HookEvent::Restarted => HookEvent::Restarted,
+            HookEvent::Replayed { input, .. } => HookEvent::Replayed { input, at_ms },
+            HookEvent::Foreign { vk, down, .. } => HookEvent::Foreign { vk, down, at_ms },
+            HookEvent::Pointer { kind, x, y, .. } => HookEvent::Pointer { kind, x, y, at_ms },
+            HookEvent::Typed { .. } => HookEvent::Typed { at_ms },
+            HookEvent::Woken { .. } => HookEvent::Woken { at_ms },
+        }
+    }
+
+    fn pointer(kind: Pointer) -> HookEvent {
+        let (x, y, at_ms) = (0, 0, 0);
+        HookEvent::Pointer { kind, x, y, at_ms }
     }
 
     fn told(input: Input) -> HookEvent {
@@ -516,9 +664,9 @@ mod tests {
     }
 
     #[test]
-    fn sent_and_made_up_keys_go_past() {
+    fn what_tyts_types_and_pastes_and_made_up_keys_go_past() {
         let (mut keys, hears) = keys(Verdict::Take);
-        for mark in [0, OWN, 0x2a7b, 0x2a7c] {
+        for mark in [marks::TYPED, marks::PASTE] {
             let sent = sent(A, mark);
             assert_eq!(keys.key(WM_KEYDOWN, &sent, |_| false), Verdict::Pass);
         }
@@ -529,11 +677,6 @@ mod tests {
             };
             assert_eq!(keys.key(WM_KEYDOWN, &made_up, |_| false), Verdict::Pass);
         }
-        let lower = KBDLLHOOKSTRUCT {
-            flags: KBDLLHOOKSTRUCT_FLAGS(0x12),
-            ..key(A)
-        };
-        assert_eq!(keys.key(WM_KEYDOWN, &lower, |_| false), Verdict::Pass);
         assert_eq!(hears.try_iter().count(), 0);
     }
 
@@ -555,7 +698,8 @@ mod tests {
             let sent = release_behind_an_empty_key(&alt).map(|i| {
                 // SAFETY: made as a keyboard's.
                 let k = unsafe { i.Anonymous.ki };
-                assert_eq!((i.r#type, k.dwExtraInfo), (INPUT_KEYBOARD, OWN));
+                assert_eq!(i.r#type, INPUT_KEYBOARD);
+                assert_eq!(k.dwExtraInfo, marks::TYPED as usize);
                 (k.wVk.0, k.wScan, k.dwFlags)
             });
             let empty = |flags| (EMPTY_KEY, 0, flags);
@@ -592,7 +736,8 @@ mod tests {
         keys.mouse(WM_LBUTTONDOWN, &button(0), |_| false);
         let heard: Vec<_> = hears.try_iter().collect();
         let down = vk(A, true);
-        assert_eq!(heard, [down, down, down, told(Input::OtherMouse)]);
+        let click = [told(Input::OtherMouse), pointer(Pointer::LeftDown)];
+        assert_eq!(heard, [&[down; 3][..], &click].concat());
     }
 
     #[test]
@@ -609,6 +754,7 @@ mod tests {
                 vk(LCTRL, true),
                 HookEvent::Restarted,
                 told(Input::OtherMouse),
+                pointer(Pointer::LeftDown),
             ]
         );
     }
@@ -631,9 +777,103 @@ mod tests {
             assert_eq!(mouse(message, 0), Verdict::Pass);
         }
         let side = |button, down| told(Input::Mouse { button, down });
-        let mut expected = vec![side(Side::Back, true), side(Side::Forward, false)];
-        expected.extend([told(Input::OtherMouse); 5]);
+        let other = told(Input::OtherMouse);
+        let expected = [
+            side(Side::Back, true),
+            side(Side::Forward, false),
+            other,
+            pointer(Pointer::LeftDown),
+            other,
+            pointer(Pointer::Other),
+            other,
+            pointer(Pointer::Other),
+            other,
+            other,
+            pointer(Pointer::LeftUp),
+        ];
         assert_eq!(hears.try_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_side_button_that_is_not_kept_is_a_click_too() {
+        let (mut keys, hears) = keys(Verdict::Pass);
+        keys.mouse(WM_XBUTTONDOWN, &button(1), |_| false);
+        keys.mouse(WM_XBUTTONUP, &button(1), |_| false);
+        let heard: Vec<_> = hears.try_iter().collect();
+        assert_eq!(heard[1], pointer(Pointer::Other));
+        assert_eq!(heard.len(), 3);
+    }
+
+    #[test]
+    fn a_click_a_program_made_is_told_with_its_place() {
+        let (mut keys, hears) = keys(Verdict::Take);
+        let click = MSLLHOOKSTRUCT {
+            pt: POINT { x: 12, y: -40 },
+            flags: LLMHF_INJECTED,
+            ..Default::default()
+        };
+        assert_eq!(keys.mouse(WM_LBUTTONDOWN, &click, |_| false), Verdict::Pass);
+        let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+        let (kind, x, y, at_ms) = (Pointer::LeftDown, 12, -40, 0);
+        assert_eq!(heard, [HookEvent::Pointer { kind, x, y, at_ms }]);
+    }
+
+    #[test]
+    fn a_key_pressed_again_is_told_as_such_and_can_be_kept_again() {
+        for answer in [Verdict::Take, Verdict::Pass] {
+            let (mut keys, hears) = keys(answer);
+            let again = |vk| sent(vk, marks::AGAIN);
+            assert_eq!(keys.key(WM_KEYDOWN, &again(A), |_| false), answer);
+            assert_eq!(keys.key(WM_KEYUP, &again(A), |_| false), answer);
+            // A modifier would stay held for the program.
+            let ctrl = keys.key(WM_KEYDOWN, &again(LCTRL), |_| false);
+            assert_eq!(ctrl, Verdict::Pass);
+            let told = |vk: u32, down| HookEvent::Replayed {
+                input: Input::Key {
+                    vk: vk as u16,
+                    down,
+                },
+                at_ms: 0,
+            };
+            let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+            assert_eq!(heard, [told(A, true), told(A, false), told(LCTRL, true)]);
+        }
+    }
+
+    #[test]
+    fn the_end_of_typing_is_kept_and_told() {
+        let (mut keys, hears) = keys(Verdict::Pass);
+        let end = sent(EMPTY_KEY.into(), marks::END);
+        assert_eq!(keys.key(WM_KEYUP, &end, |_| false), Verdict::Take);
+        let heard: Vec<_> = hears.try_iter().map(timeless).collect();
+        assert_eq!(heard, [HookEvent::Typed { at_ms: 0 }]);
+    }
+
+    #[test]
+    fn keys_of_other_programs_are_told_and_never_kept() {
+        let (mut keys, hears) = keys(Verdict::Take);
+        // Old Tyts's marks among them.
+        for mark in [0, 0x2a7a, 0x2a7b, 0x2a7c] {
+            let foreign = KBDLLHOOKSTRUCT {
+                // Its own word, and not to be trusted.
+                time: 0x7000_0000,
+                ..sent(A, mark)
+            };
+            assert_eq!(keys.key(WM_KEYDOWN, &foreign, |_| false), Verdict::Pass);
+        }
+        let heard: Vec<_> = hears.try_iter().collect();
+        let (vk, down, at_ms) = (A as u16, true, 0);
+        let foreign = HookEvent::Foreign { vk, down, at_ms };
+        assert_eq!(
+            heard.iter().copied().map(timeless).collect::<Vec<_>>(),
+            [foreign; 4]
+        );
+        for event in heard {
+            let HookEvent::Foreign { at_ms, .. } = event else {
+                panic!("{event:?}");
+            };
+            assert!(at_ms < 1000, "{at_ms}");
+        }
     }
 
     #[test]
@@ -643,6 +883,36 @@ mod tests {
         assert_eq!(clock.at(10), 20);
         assert_eq!(clock.at(5), 20);
         assert_eq!(clock.at(30), 40);
+    }
+
+    #[test]
+    fn the_clock_goes_on_after_a_long_silence() {
+        const DAY: u32 = 24 * 60 * 60 * 1000;
+        for (start, days) in [(0, 24), (0, 25), (u32::MAX - DAY, 25), (7, 49)] {
+            let mut clock = Clock::default();
+            clock.at(start);
+            let woke = start.wrapping_add(days * DAY);
+            let at = u64::from(days * DAY);
+            assert_eq!(clock.at(woke), at, "{days} days");
+            // And it goes on from there, an event out of turn included.
+            assert_eq!(clock.at(woke.wrapping_add(500)), at + 500);
+            assert_eq!(clock.at(woke.wrapping_add(490)), at + 500);
+            assert_eq!(clock.at(woke.wrapping_add(900)), at + 900);
+        }
+    }
+
+    #[test]
+    fn a_thread_that_ended_by_itself_is_told() {
+        let _turn = real_windows();
+        let hook = start(|_| Verdict::Pass).unwrap();
+        assert!(!hook.is_finished());
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        let by = Instant::now() + Duration::from_secs(2);
+        while !hook.is_finished() && Instant::now() < by {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hook.is_finished());
     }
 
     fn wait_for(hears: &Receiver<HookEvent>, what: impl Fn(HookEvent) -> bool) {
@@ -656,12 +926,6 @@ mod tests {
 
     fn is_f24(event: HookEvent, went_down: bool) -> bool {
         matches!(event, HookEvent::Input { input: Input::Key { vk: F24, down }, .. } if down == went_down)
-    }
-
-    /// What one test asks of Windows holds for the whole process: those with the real one take turns.
-    fn real_windows() -> MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// With the real Windows. F24 is on no keyboard and types nothing.
@@ -698,141 +962,139 @@ mod tests {
         assert!(since.elapsed() < Duration::from_secs(1));
     }
 
-    /// A window in front with the keyboard, and a hidden one that raw input is sent to, as winit
-    /// has them.
-    struct Front {
-        window: HWND,
-        hidden: HWND,
+    fn is_woken(event: HookEvent) -> bool {
+        matches!(event, HookEvent::Woken { .. })
     }
 
-    impl Front {
-        fn new() -> Front {
-            const CLASS: PCWSTR = w!("Tyts test");
-            // SAFETY: `on_test_window` is a window procedure and lives as long as the program; the
-            // strings are constants.
-            unsafe {
-                let module = GetModuleHandleW(None).unwrap().into();
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(on_test_window),
-                    hInstance: module,
-                    lpszClassName: CLASS,
-                    ..Default::default()
-                });
-                // Under the pointer: a side button that no hook takes must reach no other program.
-                let mut at = POINT::default();
-                GetCursorPos(&mut at).unwrap();
-                let make = |ex, style| {
-                    let (x, y) = (at.x - 100, at.y - 100);
-                    let (none, module) = (PCWSTR::null(), Some(module));
-                    CreateWindowExW(
-                        ex, CLASS, none, style, x, y, 200, 200, None, None, module, None,
-                    )
-                    .unwrap()
-                };
-                let front = Front {
-                    window: make(WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE),
-                    hidden: make(WINDOW_EX_STYLE(0), WS_POPUP),
-                };
-                front.come_forward();
-                front
+    #[test]
+    fn what_was_sent_before_a_wake_is_there_at_the_next_woken() {
+        let _turn = real_windows();
+        let (send, sent) = channel::<u32>();
+        let (tell, told) = channel();
+        let hook = start(move |event| {
+            if is_woken(event) {
+                sent.try_iter().for_each(|n| tell.send(n).unwrap());
             }
-        }
-
-        /// Windows lets only the program in front give its place away: for a moment this thread
-        /// is one with that program's.
-        fn come_forward(&self) {
-            let end = Instant::now() + Duration::from_secs(3);
-            while !self.is_in_front() {
-                assert!(
-                    Instant::now() < end,
-                    "the test's window did not come to the front: nothing is learned"
-                );
-                // SAFETY: passes numbers and our own window.
-                unsafe {
-                    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
-                    let this = GetCurrentThreadId();
-                    let one = other != 0
-                        && other != this
-                        && AttachThreadInput(this, other, true).as_bool();
-                    let _ = SetForegroundWindow(self.window);
-                    let _ = SetFocus(Some(self.window));
-                    if one {
-                        let _ = AttachThreadInput(this, other, false);
+            Verdict::Pass
+        })
+        .unwrap();
+        thread::scope(|scope| {
+            for first in [0, 250, 500, 750] {
+                let (send, waker) = (send.clone(), hook.waker());
+                scope.spawn(move || {
+                    for n in first..first + 250 {
+                        send.send(n).unwrap();
+                        waker.wake();
                     }
-                }
-                pump(Duration::from_millis(50), || false);
+                });
             }
-        }
-
-        fn is_in_front(&self) -> bool {
-            // SAFETY: only asks the system.
-            unsafe { GetForegroundWindow() == self.window && GetFocus() == self.window }
-        }
-
-        /// Raw input as winit 0.30.13 asks for it: `register_all_mice_and_keyboards_for_raw_input`
-        /// with `WhenFocused`, and with `Never` to end it.
-        fn raw_input(&self, on: bool) {
-            let (flags, target) = if on {
-                (RIDEV_DEVNOTIFY, self.hidden)
-            } else {
-                (RIDEV_REMOVE, HWND::default())
-            };
-            raw_input(flags, target).unwrap();
-        }
-    }
-
-    impl Drop for Front {
-        fn drop(&mut self) {
-            let _ = raw_input(RIDEV_REMOVE, HWND::default());
-            // SAFETY: the windows of `new`, on the thread that made them.
-            unsafe {
-                let _ = DestroyWindow(self.window);
-                let _ = DestroyWindow(self.hidden);
-            }
-        }
-    }
-
-    fn raw_input(flags: RAWINPUTDEVICE_FLAGS, target: HWND) -> windows::core::Result<()> {
-        const GENERIC: u16 = 1;
-        const MOUSE: u16 = 2;
-        const KEYBOARD: u16 = 6;
-        let devices = [MOUSE, KEYBOARD].map(|usage| RAWINPUTDEVICE {
-            usUsagePage: GENERIC,
-            usUsage: usage,
-            dwFlags: flags,
-            hwndTarget: target,
         });
-        // SAFETY: a slice of devices with the size of one.
-        unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }
+        let mut heard: Vec<_> = (0..1000)
+            .map(|_| told.recv_timeout(Duration::from_secs(5)).expect("lost"))
+            .collect();
+        heard.sort_unstable();
+        assert!(heard.into_iter().eq(0..1000));
     }
 
-    unsafe extern "system" fn on_test_window(
-        window: HWND,
-        message: u32,
-        what: WPARAM,
-        more: LPARAM,
-    ) -> LRESULT {
-        // Windows would make "back" of it.
-        if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
-            return LRESULT(1);
-        }
-        // SAFETY: what Windows gave us, passed on.
-        unsafe { DefWindowProcW(window, message, what, more) }
+    #[test]
+    fn a_wake_from_the_handler_waits_for_no_other_thread() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let own = Arc::new(Mutex::new(None::<Waker>));
+        let its = own.clone();
+        let hook = start(move |event| {
+            if is_woken(event)
+                && let Some(waker) = its.lock().unwrap().take()
+            {
+                waker.wake();
+            }
+            let _ = heard.send(event);
+            Verdict::Pass
+        })
+        .unwrap();
+        *own.lock().unwrap() = Some(hook.waker());
+        let waker = hook.waker();
+        // Another thread is in the middle of its own `wake`, and stopped there.
+        let stopped = waker.0.lock();
+        waker.0.called.store(true, Ordering::Release);
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, WAKE, WPARAM(0), LPARAM(0)) }.unwrap();
+        wait_for(&hears, is_woken);
+        wait_for(&hears, is_woken);
+        drop(stopped);
     }
 
-    /// Lets the windows of this thread live until `done`, or for `time`.
-    fn pump(time: Duration, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + time;
-        while !done() && Instant::now() < end {
-            let mut msg = MSG::default();
-            // SAFETY: `msg` is ours and alive for the calls.
-            unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
+    #[test]
+    fn a_wake_from_the_handler_is_not_lost_and_a_restart_changes_nothing() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let own = Arc::new(Mutex::new(None::<Waker>));
+        let its = own.clone();
+        let hook = start(move |event| {
+            if is_woken(event) {
+                // Once: it is taken.
+                if let Some(waker) = its.lock().unwrap().take() {
+                    waker.wake();
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            let _ = heard.send(event);
+            Verdict::Pass
+        })
+        .unwrap();
+        *own.lock().unwrap() = Some(hook.waker());
+        let waker = hook.waker();
+        waker.wake();
+        wait_for(&hears, is_woken);
+        wait_for(&hears, is_woken);
+        // SAFETY: passes numbers only.
+        unsafe { PostThreadMessageW(hook.thread_id, RESTART, WPARAM(0), LPARAM(0)) }.unwrap();
+        wait_for(&hears, |event| event == HookEvent::Restarted);
+        waker.wake();
+        wait_for(&hears, is_woken);
+    }
+
+    #[test]
+    fn a_wake_after_the_end_does_nothing() {
+        let _turn = real_windows();
+        let hook = start(|_| Verdict::Pass).unwrap();
+        let waker = hook.waker();
+        assert!(waker.0.lock().is_some());
+        drop(hook);
+        assert!(waker.0.lock().is_none());
+        waker.wake();
+    }
+
+    /// With the real Windows, F24 again.
+    #[test]
+    fn keys_that_were_sent_are_told_apart() {
+        let _turn = real_windows();
+        let (heard, hears) = channel();
+        let _hook = start(move |e| {
+            let _ = heard.send(e);
+            Verdict::Pass
+        })
+        .unwrap();
+        let up = |vk, mark| input(vk, 0, KEYEVENTF_KEYUP, mark);
+        assert!(send(&[
+            up(F24, TEST),
+            up(F24, marks::TYPED),
+            up(F24, marks::PASTE),
+            up(F24, marks::AGAIN),
+            up(F24, 0),
+            up(EMPTY_KEY, marks::END),
+        ]));
+        let mut told = vec![];
+        while told.last() != Some(&"typed") {
+            let event = hears.recv_timeout(Duration::from_secs(2));
+            told.extend(match event.expect("not told") {
+                e if is_f24(e, false) => Some("input"),
+                HookEvent::Replayed { .. } => Some("again"),
+                HookEvent::Foreign { vk: F24, .. } => Some("foreign"),
+                HookEvent::Typed { .. } => Some("typed"),
+                _ => None,
+            });
         }
+        assert_eq!(told, ["input", "again", "foreign", "typed"]);
     }
 
     fn side_button(flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -842,7 +1104,7 @@ mod tests {
                 mi: MOUSEINPUT {
                     mouseData: 1,
                     dwFlags: flags,
-                    dwExtraInfo: TEST,
+                    dwExtraInfo: TEST as usize,
                     ..Default::default()
                 },
             },

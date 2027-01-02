@@ -14,6 +14,9 @@ ManifestDPIAware true
 ; Always this folder: in one the person chose, a LICENSE of theirs would be written over and deleted.
 ; Set when the program starts, after "/D=" and "_?=" of the command line.
 !define FOLDER "$LOCALAPPDATA\Programs\${NAME}"
+!define AT_LOGIN "Software\Microsoft\Windows\CurrentVersion\Run"
+; What the person switched off in the Task Manager.
+!define AT_LOGIN_OFF "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tyts.rs"
 
 Name "${NAME}"
@@ -44,6 +47,55 @@ LangString TooOld ${LANG_RUSSIAN} "Для Тиць нужна 64-битная Wi
 LangString Running ${LANG_ENGLISH} "Tyts is running. Quit it from its icon by the clock, then press Retry."
 LangString Running ${LANG_UKRAINIAN} "Тиць працює. Вийдіть із нього через значок біля годинника й натисніть «Повторити»."
 LangString Running ${LANG_RUSSIAN} "Тиць работает. Выйдите из него через значок у часов и нажмите «Повторить»."
+LangString Link ${LANG_ENGLISH} "This folder is a link to another one, so Tyts cannot be put there. Remove the link and start again:"
+LangString Link ${LANG_UKRAINIAN} "Ця папка — посилання на іншу, тому Тиць туди не встановити. Приберіть посилання й запустіть знову:"
+LangString Link ${LANG_RUSSIAN} "Эта папка — ссылка на другую, поэтому Тиць туда не установить. Уберите ссылку и запустите снова:"
+LangString Unread ${LANG_ENGLISH} "Windows does not let this folder be read, so Tyts cannot be put there:"
+LangString Unread ${LANG_UKRAINIAN} "Windows не дає прочитати цю папку, тому Тиць туди не встановити:"
+LangString Unread ${LANG_RUSSIAN} "Windows не даёт прочитать эту папку, поэтому Тиць туда не установить:"
+
+; Behind a link is a folder of somebody else's: nothing is written or deleted there.
+; What is at PLACE, in $0: "own", also when nothing is there yet, "link", or "unknown" when Windows
+; does not say.
+!macro LOOK PLACE
+  StrCpy $1 "${PLACE}"
+  System::Call 'kernel32::GetFileAttributesW(w r1) i .r0 ?e'
+  Pop $1
+  ${If} $0 = -1
+    ; ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+    ${If} $1 = 2
+    ${OrIf} $1 = 3
+      StrCpy $0 "own"
+    ${Else}
+      StrCpy $0 "unknown"
+    ${EndIf}
+  ${Else}
+    IntOp $0 $0 & 0x400 ; FILE_ATTRIBUTE_REPARSE_POINT
+    ${If} $0 = 0
+      StrCpy $0 "own"
+    ${Else}
+      StrCpy $0 "link"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro IF_OWN PLACE
+  !insertmacro LOOK "${PLACE}"
+  ${If} $0 == "own"
+!macroend
+
+!macro REFUSE_LINK PLACE
+  !insertmacro LOOK "${PLACE}"
+  ${If} $0 == "link"
+    MessageBox MB_OK|MB_ICONSTOP "$(Link)$\r$\n${PLACE}" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${ElseIf} $0 != "own"
+    MessageBox MB_OK|MB_ICONSTOP "$(Unread)$\r$\n${PLACE}" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+!macroend
 
 ; Windows lets nobody write to a program that runs. A silent run cannot ask, and stops.
 !macro WAIT_UNTIL_CLOSED
@@ -79,18 +131,36 @@ Function un.onInit
 FunctionEnd
 
 Section
+  !insertmacro REFUSE_LINK "$INSTDIR"
+  !insertmacro REFUSE_LINK "$INSTDIR\models"
+  !insertmacro REFUSE_LINK "$INSTDIR\layout"
+  !insertmacro REFUSE_LINK "$INSTDIR\translate"
   !insertmacro WAIT_UNTIL_CLOSED
   SetOutPath "$INSTDIR"
   File "/oname=tyts.exe" "${PROGRAM}"
   File "tyts.ico"
   File "..\..\LICENSE"
   File "..\..\NOTICE"
+  File "..\..\THIRD-PARTY.txt"
   File "..\..\crates\tyts-app\assets\fonts\Inter-OFL.txt"
   File "..\..\crates\tyts-app\assets\fonts\JetBrainsMono-OFL.txt"
   SetOutPath "$INSTDIR\models"
   File "..\..\models\en-ru-uk.tzf"
   File "..\..\models\silero_vad.onnx"
   File "..\..\models\tinylid.bin"
+  SetOutPath "$INSTDIR\layout"
+  File "..\..\assets\layout\ar.txt"
+  File "..\..\assets\layout\bg.txt"
+  File "..\..\assets\layout\el.txt"
+  File "..\..\assets\layout\en.txt"
+  File "..\..\assets\layout\fa.txt"
+  File "..\..\assets\layout\he.txt"
+  File "..\..\assets\layout\ka.txt"
+  File "..\..\assets\layout\mk.txt"
+  File "..\..\assets\layout\ru.txt"
+  File "..\..\assets\layout\uk.txt"
+  SetOutPath "$INSTDIR\translate"
+  File "..\..\assets\translate\bergamot.wasm"
   ; The shortcut starts Tyts in this folder.
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -109,20 +179,44 @@ Section
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro WAIT_UNTIL_CLOSED
-  Delete "$INSTDIR\tyts.exe"
-  Delete "$INSTDIR\tyts.ico"
-  Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\NOTICE"
-  Delete "$INSTDIR\Inter-OFL.txt"
-  Delete "$INSTDIR\JetBrainsMono-OFL.txt"
-  Delete "$INSTDIR\models\en-ru-uk.tzf"
-  Delete "$INSTDIR\models\silero_vad.onnx"
-  Delete "$INSTDIR\models\tinylid.bin"
-  RMDir "$INSTDIR\models"
-  Delete "$INSTDIR\uninstall.exe"
-  ; Only when empty: what Tyts did not put there stays.
-  RMDir "$INSTDIR"
+  !insertmacro IF_OWN "$INSTDIR"
+    !insertmacro WAIT_UNTIL_CLOSED
+    Delete "$INSTDIR\tyts.exe"
+    Delete "$INSTDIR\tyts.ico"
+    Delete "$INSTDIR\LICENSE"
+    Delete "$INSTDIR\NOTICE"
+    Delete "$INSTDIR\THIRD-PARTY.txt"
+    Delete "$INSTDIR\Inter-OFL.txt"
+    Delete "$INSTDIR\JetBrainsMono-OFL.txt"
+    !insertmacro IF_OWN "$INSTDIR\models"
+      Delete "$INSTDIR\models\en-ru-uk.tzf"
+      Delete "$INSTDIR\models\silero_vad.onnx"
+      Delete "$INSTDIR\models\tinylid.bin"
+      RMDir "$INSTDIR\models"
+    ${EndIf}
+    !insertmacro IF_OWN "$INSTDIR\layout"
+      Delete "$INSTDIR\layout\ar.txt"
+      Delete "$INSTDIR\layout\bg.txt"
+      Delete "$INSTDIR\layout\el.txt"
+      Delete "$INSTDIR\layout\en.txt"
+      Delete "$INSTDIR\layout\fa.txt"
+      Delete "$INSTDIR\layout\he.txt"
+      Delete "$INSTDIR\layout\ka.txt"
+      Delete "$INSTDIR\layout\mk.txt"
+      Delete "$INSTDIR\layout\ru.txt"
+      Delete "$INSTDIR\layout\uk.txt"
+      RMDir "$INSTDIR\layout"
+    ${EndIf}
+    !insertmacro IF_OWN "$INSTDIR\translate"
+      Delete "$INSTDIR\translate\bergamot.wasm"
+      RMDir "$INSTDIR\translate"
+    ${EndIf}
+    Delete "$INSTDIR\uninstall.exe"
+    ; Only when empty: what Tyts did not put there stays.
+    RMDir "$INSTDIR"
+  ${EndIf}
   Delete "$SMPROGRAMS\${NAME}.lnk"
   DeleteRegKey HKCU "${UNINSTALL}"
+  DeleteRegValue HKCU "${AT_LOGIN}" "${NAME}"
+  DeleteRegValue HKCU "${AT_LOGIN_OFF}" "${NAME}"
 SectionEnd

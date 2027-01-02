@@ -5,7 +5,21 @@ based on Kryakl by ikstro (https://github.com/ikstro/kryakl), both MIT License.
 Speech recognition: tinyasr by dkaraush (https://github.com/dkaraush/tinyasr), code and models, Apache License 2.0.
   Its models were trained primarily on YODAS v3 (ESPnet), CC BY 3.0. Voice activity detection: Silero VAD, MIT License.
 
+Translation: Firefox Translations by Mozilla (https://github.com/mozilla/translations), the Bergamot translator built to
+  WebAssembly, Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/). assets/translate/bergamot.wasm is shipped
+  unmodified, version v0.6.0+eea6e5a8; its source is at the link above. The translation models are Mozilla's, under the
+  same license; they are not shipped, Tyts downloads a pair when it is asked to.
+
 Interface: Slint (https://slint.dev), used under the Slint Royalty-free License 2.0.
 
 Fonts: Inter 4.1 (https://github.com/rsms/inter) and JetBrains Mono 2.304 (https://github.com/JetBrains/JetBrainsMono),
   SIL Open Font License 1.1; the licenses are beside the fonts in crates/tyts-app/assets/fonts.
+
+Common words (assets/layout/*.txt: the most frequent words of ten languages, which tell the keyboard layout a word was meant for;
+  assets/lang-words.json: the 200 most frequent words of 25 languages, which tell the language of a text)
+  From FrequencyWords by Hermit Dave (https://github.com/hermitdave/FrequencyWords), counted over the OpenSubtitles 2018
+  corpus (https://opus.nlpl.eu/OpenSubtitles.php), Creative Commons Attribution-ShareAlike 4.0
+  (https://creativecommons.org/licenses/by-sa/4.0/). The lists are a derived work and are shared under the same license.
+
+Libraries: THIRD-PARTY.txt lists every Rust library inside the program with its license, and the text of it where the
+  library brings one (scripts/third-party.py).

@@ -1,1 +1,2 @@
 "NSMicrophoneUsageDescription" = "Tyts turns what you say into text. The sound stays on this Mac.";
+"NSAudioCaptureUsageDescription" = "Tyts records the other side of a call to turn it into text. The sound stays on this Mac.";

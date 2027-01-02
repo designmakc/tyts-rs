@@ -4,33 +4,108 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use tyts_core::{Binding, Edge, Hotkey, Input, Matcher, Recorder, Side, Verdict};
-use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, access};
+use tyts_platform::{Access, Hook, HookError, HookEvent, Permission, Waker, access};
+
+use crate::layout::hook::{Act, Fixer, Fixing, Task};
+use crate::translate::Want;
+use crate::worker::Told;
 
 /// What a key of Tyts's does. A feature adds its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenWindow,
     Pause,
+    /// Records a phrase while held, or from one press to the next.
+    Dictate,
+    /// Types the last phrase once more.
+    Again,
+    /// To the next layout.
+    Switch,
+    /// Types the last words again in the right layout.
+    Fix,
+    Translate(Want),
+    /// Records a call, and stops it.
+    Call,
+    /// To a layout, by its number among the system's.
+    Layout(u16),
 }
 
 impl Action {
-    pub const ALL: [Action; 2] = [Action::OpenWindow, Action::Pause];
+    /// Those there always are.
+    pub const ALWAYS: [Action; 11] = [
+        Action::OpenWindow,
+        Action::Pause,
+        Action::Dictate,
+        Action::Again,
+        Action::Switch,
+        Action::Fix,
+        Action::Translate(Want::Translate),
+        Action::Translate(Want::InPlace),
+        Action::Translate(Want::Screen),
+        Action::Translate(Want::Type),
+        Action::Call,
+    ];
+
+    /// All of them, with so many layouts in the system.
+    pub fn all(layouts: usize) -> impl Iterator<Item = Action> {
+        let layouts = (0u16..).take(layouts).map(Action::Layout);
+        Action::ALWAYS.into_iter().chain(layouts)
+    }
+
+    /// By its place in `all`: the windows know it so.
+    pub fn at(place: usize) -> Option<Action> {
+        let layout = |i: usize| u16::try_from(i).ok().map(Action::Layout);
+        match place.checked_sub(Action::ALWAYS.len()) {
+            None => Action::ALWAYS.get(place).copied(),
+            Some(i) => layout(i),
+        }
+    }
+
+    /// What it does with the layout, there on the hook's thread.
+    pub fn act(self) -> Option<Act> {
+        match self {
+            Action::Switch => Some(Act::Switch(None)),
+            Action::Layout(to) => Some(Act::Switch(Some(to))),
+            Action::Fix => Some(Act::Fix),
+            _ => None,
+        }
+    }
+}
+
+/// What a key is taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Does(Action),
+    /// As `Does`, by the second of two taps, the first of which switches the layout: that is taken
+    /// back.
+    Twice(Action),
+    /// Esc, while there is a phrase to throw away.
+    Escape,
 }
 
 /// What the hook does from the next key on.
 pub enum Order {
-    Match(Vec<Binding<Action>>),
+    Match(Vec<Binding<Bound>>),
     /// Every key goes to the settings and none to a program. Only while Tyts's window is in front.
     /// It ends by itself at `until`: a window that hangs must not cost the person their keyboard.
     Record {
         until: Instant,
     },
+    /// Of the layouts, for the typist of this life and no other.
+    Layout(u32, Task),
 }
 
 /// What the hook tells the window's thread.
 #[derive(Debug, PartialEq)]
 pub enum Heard {
-    Pressed(Action),
+    /// With the moment by the hook's clock, as `Released`.
+    Pressed(Action, u64),
+    Released(Action, u64),
+    /// The key held for the action was the beginning of a combination.
+    Cancelled(Action),
+    Escape,
+    /// The hook began anew: a release may have been missed.
+    Missed,
     /// The key being recorded; a later one replaces it.
     Recorded(Hotkey),
     /// While recording: a modifier went down, and how it ends is not known yet.
@@ -46,6 +121,11 @@ pub enum Heard {
     CopyOver(u64),
     /// Esc: no key after all.
     GaveUp,
+    /// Whether words are fixed, when that changes.
+    Fixing(Fixing),
+    /// Not from the hook: the worker, of the phrase with this number. It goes the hook's way, so that an Esc
+    /// kept from the programs is heard before the words that came after it.
+    Told(u64, Told),
 }
 
 /// Lives on the hook's thread. All typing waits for it, so it takes no lock and does no work.
@@ -59,14 +139,24 @@ pub struct Listener {
     /// Held since before the last order: they end as they began, whatever the order says.
     old: Vec<(u16, bool)>,
     old_buttons: Vec<Side>,
+    /// While layouts are switched or fixed.
+    fixer: Option<Fixer>,
+    /// Which of the typists there have been it is.
+    life: u32,
+    /// Broken: until Tyts is started again.
+    fixing: Fixing,
+    /// Asked for by the key being heard.
+    acts: Vec<Act>,
+    /// The time of the last event.
+    at_ms: u64,
 }
 
 enum Mode {
-    Match(Matcher<Action>),
+    Match(Matcher<Bound>),
     Record { recorder: Recorder, until: Instant },
 }
 
-const ESC: u16 = 0x1b;
+pub const ESC: u16 = 0x1b;
 /// Left and right Shift, Ctrl and Alt, then the two Win keys.
 const MODIFIERS: [u16; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
 
@@ -89,6 +179,11 @@ impl Listener {
             buttons: Vec::new(),
             old: Vec::new(),
             old_buttons: Vec::new(),
+            fixer: None,
+            life: 0,
+            fixing: Fixing::Works,
+            acts: Vec::new(),
+            at_ms: 0,
         }
     }
 
@@ -97,33 +192,130 @@ impl Listener {
     }
 
     fn hear_at(&mut self, event: HookEvent, now: Instant) -> Verdict {
+        self.at_ms = time_of(&event).unwrap_or(self.at_ms);
         while let Ok(order) = self.orders.try_recv() {
             self.obey(order);
         }
         if matches!(self.mode, Mode::Record { until, .. } if now >= until) {
             self.obey(Order::Match(Vec::new()));
         }
-        let HookEvent::Input { input, at_ms } = event else {
-            self.forget();
+        if let Some(fixer) = &mut self.fixer {
+            fixer.settle(self.at_ms);
+        }
+        let verdict = self.event(event);
+        if self.fixer.as_ref().is_some_and(Fixer::is_over) {
+            self.fixer = None;
+        }
+        let fixing = self.fixer.as_ref().map_or(Fixing::Works, Fixer::fixing);
+        if fixing != self.fixing && self.fixing != Fixing::Broken {
+            self.fixing = fixing;
+            let _ = self.heard.send(Heard::Fixing(fixing));
+        }
+        verdict
+    }
+
+    fn event(&mut self, event: HookEvent) -> Verdict {
+        match event {
+            HookEvent::Input { input, at_ms } => match input {
+                Input::Key { vk, down } => {
+                    if let Some(fixer) = &mut self.fixer {
+                        fixer.see(vk, down);
+                    }
+                    return self.typed(vk, down, false, at_ms);
+                }
+                Input::Mouse { button, down } => {
+                    let verdict = self.button(button, down, at_ms);
+                    self.act(at_ms);
+                    return verdict;
+                }
+                Input::OtherMouse => return self.decide(input, at_ms),
+            },
+            HookEvent::Replayed {
+                input: Input::Key { vk, down },
+                at_ms,
+            } => return self.typed(vk, down, true, at_ms),
+            HookEvent::Replayed { .. } | HookEvent::Woken { .. } => {}
+            // Only this one says that input was missed.
+            HookEvent::Restarted => {
+                self.forget();
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.restarted(self.at_ms);
+                }
+            }
+            HookEvent::Foreign { vk, down, at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.foreign(vk, down, at_ms);
+                }
+            }
+            HookEvent::Pointer { kind, x, y, at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.pointer(kind, x, y, at_ms);
+                }
+            }
+            HookEvent::Typed { at_ms } => {
+                if let Some(fixer) = &mut self.fixer {
+                    fixer.typed(at_ms);
+                }
+            }
+        }
+        Verdict::Pass
+    }
+
+    /// A key, among those the typist keeps. `replayed`: it was kept, and is pressed again.
+    fn typed(&mut self, vk: u16, down: bool, replayed: bool, at_ms: u64) -> Verdict {
+        if let Some(fixer) = self.fixer.as_mut().filter(|f| f.holding(replayed)) {
+            return fixer.key(vk, down, replayed, at_ms);
+        }
+        if replayed && matches!(self.mode, Mode::Record { .. }) {
+            // No key of the person's now, but what they typed before.
+            if let Some(fixer) = &mut self.fixer {
+                fixer.key(vk, down, true, at_ms);
+            }
             return Verdict::Pass;
-        };
-        match input {
-            Input::Key { vk, down } => self.key(vk, down, at_ms),
-            Input::Mouse { button, down } => self.button(button, down, at_ms),
-            Input::OtherMouse => self.decide(input, at_ms),
+        }
+        let mut verdict = self.key(vk, down, at_ms);
+        if verdict != Verdict::Take
+            && let Some(fixer) = &mut self.fixer
+            && fixer.key(vk, down, replayed, at_ms) == Verdict::Take
+        {
+            verdict = Verdict::Take;
+            // It comes again.
+            self.held.retain(|k| k.0 != vk);
+        }
+        // After the typist: a switch keeps every key that follows, but not the one that made it.
+        self.act(at_ms);
+        verdict
+    }
+
+    fn act(&mut self, at_ms: u64) {
+        for act in std::mem::take(&mut self.acts) {
+            if let Some(fixer) = &mut self.fixer {
+                fixer.act(act, at_ms);
+            }
         }
     }
 
-    fn obey(&mut self, order: Order) {
+    fn obey(&mut self, mut order: Order) {
+        if let Order::Layout(life, task) = order {
+            return self.obey_layout(life, task);
+        }
         if let (Order::Record { until: new }, Mode::Record { until, .. }) = (&order, &self.mode)
             && new == until
         {
             // The same recording: what is pressed so far counts.
             return;
         }
+        if let (Order::Match(keys), Mode::Match(matcher)) = (&mut order, &mut self.mode) {
+            // What is held goes on: a phrase must hear its key let go.
+            return matcher.rebind(std::mem::take(keys));
+        }
         self.old = self.held.clone();
         self.old_buttons = self.buttons.clone();
+        if let Some(fixer) = &mut self.fixer {
+            fixer.record(matches!(order, Order::Record { .. }), self.at_ms);
+        }
         self.mode = match order {
+            Order::Layout(..) => return,
             Order::Match(keys) => {
                 let mut matcher = Matcher::new(keys);
                 // Ctrl held through the change is still Ctrl for the next key, but no tap.
@@ -140,13 +332,45 @@ impl Listener {
         };
     }
 
+    fn obey_layout(&mut self, life: u32, task: Task) {
+        // The typist before may have asked for it; only what became of its keys matters to this one.
+        if life != self.life && !matches!(task, Task::Begin { .. } | Task::Pressed(..)) {
+            return;
+        }
+        match (task, &mut self.fixer) {
+            (Task::Begin { jobs, due, paused }, old) => {
+                self.life = life;
+                let mut fixer = Fixer::new(life, jobs, due, paused);
+                if let Some(old) = old.take() {
+                    if old.fixing() == Fixing::Broken {
+                        self.fixing = Fixing::Broken;
+                        let _ = self.heard.send(Heard::Fixing(Fixing::Broken));
+                    }
+                    fixer.follow(old, self.at_ms);
+                }
+                if self.fixing == Fixing::Broken {
+                    fixer.stay_broken();
+                }
+                fixer.record(matches!(self.mode, Mode::Record { .. }), self.at_ms);
+                // What is held since before is none of its keys, but it is held.
+                self.held.iter().for_each(|k| fixer.see(k.0, true));
+                self.fixer = Some(fixer);
+            }
+            (task, Some(fixer)) => fixer.work(task, self.at_ms),
+            (_, None) => {}
+        }
+    }
+
     fn forget(&mut self) {
         self.held.clear();
         self.buttons.clear();
         self.old.clear();
         self.old_buttons.clear();
         match &mut self.mode {
-            Mode::Match(matcher) => matcher.reset(),
+            Mode::Match(matcher) => {
+                matcher.reset();
+                let _ = self.heard.send(Heard::Missed);
+            }
             Mode::Record { recorder, .. } => {
                 if recorder.holding() {
                     let _ = self.heard.send(Heard::LetGo);
@@ -203,11 +427,32 @@ impl Listener {
         match &mut self.mode {
             Mode::Match(matcher) => {
                 let (verdict, edges) = matcher.feed(input, at_ms);
-                for (action, edge) in edges {
-                    if edge == Edge::Pressed {
-                        // The window's thread ends only with the program.
-                        let _ = self.heard.send(Heard::Pressed(action));
+                for (bound, edge) in edges {
+                    let bound = match (bound, edge) {
+                        (Bound::Twice(action), Edge::Pressed) => {
+                            self.acts.push(Act::Unswitch);
+                            Bound::Does(action)
+                        }
+                        (Bound::Twice(action), _) => Bound::Does(action),
+                        _ => bound,
+                    };
+                    if let Bound::Does(action) = bound
+                        && let Some(act) = action.act()
+                    {
+                        if edge == Edge::Pressed {
+                            self.acts.push(act);
+                        }
+                        continue;
                     }
+                    let heard = match (bound, edge) {
+                        (Bound::Does(action), Edge::Pressed) => Heard::Pressed(action, at_ms),
+                        (Bound::Does(action), Edge::Released) => Heard::Released(action, at_ms),
+                        (Bound::Does(action), Edge::Cancelled) => Heard::Cancelled(action),
+                        (Bound::Escape, Edge::Pressed) => Heard::Escape,
+                        (Bound::Escape | Bound::Twice(_), _) => continue,
+                    };
+                    // The window's thread ends only with the program.
+                    let _ = self.heard.send(heard);
                 }
                 verdict
             }
@@ -255,6 +500,18 @@ impl Listener {
     }
 }
 
+fn time_of(event: &HookEvent) -> Option<u64> {
+    match *event {
+        HookEvent::Restarted => None,
+        HookEvent::Input { at_ms, .. }
+        | HookEvent::Replayed { at_ms, .. }
+        | HookEvent::Foreign { at_ms, .. }
+        | HookEvent::Pointer { at_ms, .. }
+        | HookEvent::Typed { at_ms }
+        | HookEvent::Woken { at_ms } => Some(at_ms),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hearing {
     Works,
@@ -267,19 +524,22 @@ enum Step {
     Keep,
     Start,
     Stop,
+    /// The hook is gone by itself.
+    Lose,
 }
 
-fn step(hearing: Hearing, allowed: bool) -> Step {
+fn step(hearing: Hearing, allowed: bool, ended: bool) -> Step {
     match hearing {
         _ if !allowed => Step::Stop,
         Hearing::NotAllowed | Hearing::Failed => Step::Start,
+        Hearing::Works if ended => Step::Lose,
         Hearing::Works => Step::Keep,
     }
 }
 
 /// The hook while it can work, and why not when it cannot.
 pub struct Keys {
-    hook: Option<(Hook, Sender<Order>)>,
+    hook: Option<(Hook, Sender<Order>, Waker)>,
     heard: Sender<Heard>,
     hearing: Hearing,
 }
@@ -298,13 +558,22 @@ impl Keys {
     }
 
     /// Stops the hook when the permission is gone, and starts it when it is there again
-    /// or when the last start failed.
+    /// or when the last start failed. One that ended by itself is let go, and started at the next look.
     /// True when anything changed: a new hook has no keys until the next `order`.
     pub fn check(&mut self) -> bool {
         let was = self.hearing;
-        match step(was, access(Permission::Accessibility) == Access::Allowed) {
+        let allowed = access(Permission::Accessibility) == Access::Allowed;
+        let ended = self
+            .hook
+            .as_ref()
+            .is_some_and(|(hook, ..)| hook.is_finished());
+        match step(was, allowed, ended) {
             Step::Keep => {}
             Step::Start => self.start(),
+            Step::Lose => {
+                self.hook = None;
+                self.hearing = Hearing::Failed;
+            }
             Step::Stop => {
                 self.hook = None;
                 self.hearing = Hearing::NotAllowed;
@@ -318,7 +587,8 @@ impl Keys {
         let mut listener = Listener::new(orders, self.heard.clone());
         self.hearing = match Hook::start(move |event| listener.hear(event)) {
             Ok(hook) => {
-                self.hook = Some((hook, sender));
+                let waker = hook.waker();
+                self.hook = Some((hook, sender, waker));
                 Hearing::Works
             }
             Err(HookError::NotAllowed) => Hearing::NotAllowed,
@@ -338,10 +608,21 @@ impl Keys {
     }
 
     pub fn order(&self, order: Order) {
-        if let Some((_, orders)) = &self.hook {
+        if let Some((_, orders, waker)) = &self.hook {
             // The hook may have stopped a moment ago; `check` finds out.
             let _ = orders.send(order);
+            waker.wake();
         }
+    }
+
+    /// The way of another thread to the typist, while the hook of now lives.
+    pub fn way(&self) -> Option<impl Fn(u32, Task) + Clone + Send + 'static> {
+        let (_, orders, waker) = self.hook.as_ref()?;
+        let (orders, waker) = (orders.clone(), waker.clone());
+        Some(move |life, task| {
+            let _ = orders.send(Order::Layout(life, task));
+            waker.wake();
+        })
     }
 }
 
@@ -388,7 +669,7 @@ mod tests {
 
         fn bind(&self, keys: &[(Action, &str)]) {
             let keys = keys.iter().map(|&(action, key)| Binding {
-                action,
+                action: Bound::Does(action),
                 hotkey: Hotkey::parse(key).unwrap(),
                 hold: false,
             });
@@ -416,16 +697,30 @@ mod tests {
             self.feed(Input::Key { vk, down: false })
         }
 
-        /// What was done or recorded.
+        /// What was done or recorded, whenever that was.
         fn heard(&self) -> Vec<Heard> {
             let mut said = self.said();
-            said.retain(|h| !matches!(h, Heard::Pressing | Heard::LetGo));
+            said.retain(|h| {
+                !matches!(
+                    h,
+                    Heard::Pressing | Heard::LetGo | Heard::Released(..) | Heard::Missed
+                )
+            });
+            for heard in &mut said {
+                if let Heard::Pressed(_, at_ms) = heard {
+                    *at_ms = 0;
+                }
+            }
             said
         }
 
         fn said(&self) -> Vec<Heard> {
             self.heard.try_iter().collect()
         }
+    }
+
+    fn pressed(action: Action) -> Heard {
+        Heard::Pressed(action, 0)
     }
 
     fn recorded(key: &str) -> Heard {
@@ -444,10 +739,7 @@ mod tests {
         assert_eq!(d.down(F9), Take);
         assert_eq!(
             d.heard(),
-            [
-                Heard::Pressed(Action::OpenWindow),
-                Heard::Pressed(Action::Pause)
-            ]
+            [pressed(Action::OpenWindow), pressed(Action::Pause)]
         );
     }
 
@@ -472,7 +764,7 @@ mod tests {
         assert_eq!(d.up(F9), Pass);
         assert!(d.heard().is_empty());
         assert_eq!(d.down(F9), Take);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -481,16 +773,16 @@ mod tests {
             (Action::Pause, "Control+T"),
             (Action::OpenWindow, "LeftControl"),
         ];
-        let mut d = Desk::matching(&keys);
+        let mut d = Desk::matching(&keys[..1]);
         d.down(CTRL);
         d.bind(&keys);
         assert_eq!(d.up(CTRL), Pass);
         assert!(d.heard().is_empty());
 
         d.down(CTRL);
-        d.bind(&keys);
+        d.bind(&keys[..1]);
         assert_eq!(d.down(T), Take);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -512,7 +804,7 @@ mod tests {
         assert_eq!(d.listener.hear(HookEvent::Restarted), Pass);
         assert_eq!(d.down(T), Pass);
         assert_eq!(d.down(F9), Pass);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::OpenWindow)]);
+        assert_eq!(d.heard(), [pressed(Action::OpenWindow)]);
     }
 
     #[test]
@@ -542,7 +834,7 @@ mod tests {
         d.up(F9);
         assert_eq!(d.heard(), [recorded("F9")]);
         d.down(F9);
-        assert_eq!(d.heard(), [Heard::Pressed(Action::Pause)]);
+        assert_eq!(d.heard(), [pressed(Action::Pause)]);
     }
 
     #[test]
@@ -676,10 +968,18 @@ mod tests {
     fn a_hook_that_did_not_start_is_tried_again() {
         use Hearing::*;
         for hearing in [Works, NotAllowed, Failed] {
-            assert_eq!(step(hearing, false), Step::Stop);
+            assert_eq!(step(hearing, false, false), Step::Stop);
+            assert_eq!(step(hearing, false, true), Step::Stop);
         }
-        assert_eq!(step(Works, true), Step::Keep);
-        assert_eq!(step(NotAllowed, true), Step::Start);
-        assert_eq!(step(Failed, true), Step::Start);
+        assert_eq!(step(Works, true, false), Step::Keep);
+        assert_eq!(step(NotAllowed, true, false), Step::Start);
+        assert_eq!(step(Failed, true, false), Step::Start);
+    }
+
+    #[test]
+    fn a_hook_that_ended_by_itself_is_let_go_and_started_again() {
+        // The permission was taken and given back between two looks.
+        assert_eq!(step(Hearing::Works, true, true), Step::Lose);
+        assert_eq!(step(Hearing::Failed, true, false), Step::Start);
     }
 }

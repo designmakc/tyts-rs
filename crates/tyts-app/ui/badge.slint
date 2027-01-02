@@ -1,0 +1,67 @@
+import { Theme } from "theme.slint";
+
+export enum BadgeFace { recording, words, trouble }
+
+// The strip at the bottom of the screen while a phrase is dictated. The system rounds its corners.
+export component BadgeWindow inherits Window {
+    in property <BadgeFace> face;
+    in property <string> text;
+    in property <string> time;
+    // The last seconds of sound, the newest last, each 0 to 1.
+    in property <[float]> wave;
+    // For the tests: nothing of the text is cut.
+    out property <bool> fits: words.preferred-height <= root.height && time-text.preferred-width <= time-text.width;
+
+    no-frame: true;
+    // Over other windows: src/badge.rs.
+    background: Theme.surface;
+    default-font-family: Theme.font;
+    default-font-size: Theme.small;
+    width: 360px;
+    height: 44px;
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.r-md;
+    }
+    dot := Rectangle {
+        visible: root.face != BadgeFace.words;
+        x: 16px;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: root.face == BadgeFace.trouble ? Theme.amber : Theme.recording;
+    }
+    time-text := Text {
+        visible: root.face == BadgeFace.recording;
+        x: 36px;
+        width: 48px;
+        text: root.time;
+        color: Theme.text;
+        font-family: Theme.mono;
+        vertical-alignment: center;
+    }
+    if root.face == BadgeFace.recording: Rectangle {
+        x: 96px;
+        width: root.width - self.x - 16px;
+        property <length> step: self.width / max(1, root.wave.length);
+        for level[i] in root.wave: Rectangle {
+            x: i * parent.step;
+            width: 2px;
+            height: max(2px, level * 28px);
+            y: (parent.height - self.height) / 2;
+            border-radius: 1px;
+            background: Theme.accent;
+        }
+    }
+    words := Text {
+        visible: root.face != BadgeFace.recording;
+        x: root.face == BadgeFace.trouble ? 36px : 16px;
+        width: root.width - self.x - 16px;
+        text: root.text;
+        color: Theme.text;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+}

@@ -1,0 +1,386 @@
+import { Theme } from "theme.slint";
+import { T } from "phrases.slint";
+import { Button, IconButton, CrossButton, Keycap, Quiet, Select, TextField, TooLate } from "widgets.slint";
+
+export enum CardStage {
+    // A piece of the screen is being read.
+    reading,
+    // There is no text: `trouble` says why.
+    not-read,
+    text,
+}
+
+export enum CardOutcome { none, translating, missing, downloading, ready, failed }
+
+export enum CardWish {
+    close, pin, expand, swap, paste, retry, download, settings,
+    copy-text, copy-translation,
+}
+
+export global CardView {
+    in property <CardStage> stage: CardStage.text;
+    // The piece of the screen has been read for long.
+    in property <bool> slow;
+    in-out property <string> text;
+    in property <string> translation;
+    // The translation is of an older text.
+    in property <bool> faded;
+    in property <CardOutcome> outcome;
+    // What went wrong, and more about it.
+    in property <string> trouble;
+    in property <string> about;
+    in property <bool> has-settings;
+    // Of a translator that is not here.
+    in property <string> translator;
+    in property <string> size;
+    in property <string> progress;
+    in property <float> part;
+    in property <[string]> languages;
+    in property <int> from;
+    in property <int> into;
+    in property <bool> can-paste;
+    /// It goes to the cursor, not over a selection.
+    in property <bool> at-cursor;
+    in property <bool> cut;
+    // Why the text is not in its program.
+    in property <string> refused;
+    in property <bool> pinned;
+    in property <bool> expanded;
+    in property <bool> text-copied;
+    in property <bool> translation-copied;
+    in property <bool> not-copied;
+    // What is marked in each half, in bytes. The turn changes with every marking.
+    in property <int> text-turn;
+    in property <int> text-begins;
+    in property <int> text-ends;
+    in property <int> translation-turn;
+    in property <int> translation-begins;
+    in property <int> translation-ends;
+    // Changes when the text is another one: the keyboard goes there.
+    in property <int> new-text;
+
+    callback asked(CardWish);
+    callback written(string);
+    callback from-chosen(int);
+    callback into-chosen(int);
+    // The person put the cursor at this byte of a half.
+    callback text-pointed(int);
+    callback translation-pointed(int);
+    // The window goes after the mouse.
+    callback drag();
+    // `wanted` of the window changed.
+    callback outgrown();
+}
+
+component Head inherits Rectangle {
+    height: 44px;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border-soft;
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { CardView.drag(); }
+        }
+    }
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 14px;
+        spacing: 4px;
+        Text {
+            horizontal-stretch: 1;
+            text: T.t("nav.translate", T.lang);
+            color: Theme.strong;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        IconButton {
+            label: CardView.pinned ? T.t("card.unpin", T.lang) : T.t("card.pin", T.lang);
+            commands: "M 6 2.5 H 10 M 7 2.5 V 6.3 L 4.5 9 H 11.5 L 9 6.3 V 2.5 M 8 9 V 13.5";
+            lit: CardView.pinned;
+            size: 16px;
+            clicked => { CardView.asked(CardWish.pin); }
+        }
+        IconButton {
+            label: CardView.expanded ? T.t("card.restore", T.lang) : T.t("card.expand", T.lang);
+            commands: CardView.expanded
+                ? "M 3.5 5.5 H 10.5 V 12.5 H 3.5 Z M 6 3.5 H 12.5 V 10" : "M 3.5 3.5 H 12.5 V 12.5 H 3.5 Z";
+            lit: CardView.expanded;
+            size: 16px;
+            clicked => { CardView.asked(CardWish.expand); }
+        }
+        CrossButton {
+            label: T.t("common.close", T.lang);
+            clicked => { CardView.asked(CardWish.close); }
+        }
+    }
+}
+
+component Title inherits Text {
+    color: Theme.strong;
+    font-size: Theme.body;
+    font-weight: 600;
+    wrap: word-wrap;
+}
+
+component Trouble inherits Text {
+    color: Theme.red;
+    font-size: Theme.small;
+    wrap: word-wrap;
+}
+
+component Progress inherits Rectangle {
+    // 0 to 1.
+    in property <float> part;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.overlay;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value: round(root.part * 100);
+    Rectangle {
+        x: 0px;
+        width: parent.width * root.part;
+        background: Theme.accent;
+    }
+}
+
+component Halves inherits VerticalLayout {
+    // How high each half may be, and the list of languages.
+    in property <length> most;
+    in property <length> room;
+    in property <length> across;
+    // The translation is here or on its way.
+    property <string> paste-hint: CardView.outcome != CardOutcome.ready ? T.t("card.pasteLater", T.lang)
+        : CardView.at-cursor ? T.t("card.pasteHere", T.lang) : T.t("card.pasteOver", T.lang);
+    property <bool> pastes: CardView.can-paste && (CardView.outcome == CardOutcome.ready
+        || CardView.outcome == CardOutcome.translating || CardView.outcome == CardOutcome.downloading);
+    property <length> list-width: (root.across - 28px - 28px - 16px) / 2;
+    padding: 14px;
+    padding-top: 12px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Select {
+            width: root.list-width;
+            label: T.t("card.fromTitle", T.lang);
+            choices: CardView.languages;
+            current: CardView.from;
+            room: root.room;
+            chosen(i) => { CardView.from-chosen(i); }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                label: T.t("card.swapTitle", T.lang);
+                commands: "M 3 5.5 H 13 L 10.5 3 M 13 10.5 H 3 L 5.5 13";
+                size: 16px;
+                clicked => { CardView.asked(CardWish.swap); }
+            }
+        }
+        Select {
+            width: root.list-width;
+            label: T.t("card.intoTitle", T.lang);
+            choices: CardView.languages;
+            current: CardView.into;
+            room: root.room;
+            chosen(i) => { CardView.into-chosen(i); }
+        }
+    }
+    field := TextField {
+        property <int> turn: CardView.text-turn;
+        property <int> another: CardView.new-text;
+        tall: true;
+        lines: true;
+        most: root.most;
+        label: T.t("card.text", T.lang);
+        text <=> CardView.text;
+        init => { self.take-focus-at-end(); }
+        changed another => { self.take-focus-at-end(); }
+        changed turn => { self.mark(CardView.text-begins, CardView.text-ends); }
+        written => { CardView.written(self.text); }
+        accepted => { CardView.asked(CardWish.paste); }
+        cancelled => { CardView.asked(CardWish.close); }
+        moved(at) => { CardView.text-pointed(at); }
+    }
+    if field.too-late: TooLate { }
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: CardView.text-copied ? T.t("common.copied", T.lang) : T.t("common.copy", T.lang);
+            label: self.text + ": " + T.t("card.text", T.lang);
+            enabled: CardView.text != "";
+            clicked => { CardView.asked(CardWish.copy-text); }
+        }
+    }
+
+    if CardView.outcome != CardOutcome.none: Rectangle { height: 1px; background: Theme.border-soft; }
+    if CardView.outcome == CardOutcome.translating && CardView.translation == "": Quiet {
+        text: T.t("card.translating", T.lang);
+    }
+    if CardView.outcome == CardOutcome.failed: VerticalLayout {
+        spacing: 6px;
+        Title { text: T.t("card.notTranslated", T.lang); }
+        if CardView.trouble != "": Quiet { text: CardView.trouble; }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                primary: true;
+                text: T.t("common.tryAgain", T.lang);
+                clicked => { CardView.asked(CardWish.retry); }
+            }
+        }
+    }
+    if CardView.outcome == CardOutcome.missing || CardView.outcome == CardOutcome.downloading: VerticalLayout {
+        spacing: 8px;
+        Title { text: CardView.translator; }
+        Quiet { text: T.t("card.fromMozilla", T.lang); }
+        if CardView.outcome == CardOutcome.missing: HorizontalLayout {
+            alignment: start;
+            Button {
+                primary: true;
+                text: CardView.size;
+                clicked => { CardView.asked(CardWish.download); }
+            }
+        }
+        if CardView.outcome == CardOutcome.downloading: Progress { part: CardView.part; }
+        if CardView.outcome == CardOutcome.downloading: Quiet { text: CardView.progress; }
+    }
+    if CardView.translation != "": answer := TextField {
+        property <int> turn: CardView.translation-turn;
+        tall: true;
+        plain: true;
+        read-only: true;
+        most: root.most;
+        size: 15px;
+        label: T.t("nav.translate", T.lang);
+        text: CardView.translation;
+        opacity: CardView.faded ? 0.5 : 1;
+        changed turn => { self.mark(CardView.translation-begins, CardView.translation-ends); }
+        accepted => { CardView.asked(CardWish.paste); }
+        cancelled => { CardView.asked(CardWish.close); }
+        moved(at) => { CardView.translation-pointed(at); }
+    }
+    if CardView.outcome == CardOutcome.ready && CardView.cut: Quiet { text: T.t("card.longText", T.lang); }
+    if CardView.refused != "": Trouble { text: CardView.refused; }
+    if CardView.not-copied: Trouble { text: T.t("dictate.notCopied", T.lang); }
+    if CardView.outcome == CardOutcome.ready || root.pastes: HorizontalLayout {
+        spacing: 8px;
+        Button {
+            text: CardView.translation-copied ? T.t("common.copied", T.lang) : T.t("common.copy", T.lang);
+            label: self.text + ": " + T.t("nav.translate", T.lang);
+            enabled: CardView.outcome == CardOutcome.ready;
+            clicked => { CardView.asked(CardWish.copy-translation); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.pastes: Button {
+            primary: true;
+            text: T.t("common.paste", T.lang);
+            label: root.paste-hint;
+            clicked => { CardView.asked(CardWish.paste); }
+        }
+    }
+    if root.pastes: Quiet {
+        text: root.paste-hint;
+    }
+    if CardView.outcome == CardOutcome.ready: Quiet {
+        text: T.fill("card.newLine", T.lang, T.t("card.translatedBy", T.lang));
+    }
+}
+
+component NotRead inherits VerticalLayout {
+    padding: 14px;
+    spacing: 8px;
+    if CardView.stage == CardStage.reading: VerticalLayout {
+        spacing: 8px;
+        Quiet { text: T.t("card.readingScreen", T.lang); }
+        if CardView.slow: Quiet { text: T.t("card.readingFirst", T.lang); }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: T.t("common.cancel", T.lang);
+                clicked => { CardView.asked(CardWish.close); }
+            }
+        }
+    }
+    if CardView.stage == CardStage.not-read && CardView.trouble != "": Title { text: CardView.trouble; }
+    if CardView.stage == CardStage.not-read && CardView.about != "": Quiet { text: CardView.about; }
+    if CardView.stage == CardStage.not-read && CardView.has-settings: HorizontalLayout {
+        alignment: start;
+        Button {
+            primary: true;
+            text: T.t("access.openSettings", T.lang);
+            clicked => { CardView.asked(CardWish.settings); }
+        }
+    }
+}
+
+// The translation over the other programs. src/card.rs gives it its place and height.
+export component CardWindow inherits Window {
+    // How high it is with everything in sight.
+    out property <length> wanted: body.preferred-height;
+    changed wanted => { CardView.outgrown(); }
+
+    title: T.t("nav.translate", T.lang);
+    icon: @image-url("../assets/icon.png");
+    no-frame: true;
+    resize-border-width: 6px;
+    background: Theme.surface;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    preferred-width: 440px;
+    min-width: 320px;
+    min-height: 90px;
+
+    property <CardStage> stage: CardView.stage;
+    changed stage => {
+        // The field that had the keyboard is gone.
+        if (self.stage != CardStage.text) { keys.focus(); }
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                CardView.asked(CardWish.close);
+                return accept;
+            }
+            reject
+        }
+        // A screen too small for all of it.
+        Flickable {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
+            content-width: self.width;
+            content-height: max(self.height, body.preferred-height);
+            body := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                alignment: start;
+                Head { }
+                if CardView.stage == CardStage.text: Halves {
+                    across: root.width;
+                    room: root.height - 100px;
+                    most: CardView.expanded ? max(120px, (root.height - 330px) / 2) : 240px;
+                }
+                if CardView.stage != CardStage.text: NotRead { }
+            }
+        }
+    }
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.r-md;
+    }
+}
